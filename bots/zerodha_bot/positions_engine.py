@@ -63,6 +63,7 @@ class PositionsEngine:
         self._seq = 0
         shared_state.setdefault('positions', [])
         shared_state.setdefault('v2_entry_debug', {})
+        shared_state.setdefault('v2_add_orders', [])       # pending index-price Limit adds
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -363,12 +364,14 @@ class PositionsEngine:
         shared_state['pnl']['realized'] += net
         side_label = f"{'Buy' if was_buy else 'Sell'} {'Call' if pos['type'] == 'CE' else 'Put'}"
         part_note = '' if full else f" (partial {qty // lot_size} lot{'s' if qty // lot_size != 1 else ''})"
-        shared_state['pnl']['trades_history'].append({'symbol': m['symbol'], 'pnl': net, 'reason': reason + part_note})
+        shared_state['pnl']['trades_history'].append({'symbol': m['symbol'], 'pnl': net, 'reason': reason + part_note,
+                                                      'time': datetime.now().strftime('%H:%M:%S')})
         close_info = {'main_price': m_curr, 'hedge_price': h_exit, 'index_price': idx_curr}
         if full:
             lg.csv_manager.log_close(pos['id'], close_info, net)
             for _k in ('idx_stop', 'prem_stop'):
                 self._cancel_job(pos, _k)          # a closed position must not be hit by a pending stop job
+            self._drop_add_orders(pos['id'])       # ...nor by a pending Limit add
             if pos in self.positions:
                 self.positions.remove(pos)
         else:
@@ -451,6 +454,96 @@ class PositionsEngine:
 
     def _clear_slot(self, pos, kind):
         pos['exits'][kind].update(val='', period='Current', lots='', active=False, state='off')
+
+    # ------------------------------------------------------------------ add lots (Market / index-price Limit)
+    @staticmethod
+    def _lots_int(x):
+        try:
+            n = int(float(str(x).strip()))
+        except (ValueError, TypeError):
+            return None
+        return n if n >= 1 else None
+
+    @property
+    def add_orders(self):
+        return shared_state['v2_add_orders']
+
+    def add_market(self, pos_id, lots, reason='Add (Market)'):
+        """Adds `lots` to an open position at market (same path as a same-strike card add: weighted
+        average entry, entry brokerage counted, CSV row updated)."""
+        pos = self.find(pos_id)
+        if not pos:
+            return False, 'No Position'
+        if not self.logic.trading_active:
+            return False, 'Trading Stopped'
+        n = self._lots_int(lots)
+        if n is None:
+            return False, 'Lots must be a whole number, 1 or more'
+        _, lot_size, _ = self._reg(pos['index'])
+        ok, msg, _ = self._add_to(pos, n * lot_size, reason)
+        self._mirror()
+        return ok, msg
+
+    def _add_limit_hit(self, pos, price, idx):
+        """Same 'better price' rule as the entry cards' Limit: bearish positions (Sell CE, Buy PE) add
+        when the index rises to the price, bullish ones (Sell PE, Buy CE) when it falls to it."""
+        if idx <= 0:
+            return False
+        return idx >= price if self._bearish(pos['type'], pos['direction']) else idx <= price
+
+    def add_limit_breached_now(self, pos_id, price):
+        pos = self.find(pos_id)
+        p = _f(price, 0.0)
+        return bool(pos) and p > 0 and self._add_limit_hit(pos, p, get_eval_price(pos['index']))
+
+    def place_add_limit(self, pos_id, lots, price):
+        pos = self.find(pos_id)
+        if not pos:
+            return False, 'No Position', None
+        n = self._lots_int(lots)
+        if n is None:
+            return False, 'Lots must be a whole number, 1 or more', None
+        p = _f(price, 0.0)
+        if p <= 0:
+            return False, 'Enter the index price above 0', None
+        order = {'id': str(uuid.uuid4())[:8], 'pos_id': pos_id, 'lots': n, 'price': p}
+        self.add_orders.append(order)
+        return True, f"Add limit placed: {n} lot{'s' if n != 1 else ''} at index {p:g}", order
+
+    def modify_add_limit(self, order_id, lots, price):
+        order = next((o for o in self.add_orders if o['id'] == order_id), None)
+        if not order:
+            return False, 'Order no longer pending'
+        n = self._lots_int(lots)
+        if n is None:
+            return False, 'Lots must be a whole number, 1 or more'
+        p = _f(price, 0.0)
+        if p <= 0:
+            return False, 'Enter the index price above 0'
+        order['lots'], order['price'] = n, p
+        return True, 'Add limit modified'
+
+    def cancel_add_limit(self, order_id):
+        before = len(self.add_orders)
+        shared_state['v2_add_orders'] = [o for o in self.add_orders if o['id'] != order_id]
+        return len(shared_state['v2_add_orders']) < before
+
+    def _drop_add_orders(self, pos_id):
+        shared_state['v2_add_orders'] = [o for o in self.add_orders if o['pos_id'] != pos_id]
+
+    def _check_add_orders(self):
+        for order in list(self.add_orders):
+            pos = self.find(order['pos_id'])
+            if pos is None:
+                self.cancel_add_limit(order['id'])
+                continue
+            if not self._add_limit_hit(pos, order['price'], get_eval_price(pos['index'])):
+                continue
+            self.cancel_add_limit(order['id'])
+            ok, msg = self.add_market(order['pos_id'], order['lots'], reason=f"Add limit @ index {order['price']:g}")
+            if not ok:
+                self.logic.log_action(f"⚠️ Add limit could not fill: {msg}")
+                self.logic.play_sound('error')
 
     def _cancel_pending_entries(self, why):
         """Profit-target rule: when a target fully closes a position, every pending ENTRY order (armed
@@ -632,6 +725,7 @@ class PositionsEngine:
                 self._check_entry(card, now, fires)
             else:
                 shared_state['v2_entry_debug'][card] = None
+        self._check_add_orders()
         self._check_exits(now, fires)
         self.update_pnl()
         lg._check_global_limits()

@@ -39,7 +39,7 @@ from datetime import datetime, timedelta
 
 from nicegui import ui
 
-from config import params, shared_state, INDICES, UI_OPTS, get_eval_token
+from config import params, shared_state, INDICES, UI_OPTS, get_eval_token, get_eval_price
 from pattern_engine import INTERVAL_DELTA, INTERVAL_KITE, MAX_RETRY_SECONDS
 
 
@@ -178,6 +178,12 @@ class IndicatorEngine:
         self.pending = {(idx, iv): None for idx in INDICES for iv in INTERVAL_DELTA}
         self.last_armed_boundary = {(idx, iv): None for idx in INDICES for iv in INTERVAL_DELTA}
         self.fired = set()
+        # Touch mode (live pierce alerts): level = EMA of the last closed candle per (index, interval),
+        # previous live price per index, last fire time per (index, interval, direction), warm-up attempts.
+        self.levels = {}
+        self.prev_price = {}
+        self.last_touch = {}
+        self.warm_try = {}
 
         shared_state.setdefault('indicator_debug', {})
         shared_state.setdefault('indicator_last_signal', {})
@@ -191,6 +197,9 @@ class IndicatorEngine:
 
         now = datetime.now()
         boundary_time = now.replace(second=0, microsecond=0)
+        touch = params.get('indicator_alert_mode', 'Cross') == 'Touch'
+        if touch:
+            self._warm_levels(selected, now)
 
         for index in INDICES:
             for interval in selected:
@@ -216,6 +225,9 @@ class IndicatorEngine:
                 if pend['first_attempt_at'] is None:
                     pend['first_attempt_at'] = now
                 self._attempt_fetch(index, interval, pend)
+
+        if touch:
+            self._touch_tick(selected, now)
 
     # ------------------------------------------------------------------
     def _set_debug(self, pkey, status):
@@ -299,6 +311,13 @@ class IndicatorEngine:
         prev_close = closes[-2] if len(closes) >= 2 else None
         mode = params.get('indicator_alert_mode', 'Cross')
 
+        if mode == 'Touch':
+            # Live pierce mode: the closed candle only refreshes the level; the alert itself is fired by _touch_tick.
+            self.levels[pkey] = {'value': cur_val, 'candle': last_start}
+            self._set_debug(pkey, f"EMA level {cur_val:.2f} ({last_start.strftime('%H:%M')})")
+            self.pending[pkey] = None
+            return
+
         for cond in conds:
             dedup_key = (index, ind_key, length, interval, cond['key'], mode, last_start)
             if dedup_key in self.fired:
@@ -318,6 +337,103 @@ class IndicatorEngine:
         self.pending[pkey] = None
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # TOUCH MODE: the live price piercing the last closed candle's line
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _last_boundary(interval, now):
+        """Most recent candle boundary (09:15 anchored) at or before `now`; None before the first close of the day."""
+        total_min = int(INTERVAL_DELTA[interval].total_seconds() // 60)
+        since_open = now.hour * 60 + now.minute - SESSION_OPEN_MIN
+        if total_min <= 0 or since_open < total_min:
+            return None
+        return now.replace(second=0, microsecond=0) - timedelta(minutes=since_open % total_min)
+
+    def _warm_levels(self, selected, now):
+        """A level is needed even right after a restart, or when Touch is switched on mid-candle: queue a
+        fetch for the latest boundary (at most once per 30 s per index/interval)."""
+        for index in INDICES:
+            for interval in selected:
+                pkey = (index, interval)
+                lb = self._last_boundary(interval, now)
+                if lb is None:
+                    continue
+                lvl = self.levels.get(pkey)
+                if lvl and lvl['candle'] == lb - INTERVAL_DELTA[interval]:
+                    continue
+                if self.pending[pkey] is not None:
+                    continue
+                tried = self.warm_try.get(pkey)
+                if tried is not None and (now - tried).total_seconds() < 30:
+                    continue
+                self.warm_try[pkey] = now
+                self.pending[pkey] = {'boundary_time': lb, 'first_attempt_at': None}
+
+    def _touch_tick(self, selected, now):
+        meta = INDICATOR_REGISTRY.get(params.get('indicator_type', 'ema'))
+        conds = {c['key']: c for c in _active_conditions(meta)}
+        try:
+            cooldown = float(params.get('indicator_touch_cooldown_sec', 30))
+        except (TypeError, ValueError):
+            cooldown = 30.0
+        for index in INDICES:
+            try:
+                price = float(get_eval_price(index) or 0)       # Futures Mode aware
+            except Exception:
+                price = 0.0
+            if price <= 0:
+                continue
+            prev = self.prev_price.get(index)
+            self.prev_price[index] = price
+            if prev is None:
+                continue
+            for interval in selected:
+                lvl = self.levels.get((index, interval))
+                if not lvl or lvl['candle'].date() != now.date():
+                    continue                                       # no level yet, or a level from a previous day
+                value = lvl['value']
+                for key, up in (('above', True), ('below', False)):
+                    if key not in conds:
+                        continue
+                    crossed = (prev < value <= price) if up else (prev > value >= price)
+                    if not crossed:
+                        continue
+                    tkey = (index, interval, key)
+                    last = self.last_touch.get(tkey)
+                    if last is not None and (now - last).total_seconds() < cooldown:
+                        continue
+                    self.last_touch[tkey] = now
+                    self._fire_touch(index, meta, _get_length(meta), interval, up, lvl['candle'], price, value)
+
+    def _fire_touch(self, index, meta, length, interval, up, candle_start, price, value):
+        if not params.get('mute_sound'):
+            sound = params.get('alert_upper_sound', 'Wood Plank')
+            try:
+                dur = float(params.get('alert_upper_duration', 5))
+            except (TypeError, ValueError):
+                dur = 5
+            if dur <= 0:
+                dur = 5
+            shared_state.setdefault('sound_queue', [])
+            shared_state['sound_queue'].append(('alert_custom', sound, dur))
+        name = f"{meta['label']}({length})"
+        direction = 'up' if up else 'down'
+        msg = (f"INDICATOR: {index} {interval} price pierced {name} {direction} | "
+               f"Price {price:.2f} vs {meta['label']} {value:.2f} (candle {candle_start.strftime('%H:%M')})")
+        ts = datetime.now().strftime('%H:%M:%S')
+        shared_state.setdefault('activity_log', [])
+        shared_state['activity_log'].insert(0, f"[{ts}] {msg}")
+        shared_state['activity_log'] = shared_state['activity_log'][:100]
+        shared_state['indicator_last_signal'] = {
+            'index': index, 'interval': interval, 'indicator': name,
+            'condition': 'Pierce Up' if up else 'Pierce Down',
+            'candle_start': candle_start.strftime('%Y-%m-%d %H:%M'), 'time': ts, 'close': price, 'value': value,
+        }
+        try:
+            ui.notify(msg, type='warning', close_button=True)
+        except Exception:
+            pass
+
     def _fire_signal(self, index, meta, length, interval, cond, candle_start, close, value):
         if not params.get('mute_sound'):
             sound = params.get('alert_upper_sound', 'Wood Plank')
@@ -358,6 +474,13 @@ class IndicatorEngine:
 # ----------------------------------------------------------------------
 # Dashboard card
 # ----------------------------------------------------------------------
+def _cond_label(cond):
+    """In Touch mode the two switches mean 'pierce up' / 'pierce down' instead of 'close above' / 'close below'."""
+    if params.get('indicator_alert_mode') == 'Touch':
+        return {'above': 'Pierce Up', 'below': 'Pierce Down'}.get(cond['key'], cond['label'])
+    return cond['label']
+
+
 def render_indicator_section():
     """'INDICATOR ALERTS' card, placed below the Candlestick Pattern Indicators card. Type/
     Intervals/Conditions/Mode are read by the engine only at candle-boundary fetch time
@@ -379,7 +502,7 @@ def render_indicator_section():
         with ui.row().classes('w-full items-center gap-4'):
             ui.label('Alert on:').classes('text-xs text-gray-500 w-16')
             for cond in (meta['conditions'] if meta else []):
-                ui.switch(cond['label'], value=params.get(cond['param'], False)) \
+                ui.switch(_cond_label(cond), value=params.get(cond['param'], False)) \
                     .bind_value(params, cond['param']).props('dense color=green')
 
     def _set_indicator_length():
@@ -429,10 +552,11 @@ def render_indicator_section():
 
             with ui.row().classes('w-full items-center gap-2'):
                 ui.label('Mode:').classes('text-xs text-gray-500 w-16')
-                ui.radio(UI_OPTS.get('indicator_modes', ['Cross', 'Every close']),
-                         value=params.get('indicator_alert_mode', 'Cross')) \
+                ui.radio(list(dict.fromkeys(list(UI_OPTS.get('indicator_modes', ['Cross', 'Every close'])) + ['Touch'])),
+                         value=params.get('indicator_alert_mode', 'Cross'),
+                         on_change=lambda e: (params.__setitem__('indicator_alert_mode', e.value), conditions_row.refresh())) \
                     .bind_value(params, 'indicator_alert_mode').props('inline dense')
-                ui.label('Cross = once when the close crosses the line; Every close = each closed candle beyond it.') \
+                ui.label("Cross = once when the close crosses the line; Every close = each closed candle beyond it; Touch = the moment the live price pierces the last closed candle's line.") \
                     .classes('text-[10px] text-gray-400')
 
             status = ui.label('No signal yet.').classes('text-[10px] text-gray-400')

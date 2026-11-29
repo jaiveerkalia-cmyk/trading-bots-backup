@@ -10,11 +10,13 @@ calls its public methods (open_from_card, preview_card, validate_strike, set_exi
 partial_exit, close_position, breached_now). Drafts (typed-but-unsaved values) never touch the
 engine until Set / Modify / OPEN NOW / ARM is clicked.
 """
+import csv
+import os
 from datetime import datetime
 
 from nicegui import ui
 
-from config import params, INDICES, ui_refs
+from config import params, INDICES, ui_refs, TRADEBOOK_FILE
 from positions_engine import CARDS, EXIT_KINDS
 
 ORDER_TYPES = ['Market', 'Limit', 'Stop-Market']
@@ -32,6 +34,15 @@ CARD_STYLE = {
     'put': dict(title='Sell Put', sub='Open Long', red=False),
     'bcall': dict(title='Buy Call', sub='Bullish', red=False),
 }
+DEFAULT_DRAFT = {'order_type': 'Market', 'trigger': '', 'mode': 'ITM', 'steps': '1', 'exact': '', 'qty': '1', 'fire_on': 'Live'}
+CSS = """<style>
+.zb-sm .q-field__control{height:32px!important;min-height:32px!important}
+.zb-sm .q-field__native,.zb-sm .q-field__input{font-size:12px!important;padding:0 6px!important;min-height:32px!important}
+.zb-lg .q-field__control{height:40px!important;min-height:40px!important}
+.zb-lg .q-field__native{font-size:14px!important}
+.zb-md .q-field__control{height:36px!important;min-height:36px!important}
+.zb-md .q-field__native,.zb-md .q-field__input{font-size:14px!important;min-height:36px!important}
+</style>"""
 CHIP_BASE = 'text-[10px] px-2 py-0.5 rounded-full border '
 CHIP_OFF = CHIP_BASE + 'bg-gray-100 text-gray-500 border-gray-200'
 CHIP_WORKING = CHIP_BASE + 'bg-green-100 text-green-800 border-green-300'
@@ -84,6 +95,15 @@ def _confirm(title, body, on_confirm, label='Continue'):
                 on_confirm()
             ui.button(label, on_click=_go).props('dense color=primary')
     dlg.open()
+
+
+def _inject_css():
+    """Once per page: small input / big dropdown helper classes used by the exit editors and orders table."""
+    client = ui.context.client
+    if getattr(client, '_zb_css', False):
+        return
+    ui.add_head_html(CSS)
+    client._zb_css = True
 
 
 def _stale(e):
@@ -146,24 +166,15 @@ def entry_card(engine, card):
     red = st['red']
     bg = 'bg-red-50 border-red-200' if red else 'bg-green-50 border-green-200'
     btn_color = 'red-6' if red else 'green-6'
-    mode0, steps0, exact0 = _decode_offset(params.get(f'{card}_strike_offset', 1))
-    draft = {
-        'order_type': params.get(f'{card}_order_type', 'Market'),
-        'trigger': str(params.get(f'{card}_trigger_price', 0) or 0),
-        'mode': mode0, 'steps': str(steps0), 'exact': exact0,
-        'qty': str(params.get(f'{card}_qty', 1)),
-        'fire_on': params.get(f'{card}_fire_on', 'Live'),
-        'stop': '', 'target': '',
-    }
+    draft = dict(DEFAULT_DRAFT)            # fixed blank form: CLEAR / CANCEL / ARM always return to this
     index_key = f'{card}_index'
     armed_key = f'{card}_armed'
     refs = {}
-    initial = dict(draft)            # what the form looked like when the page was built (CLEAR restores this)
 
     def reset_form():
-        """Puts every typed value (order type, trigger, strike mode/steps/exact, qty, fire on, stop,
-        target) back to the page-load defaults. Never touches an armed order or a position."""
-        draft.update(initial)
+        """Puts every typed value (order type, trigger, strike mode/steps/exact, qty, fire on) back to
+        the fixed blank defaults. Never touches an armed order or a position."""
+        draft.update(DEFAULT_DRAFT)
         _show_exact_msg(True, '')
 
     def parse_lots():
@@ -265,8 +276,7 @@ def entry_card(engine, card):
 
     def proceed(lots, off, order_type, trig, net_ok):
         if order_type == 'Market':
-            ok, msg = engine.open_from_card(card, lots, off, reason='Market (Immediate)', net_ok=net_ok,
-                                            new_stop=draft['stop'], new_target=draft['target'])
+            ok, msg = engine.open_from_card(card, lots, off, reason='Market (Immediate)', net_ok=net_ok)
             ui.notify(msg, type='positive' if ok else 'negative')
             return
         params[f'{card}_order_type'] = order_type
@@ -274,8 +284,8 @@ def entry_card(engine, card):
         params[f'{card}_fire_on'] = draft['fire_on']
         params[f'{card}_qty'] = lots
         params[f'{card}_strike_offset'] = off
-        params[f'{card}_new_stop'] = draft['stop']
-        params[f'{card}_new_target'] = draft['target']
+        params[f'{card}_new_stop'] = ''
+        params[f'{card}_new_target'] = ''
         params[f'{card}_net_ok'] = bool(net_ok)
         params[f'{card}_armed_at'] = datetime.now()
         params[armed_key] = True
@@ -339,9 +349,6 @@ def entry_card(engine, card):
                 .props('outlined dense bg-color=white').classes('grow')
         ui.label().classes('text-[10px] text-gray-500 -mt-1').bind_text_from(
             params, index_key, backward=lambda i: f"1 lot = {_lot_size(i)} qty ({i})")
-        with ui.row().classes('w-full gap-2'):
-            ui.input('Stop (optional)').bind_value(draft, 'stop').props('outlined dense bg-color=white').classes('grow')
-            ui.input('Target (optional)').bind_value(draft, 'target').props('outlined dense bg-color=white').classes('grow')
         armed = ui.label().classes('w-full text-center text-xs font-bold text-white bg-green-600 rounded p-1')
         armed.bind_visibility_from(params, armed_key)
         armed.bind_text_from(params, armed_key, backward=lambda a: (
@@ -435,18 +442,23 @@ class _ExitDraft:
 
 
 def _exit_line(engine, pid, kind):
-    """One compact Stop / Target line: value [period] [lots] Set x. Returns the _ExitDraft."""
+    """One Stop / Target line: colour chip, small value box, big period dropdown, small lots box,
+    big Set and clear buttons. Returns the _ExitDraft."""
     d = _ExitDraft(engine, pid, kind)
     is_pnl = kind.startswith('pnl')
-    ui.label('Stop' if kind.endswith('stop') else 'Target').classes('text-xs font-bold text-gray-600 w-10')
-    d.widgets['val'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes('grow min-w-[70px]')
+    is_stop = kind.endswith('stop')
+    ui.label('STOP' if is_stop else 'TARGET').classes(
+        'text-[10px] font-bold tracking-wider rounded text-center py-1 w-14 '
+        + ('bg-red-100 text-red-700' if is_stop else 'bg-green-100 text-green-700'))
+    d.widgets['val'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes('zb-sm w-24')
     if not is_pnl:
         d.widgets['period'] = ui.select(PERIODS, value='Current', on_change=d.touch) \
-            .props('outlined dense bg-color=white hide-bottom-space').classes('w-24')
-        d.widgets['lots'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space placeholder=all') \
-            .classes('w-14')
-    ui.button('Set', on_click=d.apply).props('dense no-caps color=primary size=sm')
-    ui.button('×', on_click=d.reset).props('dense no-caps flat size=sm')
+            .props('outlined dense bg-color=white hide-bottom-space').classes('zb-lg w-32')
+        d.widgets['lots'] = ui.input(on_change=d.touch) \
+            .props('outlined dense bg-color=white hide-bottom-space placeholder=all').classes('zb-sm w-16')
+    ui.element('div').classes('grow')
+    ui.button('Set', on_click=d.apply).props('no-caps unelevated color=primary').classes('h-10 px-5 font-semibold text-sm')
+    ui.button('×', on_click=d.reset).props('no-caps outline color=grey-7').classes('h-10 w-10 text-lg')
     d.sync()
     return d
 
@@ -492,7 +504,7 @@ def _position_row(engine, pid):
         # Always-visible actions (outside the collapsible editor)
         with ui.row().classes('w-full items-center gap-2 mt-1'):
             ui.label('Exit lots').classes('text-[11px] text-gray-500')
-            refs['exit_lots'] = ui.input(value='1').props('outlined dense bg-color=white hide-bottom-space').classes('w-16')
+            refs['exit_lots'] = ui.input(value='1').props('outlined dense bg-color=white hide-bottom-space').classes('zb-sm w-16')
 
             def do_exit():
                 p = engine.find(pid)
@@ -519,17 +531,59 @@ def _position_row(engine, pid):
             def do_close():
                 ok, msg = engine.close_position(pid, 'Manual Close')
                 ui.notify(msg, type='positive' if ok else 'negative')
-            ui.button('EXIT (Market)', on_click=do_exit).props('dense no-caps color=orange-8 size=sm')
+            def do_add():
+                p = engine.find(pid)
+                if not p:
+                    return
+                n = engine._lots_int(refs['add_lots'].value)
+                if n is None:
+                    ui.notify('Add lots must be a whole number, 1 or more', type='warning')
+                    return
+                if refs['add_type'].value == 'Market':
+                    def go():
+                        ok, msg = engine.add_market(pid, n)
+                        ui.notify(msg, type='positive' if ok else 'negative')
+                    _confirm('Add at market', f"Add {n} lot{'s' if n != 1 else ''} to {_label(p)} at market?", go, 'Add')
+                    return
+                try:
+                    price = float(str(refs['add_price'].value).strip())
+                except (ValueError, TypeError):
+                    price = 0.0
+                if price <= 0:
+                    ui.notify('Enter the index price for the limit add', type='warning')
+                    return
+
+                def place():
+                    ok, msg, _ = engine.place_add_limit(pid, n, price)
+                    ui.notify(msg, type='positive' if ok else 'negative')
+                if engine.add_limit_breached_now(pid, price):
+                    _confirm('Already reachable', f"The index is already at or past {price:g}, so this add will fill on the next "
+                             f"tick. Place it anyway?", place, 'Place anyway')
+                else:
+                    place()
+            ui.button('EXIT (Market)', on_click=do_exit).props('no-caps unelevated color=orange-8').classes('h-9 px-4 text-sm font-semibold')
+            ui.element('div').classes('w-px h-7 bg-gray-400 mx-2')
+            ui.label('Add lots').classes('text-[11px] text-gray-500')
+            refs['add_lots'] = ui.input(value='1').props('outlined dense bg-color=white hide-bottom-space').classes('zb-sm w-16')
+            refs['add_type'] = ui.select(['Market', 'Limit'], value='Market') \
+                .props('outlined dense bg-color=white hide-bottom-space').classes('zb-lg w-32')
+            refs['add_price'] = ui.input(label='Index price').props('outlined dense bg-color=white hide-bottom-space').classes('zb-sm w-28')
+            refs['add_price'].bind_enabled_from(refs['add_type'], 'value', backward=lambda v: v == 'Limit')
+            ui.button('ADD', on_click=do_add).props('no-caps unelevated color=green-7').classes('h-9 px-4 text-sm font-semibold')
             ui.element('div').classes('grow')
-            ui.button('CLOSE', on_click=do_close).props('dense no-caps color=red-6 size=sm')
+            ui.button('CLOSE', on_click=do_close).props('no-caps unelevated color=red-6').classes('h-9 px-4 text-sm font-semibold')
         with ui.expansion('Stops / Targets').classes('w-full').props('dense'):
-            with ui.row().classes('w-full gap-2 items-start'):
-                for title, pair in (('PnL (₹)', ('pnl_stop', 'pnl_tgt')), ('Index', ('idx_stop', 'idx_tgt')),
-                                    ('Premium', ('prem_stop', 'prem_tgt'))):
-                    with ui.card().classes('grow basis-0 min-w-[300px] p-2 gap-1 bg-white border shadow-none'):
-                        ui.label(title).classes('text-xs font-bold text-gray-700')
+            with ui.row().classes('w-full gap-3 items-start'):
+                for title, accent, dot, pair in (
+                        ('PnL (₹)', 'border-t-amber-500', 'bg-amber-500', ('pnl_stop', 'pnl_tgt')),
+                        ('Index', 'border-t-blue-500', 'bg-blue-500', ('idx_stop', 'idx_tgt')),
+                        ('Premium', 'border-t-purple-500', 'bg-purple-500', ('prem_stop', 'prem_tgt'))):
+                    with ui.card().classes(f'grow basis-0 min-w-[340px] p-3 gap-3 bg-white border border-gray-200 border-t-4 {accent} shadow-none'):
+                        with ui.row().classes('items-center gap-2'):
+                            ui.element('div').classes(f'w-2.5 h-2.5 rounded-full {dot}')
+                            ui.label(title).classes('text-sm font-bold text-gray-800')
                         for kind in pair:
-                            with ui.row().classes('w-full items-center gap-1'):
+                            with ui.row().classes('w-full items-center gap-2 no-wrap'):
                                 drafts[kind] = _exit_line(engine, pid, kind)
 
     def update():
@@ -554,22 +608,85 @@ def _position_row(engine, pid):
         for d in drafts.values():
             d.sync()
     update()
-    return {'update': update, 'drafts': drafts, 'refs': refs, 'do_exit': do_exit, 'do_close': do_close}
+    return {'update': update, 'drafts': drafts, 'refs': refs, 'do_exit': do_exit, 'do_close': do_close, 'do_add': do_add}
+
+
+_closed_cache = {'key': None, 'val': (0.0, [])}
+
+
+def _closed_today():
+    """(total, rows) of today's CLOSED rows in the tradebook CSV (stdlib csv, so it works with and
+    without pandas, and it survives bot restarts). Partial exits are separate -P rows, so the sum is
+    exactly the realized PnL of everything closed today."""
+    try:
+        key = (os.path.getmtime(TRADEBOOK_FILE), datetime.now().strftime('%Y-%m-%d'))
+    except OSError:
+        return 0.0, []
+    if _closed_cache['key'] == key:
+        return _closed_cache['val']
+    rows, total = [], 0.0
+    try:
+        with open(TRADEBOOK_FILE, newline='', encoding='utf-8') as f:
+            for r in csv.DictReader(f):
+                if r.get('Date') != key[1] or r.get('Status') != 'CLOSED':
+                    continue
+                try:
+                    pnl = float(r.get('Profit') or 0)
+                    strike = float(r.get('Main_Strike') or 0)
+                except ValueError:
+                    continue
+                total += pnl
+                tid = str(r.get('Trade_ID', ''))
+                rows.append({'time': r.get('Close_Time', ''), 'inst': f"{r.get('Index_Type', '')} {strike:g} {r.get('Type', '')}",
+                             'dir': r.get('Direction', ''), 'qty': r.get('Qty', ''), 'pnl': pnl, 'partial': '-P' in tid})
+    except (OSError, csv.Error):
+        return 0.0, []
+    rows.sort(key=lambda x: x['time'], reverse=True)
+    _closed_cache['key'], _closed_cache['val'] = key, (round(total, 2), rows)
+    return _closed_cache['val']
 
 
 def render_positions(engine):
-    state = {'ids': None, 'rows': {}}
-    tot = {}
+    _inject_css()
+    state = {'ids': None, 'rows': {}, 'closed_sig': None}
     with ui.card().classes('w-full p-3 gap-2 shadow-sm'):
         with ui.row().classes('w-full items-center gap-3'):
             ui.label('OPEN POSITIONS').classes('font-bold text-sm text-gray-700')
             count = ui.label('0 positions').classes('text-[11px] text-gray-500')
             ui.element('div').classes('grow')
-            for i, (key, title) in enumerate((('realized', 'Realized'), ('unrealized', 'Unrealized'), ('total', 'Total'))):
-                with ui.column().classes('gap-0 items-end px-3 ' + ('' if i == 0 else 'border-l border-gray-400')):
-                    ui.label(title).classes('text-[9px] uppercase text-gray-500')
-                    tot[key] = ui.label('0').classes('font-mono text-sm font-bold text-gray-500')
+            with ui.column().classes('gap-0 items-end'):
+                ui.label('Closed PnL today').classes('text-[10px] uppercase text-gray-500')
+                with ui.row().classes('items-baseline gap-2'):
+                    closed_total = ui.label('0').classes('font-mono text-lg font-bold text-gray-500')
+                    closed_count = ui.label('0 trades').classes('text-[11px] text-gray-500')
         container = ui.column().classes('w-full gap-2')
+        with ui.expansion('Closed trades today').classes('w-full').props('dense'):
+            closed_box = ui.column().classes('w-full gap-0')
+
+    def refresh_closed():
+        total, rows = _closed_today()
+        sig = (total, len(rows))
+        closed_total.set_text(f"{total:+,.0f}" if round(total) != 0 else '0')
+        closed_total.classes(replace=f"font-mono text-lg font-bold {_pnl_cls(total)}")
+        closed_count.set_text(f"{len(rows)} trade{'s' if len(rows) != 1 else ''}")
+        if sig == state['closed_sig']:
+            return
+        state['closed_sig'] = sig
+        closed_box.clear()
+        with closed_box:
+            if not rows:
+                ui.label('No trades closed yet today').classes('text-xs text-gray-400')
+                return
+            with ui.row().classes('w-full items-center gap-2 text-[10px] uppercase text-gray-400 border-b pb-1'):
+                for text, w in (('Time', 'w-20'), ('Instrument', 'w-48'), ('Side', 'w-16'), ('Qty', 'w-16'), ('PnL', 'w-24')):
+                    ui.label(text).classes(w)
+            for r in rows:
+                with ui.row().classes('w-full items-center gap-2 text-sm py-0.5'):
+                    ui.label(str(r['time'])).classes('w-20 font-mono')
+                    ui.label(r['inst'] + (' (partial)' if r['partial'] else '')).classes('w-48 font-mono')
+                    ui.label(str(r['dir'])).classes('w-16')
+                    ui.label(str(r['qty'])).classes('w-16')
+                    ui.label(f"{r['pnl']:+,.0f}" if round(r['pnl']) != 0 else '0').classes(f"w-24 font-mono font-bold {_pnl_cls(r['pnl'])}")
 
     def tick():
         try:
@@ -587,85 +704,212 @@ def render_positions(engine):
                 r['update']()
             n = len(ids)
             count.set_text(f"{n} position{'s' if n != 1 else ''}")
-            real = sum(p.get('realized', 0.0) for p in engine.positions)
-            unreal = sum(p['pnl'] for p in engine.positions)
-            for key, val in (('realized', real), ('unrealized', unreal), ('total', real + unreal)):
-                tot[key].set_text(f"{val:+,.0f}" if round(val) != 0 else '0')
-                tot[key].classes(replace=f"font-mono text-sm font-bold {_pnl_cls(val)}")
+            refresh_closed()
         except RuntimeError as e:
             if _stale(e):
                 return
             raise
     tick()
     ui.timer(1.0, tick)
-    return {'tick': tick, 'state': state, 'totals': tot}
+    return {'tick': tick, 'state': state, 'closed_total': closed_total, 'closed_count': closed_count, 'closed_box': closed_box}
+
+
+def render_chart_and_log(comp):
+    """PnL curve (left) and Trade Event Log (right) side by side, same height. The legacy components
+    are full-width cards, so each goes into its own half-width column; the log's scroll area is made
+    taller so both cards line up."""
+    with ui.row().classes('w-full no-wrap gap-2 px-0'):
+        with ui.column().classes('w-1/2 min-w-0 gap-0'):
+            comp.render_chart_row()
+        with ui.column().classes('w-1/2 min-w-0 gap-0'):
+            comp.render_log_row()
+    box = ui_refs.get('activity_log_container')
+    area = box.parent_slot.parent if box is not None and getattr(box, 'parent_slot', None) is not None else None
+    if area is not None:
+        area.classes(remove='h-32', add='h-[220px]')
 
 
 # ------------------------------------------------------------------ open orders
+# One standard table for pending entries, limit adds and exits. Fixed column widths so every row lines up.
+COLS = {'type': 'w-20', 'inst': 'w-56', 'order': 'w-32', 'value': 'w-28', 'when': 'w-28', 'lots': 'w-20',
+        'status': 'w-28', 'actions': 'w-44'}
+ROW = 'w-full items-center gap-2 no-wrap py-1 border-b border-gray-100'
+KIND_CLS = {'ENTRY': 'bg-blue-100 text-blue-700', 'ADD': 'bg-violet-100 text-violet-700', 'EXIT': 'bg-amber-100 text-amber-700'}
+STATUS_CLS = {'armed': 'bg-green-100 text-green-800', 'working': 'bg-green-100 text-green-800',
+              'deferred': 'bg-amber-100 text-amber-800', 'waiting': 'bg-gray-100 text-gray-700'}
+
+
 def _order_signature(engine):
     exits = tuple((p['id'], k, p['exits'][k]['state'], str(p['exits'][k]['val']))
                   for p in engine.positions for k in SLOT_KINDS if p['exits'][k]['state'] != 'off')
     armed = tuple((c, params.get(f'{c}_order_type'), str(params.get(f'{c}_trigger_price')), params.get(f'{c}_fire_on'),
-                   str(params.get(f'{c}_qty')), params.get(f'{c}_index'))
+                   str(params.get(f'{c}_qty')), params.get(f'{c}_index'), str(params.get(f'{c}_strike_offset')))
                   for c in CARDS if params.get(f'{c}_armed'))
-    return exits, armed
+    adds = tuple((o['id'], o['pos_id'], o['lots'], o['price']) for o in engine.add_orders)
+    return exits, armed, adds
+
+
+class _RowDraft:
+    """Typed-but-unsaved values of one Open Orders row; re-syncs from the live order while untouched."""
+
+    def __init__(self, getter):
+        self.getter, self.dirty, self.busy, self.w = getter, False, False, {}
+
+    def touch(self, _=None):
+        if not self.busy:
+            self.dirty = True
+
+    def sync(self):
+        if self.dirty:
+            return
+        vals = self.getter()
+        if vals is None:
+            return
+        self.busy = True
+        try:
+            for k, v in vals.items():
+                self.w[k].set_value(v)
+        finally:
+            self.busy = False
+
+
+def _modify_entry(engine, card, d):
+    title = CARD_STYLE[card]['title']
+    try:
+        trig = float(str(d.w['val'].value).strip())
+    except (ValueError, TypeError):
+        trig = 0.0
+    if trig <= 0:
+        ui.notify('Enter a trigger price above 0', type='warning')
+        return
+    fire_on = d.w['when'].value
+    if fire_on not in FIRE_ON:
+        ui.notify('Pick when the order should fire', type='warning')
+        return
+    n = engine._lots_int(d.w['lots'].value)
+    if n is None:
+        ui.notify('Lots must be a whole number, 1 or more', type='warning')
+        return
+    if not params.get(f'{card}_armed'):
+        ui.notify('That order is no longer pending', type='warning')
+        return
+    params[f'{card}_trigger_price'] = trig
+    params[f'{card}_fire_on'] = fire_on
+    params[f'{card}_qty'] = n
+    params[f'{card}_armed_at'] = datetime.now()       # candle-based timing restarts from now
+    engine.logic.log_action(f"{title} entry modified: trigger {trig:g}, fire on {fire_on}, {n} lot{'s' if n != 1 else ''}")
+    d.dirty = False
+    ui.notify(f"{title} entry modified", type='positive')
 
 
 def render_open_orders(engine):
+    _inject_css()
     state = {'sig': None, 'drafts': []}
     with ui.card().classes('w-full p-3 gap-2 shadow-sm'):
         with ui.row().classes('w-full items-center gap-3'):
             ui.label('OPEN ORDERS').classes('font-bold text-sm text-gray-700')
             count = ui.label('0 orders').classes('text-[11px] text-gray-500')
         with ui.element('div').classes('w-full overflow-x-auto'):
-            body = ui.column().classes('w-full gap-1 min-w-[760px]')
+            body = ui.column().classes('w-full gap-0 min-w-[1120px]')
 
     def header():
-        with ui.row().classes('w-full items-center gap-2 text-[10px] uppercase text-gray-400 border-b pb-1'):
-            for text, w in (('Position', 'w-44'), ('Order', 'w-24'), ('Value', 'w-24'), ('Period', 'w-24'),
-                            ('Lots', 'w-16'), ('State', 'w-36'), ('Actions', 'w-40')):
-                ui.label(text).classes(w)
+        with ui.row().classes('w-full items-center gap-2 no-wrap pb-1 border-b-2 border-gray-200'):
+            for key, text in (('type', 'Type'), ('inst', 'Instrument'), ('order', 'Order'), ('value', 'Value'),
+                              ('when', 'When'), ('lots', 'Lots'), ('status', 'Status'), ('actions', 'Actions')):
+                ui.label(text).classes(f'{COLS[key]} text-[11px] font-bold tracking-wider uppercase text-gray-500')
 
-    def exit_row(pos, kind):
-        slot = pos['exits'][kind]
-        with ui.row().classes('w-full items-center gap-2 text-xs'):
-            ui.label(f"{_label(pos)} ({pos['direction']})").classes('w-44 font-mono')
-            ui.label(EXIT_LABEL[kind]).classes('w-24')
-            d = _ExitDraft(engine, pos['id'], kind)
-            d.widgets['val'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes('w-24')
-            d.widgets['period'] = ui.select(PERIODS, value='Current', on_change=d.touch) \
-                .props('outlined dense bg-color=white hide-bottom-space').classes('w-24')
-            d.widgets['lots'] = ui.input(on_change=d.touch) \
-                .props('outlined dense bg-color=white hide-bottom-space placeholder=all').classes('w-16')
-            text, cls = _slot_text(kind, slot, pos)
-            ui.label(slot['state']).classes(cls + ' w-36 text-center')
-            with ui.row().classes('w-40 gap-1'):
-                ui.button('Modify', on_click=d.apply).props('dense no-caps color=primary size=sm')
-                ui.button('Cancel', on_click=d.reset).props('dense no-caps color=red-6 size=sm')
-            d.sync()
-            state['drafts'].append(d)
+    def kind_chip(kind):
+        ui.label(kind).classes(f"{COLS['type']} text-[11px] font-bold rounded text-center py-1 {KIND_CLS[kind]}")
+
+    def status_pill(text):
+        ui.label(text).classes(f"{COLS['status']} text-xs font-semibold rounded-full text-center py-1 {STATUS_CLS.get(text, STATUS_CLS['waiting'])}")
+
+    def actions(modify_cb, cancel_cb):
+        with ui.row().classes(f"{COLS['actions']} gap-1 no-wrap"):
+            ui.button('Modify', on_click=modify_cb).props('no-caps unelevated color=primary').classes('h-9 px-3 text-sm font-semibold')
+            ui.button('Cancel', on_click=cancel_cb).props('no-caps outline color=red-6').classes('h-9 px-3 text-sm font-semibold')
+
+    def pos_cell(pos):
+        with ui.column().classes(f"{COLS['inst']} gap-0"):
+            ui.label(_label(pos)).classes('text-sm font-bold font-mono')
+            ui.label(f"{pos['direction']} · pos {pos['pos_no']}").classes('text-xs text-gray-500')
 
     def entry_row(card):
         st = CARD_STYLE[card]
-        with ui.row().classes('w-full items-center gap-2 text-xs'):
-            ui.label(f"{st['title']} · {params.get(f'{card}_index')}").classes('w-44')
-            ui.label(f"Entry {params.get(f'{card}_order_type')}").classes('w-24')
-            ui.label(_fmt(params.get(f'{card}_trigger_price'))).classes('w-24')
-            ui.label(str(params.get(f'{card}_fire_on'))).classes('w-24')
-            ui.label(str(params.get(f'{card}_qty'))).classes('w-16')
-            ui.label('armed').classes(CHIP_WORKING + ' w-36 text-center')
+        mode, steps, exact = _decode_offset(params.get(f'{card}_strike_offset', 1))
+        mode_txt = 'ATM' if mode == 'ATM' else (f'{mode} {steps}' if mode in ('ITM', 'OTM') else f'Exact {exact}')
+        pv = engine.preview_card(card, params.get(f'{card}_qty', 1), params.get(f'{card}_strike_offset', 1))
+        sym = pv.get('label') if pv.get('action') not in ('error', None) else None
+        d = _RowDraft(lambda: {'val': _fmt(params.get(f'{card}_trigger_price')), 'when': str(params.get(f'{card}_fire_on')),
+                               'lots': str(params.get(f'{card}_qty'))} if params.get(f'{card}_armed') else None)
+        with ui.row().classes(ROW):
+            kind_chip('ENTRY')
+            with ui.column().classes(f"{COLS['inst']} gap-0"):
+                ui.label(f"{st['title']} · {params.get(f'{card}_index')}").classes('text-sm font-bold')
+                ui.label(mode_txt + (f' → {sym}' if sym else '')).classes('text-xs text-gray-500 font-mono')
+            ui.label(str(params.get(f'{card}_order_type'))).classes(f"{COLS['order']} text-sm")
+            d.w['val'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes(f"zb-md {COLS['value']}")
+            d.w['when'] = ui.select(FIRE_ON, value='Live', on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes(f"zb-md {COLS['when']}")
+            d.w['lots'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes(f"zb-md {COLS['lots']}")
+            status_pill('armed')
 
             def cancel(c=card):
-                _se = getattr(engine, 'stop_engine', None)
-                if _se is not None and hasattr(_se, 'cancel_card_job'):
-                    _se.cancel_card_job(c)
+                se = getattr(engine, 'stop_engine', None)
+                if se is not None and hasattr(se, 'cancel_card_job'):
+                    se.cancel_card_job(c)
                 params[f'{c}_armed'] = False
                 params[f'{c}_armed_at'] = None
                 params[f'{c}_net_ok'] = False
                 engine.logic.log_action(f"{CARD_STYLE[c]['title']} order cancelled")
                 ui.notify(f"{CARD_STYLE[c]['title']} order cancelled", type='info')
-            with ui.row().classes('w-40 gap-1'):
-                ui.button('Cancel', on_click=cancel).props('dense no-caps color=red-6 size=sm')
+            actions(lambda c=card, dd=d: _modify_entry(engine, c, dd), cancel)
+        d.sync()
+        state['drafts'].append(d)
+
+    def add_row(order):
+        pos = engine.find(order['pos_id'])
+        if pos is None:
+            return
+        oid = order['id']
+        d = _RowDraft(lambda: next(({'val': _fmt(o['price']), 'lots': str(o['lots'])} for o in engine.add_orders if o['id'] == oid), None))
+        with ui.row().classes(ROW):
+            kind_chip('ADD')
+            pos_cell(pos)
+            ui.label('Add limit').classes(f"{COLS['order']} text-sm")
+            d.w['val'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes(f"zb-md {COLS['value']}")
+            ui.label('index price').classes(f"{COLS['when']} text-xs text-gray-500")
+            d.w['lots'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes(f"zb-md {COLS['lots']}")
+            status_pill('working')
+
+            def modify(dd=d):
+                ok, msg = engine.modify_add_limit(oid, dd.w['lots'].value, dd.w['val'].value)
+                if ok:
+                    dd.dirty = False
+                ui.notify(msg, type='positive' if ok else 'negative')
+
+            def cancel():
+                ok = engine.cancel_add_limit(oid)
+                ui.notify('Add limit cancelled' if ok else 'Order no longer pending', type='info' if ok else 'warning')
+            actions(modify, cancel)
+        d.sync()
+        state['drafts'].append(d)
+
+    def exit_row(pos, kind):
+        slot = pos['exits'][kind]
+        d = _ExitDraft(engine, pos['id'], kind)
+        with ui.row().classes(ROW):
+            kind_chip('EXIT')
+            pos_cell(pos)
+            ui.label(EXIT_LABEL[kind]).classes(f"{COLS['order']} text-sm")
+            d.widgets['val'] = ui.input(on_change=d.touch).props('outlined dense bg-color=white hide-bottom-space').classes(f"zb-md {COLS['value']}")
+            d.widgets['period'] = ui.select(PERIODS, value='Current', on_change=d.touch) \
+                .props('outlined dense bg-color=white hide-bottom-space').classes(f"zb-md {COLS['when']}")
+            d.widgets['lots'] = ui.input(on_change=d.touch) \
+                .props('outlined dense bg-color=white hide-bottom-space placeholder=all').classes(f"zb-md {COLS['lots']}")
+            status_pill(slot['state'])
+            actions(d.apply, d.reset)
+        d.sync()
+        state['drafts'].append(d)
 
     def tick():
         try:
@@ -675,19 +919,21 @@ def render_open_orders(engine):
                 state['drafts'].clear()
                 body.clear()
                 with body:
-                    exits, armed = sig
-                    if not exits and not armed:
-                        ui.label('No open orders').classes('text-xs text-gray-400')
+                    exits, armed, adds = sig
+                    if not exits and not armed and not adds:
+                        ui.label('No open orders').classes('text-sm text-gray-400 py-2')
                     else:
                         header()
                         for c in CARDS:
                             if params.get(f'{c}_armed'):
                                 entry_row(c)
+                        for order in list(engine.add_orders):
+                            add_row(order)
                         for pos in list(engine.positions):
                             for kind in SLOT_KINDS:
                                 if pos['exits'][kind]['state'] != 'off':
                                     exit_row(pos, kind)
-                n = len(sig[0]) + len(sig[1])
+                n = len(sig[0]) + len(sig[1]) + len(sig[2])
                 count.set_text(f"{n} order{'s' if n != 1 else ''}")
             for d in state['drafts']:
                 d.sync()

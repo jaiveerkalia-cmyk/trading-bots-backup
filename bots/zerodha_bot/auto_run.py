@@ -1104,9 +1104,7 @@ def _build_v2_page():
     if buy_btn is not None:      # Buy cards replace the global Buy Mode switch (display:none survives classes(replace=))
         buy_btn.style('display: none !important')
 
-    with ui.row().classes('w-full px-0 gap-0'):
-        comp.render_chart_row()
-        comp.render_log_row()
+    v2_ui.render_chart_and_log(comp)      # PnL curve (left) and Trade Event Log (right), same height
 
     v2_ui.render_positions(eng)
     v2_ui.render_open_orders(eng)
