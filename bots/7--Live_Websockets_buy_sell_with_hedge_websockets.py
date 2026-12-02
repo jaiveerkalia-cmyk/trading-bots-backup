@@ -174,12 +174,108 @@ def get_day_config_for_day_index(day_index):
     """Returns the configuration dictionary for a specific day index."""
     return DAY_CONFIGURATION.get(day_index, DEFAULT_CONFIGURATION)
 
-def get_next_trading_day_info():
-    """Returns the next trading date and its day configuration, skipping weekends."""
-    next_dt = datetime.now() + timedelta(days=1)
-    while next_dt.weekday() in [5, 6]:
-        next_dt += timedelta(days=1)
+def get_next_trading_day_info(now_dt=None):
+    """Returns the upcoming trading date and its day configuration, skipping weekends.
+    - Before TOKEN_SWAP_TIME (09:00 IST) on a weekday: returns today's upcoming session.
+    - At/after 09:00 IST (including after 15:30 close): returns the next weekday session.
+    """
+    if now_dt is None:
+        now_dt = datetime.now(IST)
+    swap_h, swap_m = map(int, TOKEN_SWAP_TIME.split(':'))
+    before_swap = (now_dt.hour, now_dt.minute) < (swap_h, swap_m)
+
+    if before_swap and now_dt.weekday() not in [5, 6]:
+        next_dt = now_dt
+    else:
+        next_dt = now_dt + timedelta(days=1)
+        while next_dt.weekday() in [5, 6]:
+            next_dt += timedelta(days=1)
     return next_dt, get_day_config_for_day_index(next_dt.weekday())
+
+def print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG PREVIEW"):
+    """Prints the complete day configuration and highlights parameters turned ON/OFF for the next trading day."""
+    next_dt, cfg = get_next_trading_day_info()
+    idx_cfg = INDEX_DETAILS[cfg['target_index']]
+    merged = {**cfg, **idx_cfg}
+
+    day_name = next_dt.strftime('%A')
+    date_str = next_dt.strftime('%Y-%m-%d')
+    lots = merged['lots']
+    lot_size = merged['std_lot_size']
+    qty = lots * lot_size
+    live_mode = merged.get('live_mode', 0)
+    percent_mode = merged.get('percent_mode', 1)
+    atr_mode = merged.get('atr_mode_on', False)
+    vix_stop = merged.get('vix_stop_mode_on', False)
+    hedgeless = merged.get('hedgeless_mode', False)
+    idx_entry = merged.get('index_based_entry', False)
+    find_atm = merged.get('find_atm', True)
+    buy_flag = merged.get('buy_strikes_flag', False)
+    tot_skip = merged.get('total_premium_skip', False)
+    pft_chg = merged.get('total_profit_change', False)
+    skip_hour = merged.get('skip_till_hour', 8)
+    skip_bypass = merged.get('skip_checking_till_hour_loss_bypass', SKIP_CHECKING_TILL_HOUR_LOSS_BYPASS)
+    tgt_lot = merged.get('target_profit_per_lot', TARGET_PROFIT_PER_LOT)
+    loss_lot = merged.get('max_loss_per_lot', MAX_LOSS_PER_LOT)
+    stop_pct = merged.get('stop_percent', 50)
+    atr_mult = merged.get('atr_entry_multiplier', 1)
+
+    gap_mode_label = 'ATR ABSOLUTE' if atr_mode else ('PERCENTAGE' if percent_mode else 'ABSOLUTE POINTS')
+    mode_label = 'LIVE TRADING (REAL MONEY)' if live_mode else 'PAPER TRADING (SIMULATION)'
+
+    on_items = []
+    off_items = []
+
+    if live_mode:
+        on_items.append("live_mode              : 1 (LIVE TRADING - REAL ORDERS)")
+    else:
+        off_items.append("live_mode              : 0 (Paper Mode)")
+
+    bool_specs = [
+        ("find_atm", find_atm, "Best ATM Finder", ""),
+        ("buy_strikes_flag", buy_flag, "OTM Buy Legs", ""),
+        ("total_profit_change", pft_chg, f"Post-Leg Target: {POST_LEG_CLOSE_PROFIT_TARGET}", ""),
+        ("vix_stop_mode_on", vix_stop, "Overrides Max Loss/Lot dynamically", ""),
+        ("hedgeless_mode", hedgeless, "No hedge legs", ""),
+        ("index_based_entry", idx_entry, f"ATR Mult: {atr_mult} | 1m Period: {INDEX_ENTRY_ATR_PERIOD}", ""),
+        ("total_premium_skip", tot_skip, f"Skip Band: {LOWER_THRESHOLD}-{UPPER_THRESHOLD}", ""),
+        ("atr_mode_on", atr_mode, f"Window: {merged.get('atr_ema_window', 20)} | Stop Mult: {merged.get('atr_stop_per_lot', 30)} | Gap %: {merged.get('atr_entry_gap', 10)}", f"Window: {merged.get('atr_ema_window', 20)} | Stop Mult: {merged.get('atr_stop_per_lot', 30)} | Gap %: {merged.get('atr_entry_gap', 10)}"),
+    ]
+
+    for key, state, on_desc, off_desc in bool_specs:
+        if state:
+            suffix = f" ({on_desc})" if on_desc else ""
+            on_items.append(f"{key:<23}: True{suffix}")
+        else:
+            suffix = f" ({off_desc})" if off_desc else ""
+            off_items.append(f"{key:<23}: False{suffix}")
+
+    if skip_bypass > 0:
+        on_items.append(f"skip_hour_loss_bypass  : {skip_bypass}x Global Max Loss")
+    else:
+        off_items.append("skip_hour_loss_bypass  : 0 (Disabled)")
+
+    print(f"\n{'='*60}", flush=True)
+    print(f"[{get_now_str()}] {header_title}", flush=True)
+    print(f"{'='*60}", flush=True)
+    print(f"Next Session Date  : {date_str} ({day_name})", flush=True)
+    print(f"Target Index       : {merged['target_index']} ({merged['index_name']} | Exchange: {merged['opt_exchange']})", flush=True)
+    print(f"Live Mode          : {live_mode} -> {mode_label}", flush=True)
+    print(f"Timing             : Start: {merged['start']} | Exit: {merged['exit']} | Token Swap: {TOKEN_SWAP_TIME}", flush=True)
+    print(f"Monitoring Cadence : {MONITORING_INTERVAL_SECONDS}s", flush=True)
+    print(f"Position Sizing    : {lots} Lots (Qty: {qty} | Lot Size: {lot_size})", flush=True)
+    print(f"Strike & Entry     : Strike Gap: {merged['strike_gap']} | Entry Gap: {merged['entry_gap']} | Percent Mode: {percent_mode} ({gap_mode_label})", flush=True)
+    print(f"Stop Loss %        : {stop_pct}% | Skip Risk Checks Till Hour: {skip_hour} (Active after {skip_hour:02d}:59)", flush=True)
+    print(f"Targets & Limits   : Target/Lot: {tgt_lot} (Global: {tgt_lot * lots}) | Max Loss/Lot: {loss_lot} (Global: {loss_lot * lots})", flush=True)
+    print(f"Post-Leg Profit Tgt: {POST_LEG_CLOSE_PROFIT_TARGET} | Premium Skip Band: {LOWER_THRESHOLD} - {UPPER_THRESHOLD}", flush=True)
+    print(f"{'-'*60}", flush=True)
+    print("Parameters Turned ON:", flush=True)
+    for item in on_items:
+        print(f"  [ON]  {item}", flush=True)
+    print("Parameters Turned OFF:", flush=True)
+    for item in off_items:
+        print(f"  [OFF] {item}", flush=True)
+    print(f"{'='*60}\n", flush=True)
 
 def get_now_str():
     """Returns clean timestamp string 'YYYY-MM-DD HH:MM:SS'"""
@@ -256,8 +352,10 @@ def get_quote_price(kite, symbol, side, exchange='NFO'):
                 print(f"[{get_now_str()}] [QUOTE ERROR] Failed to fetch quote for {quote_key}: {e}", flush=True)
     return 0.0
 
-def place_order_with_retry(kite, symbol, qty, side, live_mode, exchange='NFO', current_ltp=None):
-    """Places and manages an order with fast sub-second confirmation and price chasing."""
+def place_order_with_retry(kite, symbol, qty, side, live_mode, exchange='NFO', current_ltp=None, is_exit=False):
+    """Iron-clad 3-tier order execution with sub-second confirmation, live book-anchored rejection recovery,
+    partial-fill tracking, and compliant MARKET + market_protection fallback on exits.
+    """
     quote_key = f"{exchange}:{symbol}"
     if live_mode == 0:
         print(f"[PAPER TRADE] Placed {side} order for {symbol} on {exchange} | Qty: {qty}", flush=True)
@@ -265,94 +363,277 @@ def place_order_with_retry(kite, symbol, qty, side, live_mode, exchange='NFO', c
 
     transaction_type = kite.TRANSACTION_TYPE_BUY if side == 'BUY' else kite.TRANSACTION_TYPE_SELL
 
-    if current_ltp is None or current_ltp <= 0:
-        def get_ltp():
-            delays = [0.1, 0.2, 0.4, 0.8]
-            for attempt, delay in enumerate(delays):
-                try:
-                    resp = kite.ltp(quote_key)
-                    ltp = resp.get(quote_key, {}).get('last_price', 0)
-                    if ltp > 0: return ltp
-                except Exception as e:
-                    print(f"LTP fetch error attempt {attempt + 1}: {e}", flush=True)
-                time.sleep(delay)
-            return None
-        current_ltp = get_ltp()
+    def round_tick(price):
+        return round(round(max(float(price), 0.05) / 0.05) * 0.05, 2)
 
-    if current_ltp is None or current_ltp <= 0:
-        print(f"[{get_now_str()}] order_placement_failed: Could not fetch initial LTP for {quote_key}", flush=True)
-        return False
-
-    def get_limit_price(ltp):
-        if side == 'BUY':
-            price = ltp * 1.10 if ltp > 50 else ltp + 5.0
-        else:
-            price = ltp * 0.90 if ltp > 50 else ltp - 5.0
-        price = max(price, 0.05)
-        return round(round(price / 0.05) * 0.05, 2)
-
-    limit_price = get_limit_price(current_ltp)
-
-    order_id = None
-    delays_place = [0.1, 0.2, 0.4, 0.8, 1.0]
-
-    for attempt, delay in enumerate(delays_place):
-        try:
-            order_id = kite.place_order(tradingsymbol=symbol,
-                                        exchange=exchange,
-                                        transaction_type=transaction_type,
-                                        quantity=qty,
-                                        order_type=kite.ORDER_TYPE_LIMIT,
-                                        price=limit_price,
-                                        variety=kite.VARIETY_REGULAR,
-                                        product=kite.PRODUCT_MIS)
-            print(f"[{get_now_str()}] [LIVE ORDER] Submitted {side} {symbol} @ {limit_price}", flush=True)
-            break
-        except Exception as e:
-            print(f"[{get_now_str()}] Entry_order_error attempt {attempt + 1}: {e}", flush=True)
-            if attempt == len(delays_place) - 1:
-                print(f"[{get_now_str()}] order_placement_failed", flush=True)
-                return False
+    def fetch_live_book_ref():
+        """Fetches real-time top Ask (BUY) or Bid (SELL) with LTP fallback."""
+        delays = [0.1, 0.2, 0.4]
+        for attempt, delay in enumerate(delays):
+            try:
+                q = kite.quote(quote_key)
+                if quote_key in q:
+                    depth = q[quote_key].get('depth', {})
+                    asks = depth.get('sell', [])
+                    bids = depth.get('buy', [])
+                    if side == 'BUY' and asks and float(asks[0].get('price', 0)) > 0:
+                        return float(asks[0]['price']), True
+                    if side == 'SELL' and bids and float(bids[0].get('price', 0)) > 0:
+                        return float(bids[0]['price']), True
+                    last_p = float(q[quote_key].get('last_price', 0.0))
+                    if last_p > 0:
+                        return last_p, False
+            except Exception as e:
+                if attempt == len(delays) - 1:
+                    print(f"[{get_now_str()}] Book quote error for {quote_key}: {e}", flush=True)
             time.sleep(delay)
+        try:
+            resp = kite.ltp(quote_key)
+            ltp_val = float(resp.get(quote_key, {}).get('last_price', 0.0))
+            if ltp_val > 0:
+                return ltp_val, False
+        except Exception:
+            pass
+        return None, False
 
-    if not order_id:
+    def get_limit_price(ref_price, book_anchored=False):
+        """Computes exchange-safe marketable limit price rounded to 0.05 tick."""
+        if book_anchored:
+            if side == 'BUY':
+                price = min(max(ref_price * 1.03, ref_price + 0.50), ref_price * 1.15 + 0.25)
+            else:
+                price = max(min(ref_price * 0.97, ref_price - 0.50), ref_price * 0.85 - 0.25)
+        else:
+            if side == 'BUY':
+                price = min(max(ref_price * 1.10, ref_price + 1.0), ref_price * 1.25 + 0.50)
+            else:
+                price = max(min(ref_price * 0.90, ref_price - 1.0), ref_price * 0.75 - 0.50)
+        return round_tick(price)
+
+    def get_market_protection_pct(ref_price):
+        """Indian quant standard tiered MPP buffer for emergency options exits."""
+        if ref_price is None or ref_price < 25:
+            return 20.0
+        if ref_price <= 500:
+            return 10.0
+        return 5.0
+
+    def supports_market_protection():
+        try:
+            import inspect
+            return 'market_protection' in inspect.signature(kite.place_order).parameters
+        except Exception:
+            return False
+
+    if current_ltp is None or current_ltp <= 0:
+        current_ltp, is_book = fetch_live_book_ref()
+    else:
+        is_book = False
+
+    if current_ltp is None or current_ltp <= 0:
+        print(f"[{get_now_str()}] order_placement_failed: Could not fetch initial price for {quote_key}", flush=True)
         return False
 
-    # Fast OMS fill polling: start at 100ms, then progressive micro-intervals
-    poll_delays = [0.10, 0.15, 0.25, 0.50, 0.50, 1.0, 1.0, 1.0]
-    for mod_count, poll_sleep in enumerate(poll_delays):
-        time.sleep(poll_sleep)
+    remaining_qty = int(qty)
+    total_filled_qty = 0
+    total_filled_val = 0.0
+
+    def record_fill(filled_qty, avg_price):
+        nonlocal total_filled_qty, total_filled_val, remaining_qty
+        if filled_qty > 0:
+            total_filled_qty += filled_qty
+            total_filled_val += filled_qty * avg_price
+            remaining_qty = max(0, int(qty) - total_filled_qty)
+
+    def finalize_complete(latest_state, fallback_qty):
+        f_qty = int(latest_state.get('filled_quantity') or fallback_qty)
+        avg_p = float(latest_state.get('average_price', 0.0))
+        record_fill(f_qty, avg_p)
+        final_avg = round(total_filled_val / total_filled_qty, 4) if total_filled_qty > 0 else avg_p
+        last_executed_prices[quote_key] = final_avg
+        print(f"[{get_now_str()}] [LIVE ORDER] Complete: {side} {symbol} @ {final_avg} (Filled: {total_filled_qty}/{qty})", flush=True)
+        return True
+
+    def submit_order(order_type, limit_px=None, mpp_pct=None, order_qty=1):
+        delays_place = [0.1, 0.2, 0.4, 0.8, 1.0]
+        for attempt, delay in enumerate(delays_place):
+            try:
+                kwargs = dict(
+                    tradingsymbol=symbol,
+                    exchange=exchange,
+                    transaction_type=transaction_type,
+                    quantity=order_qty,
+                    order_type=order_type,
+                    variety=kite.VARIETY_REGULAR,
+                    product=kite.PRODUCT_MIS
+                )
+                if order_type == kite.ORDER_TYPE_LIMIT:
+                    kwargs['price'] = limit_px
+                    desc = f"LIMIT @ {limit_px}"
+                else:
+                    kwargs['market_protection'] = mpp_pct
+                    desc = f"MARKET (MPP {mpp_pct}%)"
+                oid = kite.place_order(**kwargs)
+                print(f"[{get_now_str()}] [LIVE ORDER] Submitted {side} {symbol} Qty:{order_qty} ({desc})", flush=True)
+                return oid
+            except Exception as e:
+                print(f"[{get_now_str()}] Order submit error attempt {attempt + 1}/{len(delays_place)}: {e}", flush=True)
+                if attempt < len(delays_place) - 1:
+                    time.sleep(delay)
+        return None
+
+    def poll_and_chase(order_id, expected_qty, initial_limit_px=None):
+        """Polls order_history starting at 150ms, chases pending qty via live quote, and verifies final modify."""
+        poll_delays = [0.15, 0.15, 0.25, 0.50, 0.50, 1.0, 1.0, 1.0]
+        latest_state = {}
+        last_sent_price = initial_limit_px
+        for mod_count, poll_sleep in enumerate(poll_delays):
+            time.sleep(poll_sleep)
+            try:
+                order_history = kite.order_history(order_id)
+                if not order_history:
+                    continue
+                latest_state = order_history[-1]
+                status = latest_state.get('status')
+                pending_qty = int(latest_state.get('pending_quantity', 0) or 0)
+
+                if status == 'COMPLETE':
+                    return 'COMPLETE', latest_state
+
+                if status in ['REJECTED', 'CANCELLED']:
+                    reason = latest_state.get('status_message', 'Unknown')
+                    print(f"[{get_now_str()}] Order {status}. Reason: {reason}", flush=True)
+                    return status, latest_state
+
+                if pending_qty > 0 and mod_count >= 2:
+                    fresh_ref, _ = fetch_live_book_ref()
+                    if fresh_ref and fresh_ref > 0:
+                        new_limit_price = get_limit_price(fresh_ref, book_anchored=True)
+                        if new_limit_price != last_sent_price:
+                            print(f"[{get_now_str()}] Partial/No Fill. Pending Qty: {pending_qty}. Modifying order {order_id} -> {new_limit_price}...", flush=True)
+                            kite.modify_order(variety=kite.VARIETY_REGULAR,
+                                              order_id=order_id,
+                                              order_type=kite.ORDER_TYPE_LIMIT,
+                                              price=new_limit_price)
+                            last_sent_price = new_limit_price
+            except Exception as e:
+                msg = str(e)
+                if "order_id" in msg and mod_count < 2:
+                    continue
+                print(f"[{get_now_str()}] Order status/modification error: {e}", flush=True)
+
+        # Final post-modify status check so the last modification is never left unchecked
+        time.sleep(0.35)
         try:
             order_history = kite.order_history(order_id)
-            latest_state = order_history[-1]
-            status = latest_state.get('status')
-            pending_qty = latest_state.get('pending_quantity', 0)
-
-            if status == 'COMPLETE':
-                avg_price = float(latest_state.get('average_price', 0.0))
-                last_executed_prices[quote_key] = avg_price
-                print(f"[{get_now_str()}] [LIVE ORDER] Complete: {side} {symbol} @ {avg_price} (Pending Qty: 0)", flush=True)
-                return True
-
-            if status in ['REJECTED', 'CANCELLED']:
-                print(f"[{get_now_str()}] Order {status}. Reason: {latest_state.get('status_message', 'Unknown')}", flush=True)
-                return False
-
-            if pending_qty > 0 and mod_count >= 3:
-                print(f"[{get_now_str()}] Partial/No Fill. Pending Qty: {pending_qty}. Fetching latest LTP to modify...", flush=True)
-                resp = kite.ltp(quote_key)
-                new_ltp = resp.get(quote_key, {}).get('last_price', 0)
-                if new_ltp > 0:
-                    new_limit_price = get_limit_price(new_ltp)
-                    kite.modify_order(variety=kite.VARIETY_REGULAR,
-                                      order_id=order_id,
-                                      order_type=kite.ORDER_TYPE_LIMIT,
-                                      price=new_limit_price)
-                    print(f"[{get_now_str()}] Modified order {order_id} to {new_limit_price}", flush=True)
+            if order_history:
+                latest_state = order_history[-1]
+                status = latest_state.get('status')
+                if status in ['COMPLETE', 'REJECTED', 'CANCELLED']:
+                    return status, latest_state
         except Exception as e:
-            print(f"[{get_now_str()}] Order status/modification error: {e}", flush=True)
+            print(f"[{get_now_str()}] Final status check error: {e}", flush=True)
+        return 'PENDING', latest_state
 
-    print(f"[{get_now_str()}] Warning: Polling completed. Order may still be pending.", flush=True)
+    def cancel_and_reconcile(order_id):
+        """Safely cancels an unfilled/partial order and reconciles any fills that happened mid-cancel."""
+        try:
+            kite.cancel_order(variety=kite.VARIETY_REGULAR, order_id=order_id)
+        except Exception as e:
+            print(f"[{get_now_str()}] Cancel attempt note for {order_id}: {e}", flush=True)
+        time.sleep(0.25)
+        try:
+            oh = kite.order_history(order_id)
+            if oh:
+                st = oh[-1]
+                status = st.get('status')
+                if status == 'COMPLETE':
+                    return 'COMPLETE', st
+                f_qty = int(st.get('filled_quantity', 0) or 0)
+                avg_p = float(st.get('average_price', 0.0) or 0.0)
+                if f_qty > 0:
+                    record_fill(f_qty, avg_p)
+                return status, st
+        except Exception as e:
+            print(f"[{get_now_str()}] Cancel reconcile error for {order_id}: {e}", flush=True)
+        return 'UNKNOWN', {}
+
+    # 3-Tier Execution Ladder
+    max_rounds = 4 if is_exit else 3
+    has_mpp = supports_market_protection()
+    ref_price = current_ltp
+    book_anchored = is_book
+
+    for round_idx in range(max_rounds):
+        if remaining_qty <= 0:
+            break
+
+        # Tier 3: Emergency Exit Fallback -> Compliant MARKET + Market Price Protection
+        use_mpp_market = is_exit and has_mpp and (round_idx >= 2)
+        sent_limit_px = None
+        if use_mpp_market:
+            fresh_ref, _ = fetch_live_book_ref()
+            if fresh_ref and fresh_ref > 0:
+                ref_price = fresh_ref
+            mpp_pct = get_market_protection_pct(ref_price)
+            order_id = submit_order(kite.ORDER_TYPE_MARKET, mpp_pct=mpp_pct, order_qty=remaining_qty)
+        else:
+            sent_limit_px = get_limit_price(ref_price, book_anchored=book_anchored)
+            order_id = submit_order(kite.ORDER_TYPE_LIMIT, limit_px=sent_limit_px, order_qty=remaining_qty)
+
+        if not order_id:
+            fresh_ref, got_book = fetch_live_book_ref()
+            if fresh_ref and fresh_ref > 0:
+                ref_price = fresh_ref
+                book_anchored = True if got_book else book_anchored
+            continue
+
+        outcome, state = poll_and_chase(order_id, remaining_qty, initial_limit_px=sent_limit_px)
+        if outcome == 'COMPLETE':
+            return finalize_complete(state, remaining_qty)
+
+        if outcome == 'REJECTED':
+            reason_msg = str(state.get('status_message', '')).lower()
+            if not is_exit and ('insufficient' in reason_msg or 'margin' in reason_msg or 'rms' in reason_msg):
+                print(f"[{get_now_str()}] Non-retryable entry rejection ({state.get('status_message')}). Aborting entry.", flush=True)
+                return False
+            print(f"[{get_now_str()}] Recovering from rejection (round {round_idx + 1}/{max_rounds}) via live quote...", flush=True)
+            fresh_ref, _ = fetch_live_book_ref()
+            if fresh_ref and fresh_ref > 0:
+                ref_price = fresh_ref
+                book_anchored = True
+            continue
+
+        if outcome == 'PENDING':
+            print(f"[{get_now_str()}] Order {order_id} still pending after chase. Cancelling to escalate (round {round_idx + 1}/{max_rounds})...", flush=True)
+            cancel_status, cancel_state = cancel_and_reconcile(order_id)
+            if cancel_status == 'COMPLETE':
+                return finalize_complete(cancel_state, remaining_qty)
+            if remaining_qty <= 0:
+                final_avg = round(total_filled_val / total_filled_qty, 4) if total_filled_qty > 0 else 0.0
+                last_executed_prices[quote_key] = final_avg
+                print(f"[{get_now_str()}] [LIVE ORDER] Complete: {side} {symbol} @ {final_avg} (Filled: {total_filled_qty}/{qty})", flush=True)
+                return True
+            fresh_ref, _ = fetch_live_book_ref()
+            if fresh_ref and fresh_ref > 0:
+                ref_price = fresh_ref
+                book_anchored = True
+            continue
+
+        # CANCELLED externally
+        f_qty = int(state.get('filled_quantity', 0) or 0)
+        avg_p = float(state.get('average_price', 0.0) or 0.0)
+        if f_qty > 0:
+            record_fill(f_qty, avg_p)
+        if remaining_qty <= 0:
+            last_executed_prices[quote_key] = round(total_filled_val / total_filled_qty, 4) if total_filled_qty > 0 else avg_p
+            return True
+        fresh_ref, _ = fetch_live_book_ref()
+        if fresh_ref and fresh_ref > 0:
+            ref_price = fresh_ref
+            book_anchored = True
+
+    print(f"[{get_now_str()}] CRITICAL: Order placement incomplete for {quote_key} after {max_rounds} rounds (Filled: {total_filled_qty}/{qty}).", flush=True)
     return False
 
 def get_ltp_safe(kite, symbol_list):
@@ -1214,7 +1495,7 @@ def run_trading_process():
         
         def close_put_side(reason, sl_price=None):
             nonlocal final_realized_pnl, final_realized_main_pnl, flag_sell_put, exit_price_put_sold, exit_price_hedge_put, realized_put_main_pnl, realized_put_hedge_pnl, realized_put_leg_pnl, GLOBAL_PROFIT_TARGET
-            if flag_sell_put != 1: return 
+            if flag_sell_put != 1: return True
 
             print(f"\n[{get_now_str()}] !!! CLOSING PUT SIDE | REASON: {reason} !!!", flush=True)
             if sl_price: print(f"    STOP PRICE: {sl_price:.2f}", flush=True)
@@ -1223,7 +1504,11 @@ def run_trading_process():
                 curr_price = live_market_data.get(token_entry_put, 0)
                 curr_hedge = live_market_data.get(token_hedge_put, 0)
             
-            place_order_with_retry(kite, sym_entry_put, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_price)
+            main_ok = place_order_with_retry(kite, sym_entry_put, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_price, is_exit=True)
+            if not main_ok:
+                print(f"[{get_now_str()}] CRITICAL: PUT main exit FAILED for {sym_entry_put}. Keeping flag_sell_put=1 to retry!", flush=True)
+                return False
+
             exec_price = get_quote_price(kite, sym_entry_put, 'BUY', exchange=OPT_EXCHANGE) 
             exit_price_put_sold = exec_price 
             
@@ -1236,11 +1521,18 @@ def run_trading_process():
                 hedge_pnl = 0
                 comm_hedge = 0
             else:
-                place_order_with_retry(kite, sym_hedge_put, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_hedge)
-                exec_hedge = get_quote_price(kite, sym_hedge_put, 'SELL', exchange=OPT_EXCHANGE) 
-                exit_price_hedge_put = exec_hedge
-                hedge_pnl = QUANTITY * (exec_hedge - entry_price_hedge_put)
-                comm_hedge = commission(QUANTITY, entry_price_hedge_put, exec_hedge)
+                hedge_ok = place_order_with_retry(kite, sym_hedge_put, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_hedge, is_exit=True)
+                if not hedge_ok:
+                    print(f"[{get_now_str()}] WARNING: PUT hedge exit FAILED for {sym_hedge_put} (Main leg already exited @ {exec_price}).", flush=True)
+                    exec_hedge = 0
+                    exit_price_hedge_put = 0
+                    hedge_pnl = 0
+                    comm_hedge = 0
+                else:
+                    exec_hedge = get_quote_price(kite, sym_hedge_put, 'SELL', exchange=OPT_EXCHANGE) 
+                    exit_price_hedge_put = exec_hedge
+                    hedge_pnl = QUANTITY * (exec_hedge - entry_price_hedge_put)
+                    comm_hedge = commission(QUANTITY, entry_price_hedge_put, exec_hedge)
             
             total_leg_pnl = main_pnl + hedge_pnl - (comm_main + comm_hedge)
             final_realized_pnl += total_leg_pnl
@@ -1263,10 +1555,11 @@ def run_trading_process():
             if config['total_profit_change']:
                 GLOBAL_PROFIT_TARGET = POST_LEG_CLOSE_PROFIT_TARGET
                 print(f"[{get_now_str()}] Total Profit Change Active. New Global Target: {GLOBAL_PROFIT_TARGET}", flush=True)
+            return True
 
         def close_call_side(reason, sl_price=None):
             nonlocal final_realized_pnl, final_realized_main_pnl, flag_sell_call, exit_price_call_sold, exit_price_hedge_call, realized_call_main_pnl, realized_call_hedge_pnl, realized_call_leg_pnl, GLOBAL_PROFIT_TARGET
-            if flag_sell_call != 1: return
+            if flag_sell_call != 1: return True
 
             print(f"\n[{get_now_str()}] !!! CLOSING CALL SIDE | REASON: {reason} !!!", flush=True)
             if sl_price: print(f"    STOP PRICE: {sl_price:.2f}", flush=True)
@@ -1275,7 +1568,11 @@ def run_trading_process():
                 curr_price = live_market_data.get(token_entry_call, 0)
                 curr_hedge = live_market_data.get(token_hedge_call, 0)
 
-            place_order_with_retry(kite, sym_entry_call, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_price)
+            main_ok = place_order_with_retry(kite, sym_entry_call, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_price, is_exit=True)
+            if not main_ok:
+                print(f"[{get_now_str()}] CRITICAL: CALL main exit FAILED for {sym_entry_call}. Keeping flag_sell_call=1 to retry!", flush=True)
+                return False
+
             exec_price = get_quote_price(kite, sym_entry_call, 'BUY', exchange=OPT_EXCHANGE)
             exit_price_call_sold = exec_price 
             
@@ -1288,11 +1585,18 @@ def run_trading_process():
                 hedge_pnl = 0
                 comm_hedge = 0
             else:
-                place_order_with_retry(kite, sym_hedge_call, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_hedge)
-                exec_hedge = get_quote_price(kite, sym_hedge_call, 'SELL', exchange=OPT_EXCHANGE)
-                exit_price_hedge_call = exec_hedge
-                hedge_pnl = QUANTITY * (exec_hedge - entry_price_hedge_call)
-                comm_hedge = commission(QUANTITY, entry_price_hedge_call, exec_hedge)
+                hedge_ok = place_order_with_retry(kite, sym_hedge_call, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_hedge, is_exit=True)
+                if not hedge_ok:
+                    print(f"[{get_now_str()}] WARNING: CALL hedge exit FAILED for {sym_hedge_call} (Main leg already exited @ {exec_price}).", flush=True)
+                    exec_hedge = 0
+                    exit_price_hedge_call = 0
+                    hedge_pnl = 0
+                    comm_hedge = 0
+                else:
+                    exec_hedge = get_quote_price(kite, sym_hedge_call, 'SELL', exchange=OPT_EXCHANGE)
+                    exit_price_hedge_call = exec_hedge
+                    hedge_pnl = QUANTITY * (exec_hedge - entry_price_hedge_call)
+                    comm_hedge = commission(QUANTITY, entry_price_hedge_call, exec_hedge)
             
             total_leg_pnl = main_pnl + hedge_pnl - (comm_main + comm_hedge)
             final_realized_pnl += total_leg_pnl
@@ -1315,47 +1619,57 @@ def run_trading_process():
             if config['total_profit_change']:
                 GLOBAL_PROFIT_TARGET = POST_LEG_CLOSE_PROFIT_TARGET
                 print(f"[{get_now_str()}] Total Profit Change Active. New Global Target: {GLOBAL_PROFIT_TARGET}", flush=True)
+            return True
 
         def close_buy_legs(reason):
             nonlocal final_realized_pnl, final_realized_main_pnl, flag_buy_put, flag_buy_call, exit_price_put_bought, exit_price_call_bought
-            
+            all_ok = True
+
             if flag_buy_put == 1:
                 with tick_lock: curr_bp = live_market_data.get(token_buy_pe, 0) if token_buy_pe else 0
-                place_order_with_retry(kite, sym_buy_pe, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_bp)
-                exec_price = get_quote_price(kite, sym_buy_pe, 'SELL', exchange=OPT_EXCHANGE)
-                exit_price_put_bought = exec_price 
-                
-                raw_pnl = QUANTITY * (exec_price - entry_price_put_bought)
-                comm = commission(QUANTITY, entry_price_put_bought, exec_price)
-                net = raw_pnl - comm
-                final_realized_pnl += net
-                final_realized_main_pnl += net 
-                
-                print(f"[{get_now_str()}] CLOSED BUY PUT | Entry: {entry_price_put_bought} | Exit: {exec_price} | PnL: {net:.2f}", flush=True)
-                append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), buy_strike_pe, 'PE', initial_bp_price, entry_price_put_bought, exec_price, net, final_realized_pnl, f'Close - Put_Bought_{reason}'])
-                flag_buy_put = 2
+                if place_order_with_retry(kite, sym_buy_pe, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_bp, is_exit=True):
+                    exec_price = get_quote_price(kite, sym_buy_pe, 'SELL', exchange=OPT_EXCHANGE)
+                    exit_price_put_bought = exec_price 
+                    
+                    raw_pnl = QUANTITY * (exec_price - entry_price_put_bought)
+                    comm = commission(QUANTITY, entry_price_put_bought, exec_price)
+                    net = raw_pnl - comm
+                    final_realized_pnl += net
+                    final_realized_main_pnl += net 
+                    
+                    print(f"[{get_now_str()}] CLOSED BUY PUT | Entry: {entry_price_put_bought} | Exit: {exec_price} | PnL: {net:.2f}", flush=True)
+                    append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), buy_strike_pe, 'PE', initial_bp_price, entry_price_put_bought, exec_price, net, final_realized_pnl, f'Close - Put_Bought_{reason}'])
+                    flag_buy_put = 2
+                else:
+                    print(f"[{get_now_str()}] CRITICAL: BUY PUT exit FAILED for {sym_buy_pe}. Keeping flag_buy_put=1 to retry!", flush=True)
+                    all_ok = False
 
             if flag_buy_call == 1:
                 with tick_lock: curr_bc = live_market_data.get(token_buy_ce, 0) if token_buy_ce else 0
-                place_order_with_retry(kite, sym_buy_ce, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_bc)
-                exec_price = get_quote_price(kite, sym_buy_ce, 'SELL', exchange=OPT_EXCHANGE)
-                exit_price_call_bought = exec_price 
-                
-                raw_pnl = QUANTITY * (exec_price - entry_price_call_bought)
-                comm = commission(QUANTITY, entry_price_call_bought, exec_price)
-                net = raw_pnl - comm
-                final_realized_pnl += net
-                final_realized_main_pnl += net
-                
-                print(f"[{get_now_str()}] CLOSED BUY CALL | Entry: {entry_price_call_bought} | Exit: {exec_price} | PnL: {net:.2f}", flush=True)
-                append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), buy_strike_ce, 'CE', initial_bc_price, entry_price_call_bought, exec_price, net, final_realized_pnl, f'Close - Call_Bought_{reason}'])
-                flag_buy_call = 2
+                if place_order_with_retry(kite, sym_buy_ce, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_bc, is_exit=True):
+                    exec_price = get_quote_price(kite, sym_buy_ce, 'SELL', exchange=OPT_EXCHANGE)
+                    exit_price_call_bought = exec_price 
+                    
+                    raw_pnl = QUANTITY * (exec_price - entry_price_call_bought)
+                    comm = commission(QUANTITY, entry_price_call_bought, exec_price)
+                    net = raw_pnl - comm
+                    final_realized_pnl += net
+                    final_realized_main_pnl += net
+                    
+                    print(f"[{get_now_str()}] CLOSED BUY CALL | Entry: {entry_price_call_bought} | Exit: {exec_price} | PnL: {net:.2f}", flush=True)
+                    append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), buy_strike_ce, 'CE', initial_bc_price, entry_price_call_bought, exec_price, net, final_realized_pnl, f'Close - Call_Bought_{reason}'])
+                    flag_buy_call = 2
+                else:
+                    print(f"[{get_now_str()}] CRITICAL: BUY CALL exit FAILED for {sym_buy_ce}. Keeping flag_buy_call=1 to retry!", flush=True)
+                    all_ok = False
+            return all_ok
 
         def close_all_positions(reason):
             print(f"\n[{get_now_str()}] !!! GLOBAL EXIT TRIGGERED: {reason} !!!", flush=True)
-            close_put_side(reason)
-            close_call_side(reason)
-            close_buy_legs(reason)
+            p_ok = close_put_side(reason)
+            c_ok = close_call_side(reason)
+            b_ok = close_buy_legs(reason)
+            return p_ok and c_ok and b_ok
 
         print(f"[{get_now_str()}] Starting Main Loop (Monitoring Interval: {MONITORING_INTERVAL_SECONDS}s)...", flush=True)
         while True:
@@ -1363,8 +1677,11 @@ def run_trading_process():
             now = datetime.now(IST)
             
             if now.strftime("%H:%M") >= config['exit']:
-                close_all_positions("Time_Exit")
-                break
+                if close_all_positions("Time_Exit"):
+                    break
+                print(f"[{get_now_str()}] [RETRY] One or more legs still open after Time_Exit. Retrying in 1s...", flush=True)
+                time.sleep(1)
+                continue
                 
             current_second_marker = (now.minute, now.second)
             if MONITORING_INTERVAL_SECONDS >= 60:
@@ -1416,62 +1733,90 @@ def run_trading_process():
                     print(f"\n[{get_now_str()}] >>> ENTRY PUT SIDE [INDEX-BASED] | Index LTP: {ltp_index:.2f} > Index Threshold: {index_entry_threshold_put:.2f}", flush=True)
                 else:
                     print(f"\n[{get_now_str()}] >>> ENTRY PUT SIDE | LTP: {ltp_put} < Thresh: {threshold_put:.2f}", flush=True)
+                hedge_ok_put = True
                 if HEDGELESS_MODE:
                     entry_price_hedge_put = 0
                 else:
-                    place_order_with_retry(kite, sym_hedge_put, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_hedge_put)
-                    entry_price_hedge_put = get_quote_price(kite, sym_hedge_put, 'BUY', exchange=OPT_EXCHANGE)
-                    time.sleep(0.05)
-                place_order_with_retry(kite, sym_entry_put, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_put)
-                entry_price_put_sold = get_quote_price(kite, sym_entry_put, 'SELL', exchange=OPT_EXCHANGE)
-                flag_sell_put = 1
-                position_opened_this_tick = True
-                if INDEX_BASED_ENTRY:
-                    stop_put = entry_price_put_sold * (1 + stop_percent * 0.01)
-                    print(f"[{get_now_str()}] [INDEX_BASED_ENTRY] PUT stop recomputed from fill price | Fill: {entry_price_put_sold} | Stop: {stop_put:.2f} ({stop_percent}%)", flush=True)
-                print(f"[{get_now_str()}] OPENED PUT SIDE | Main: {entry_price_put_sold} | Hedge: {'DISABLED' if HEDGELESS_MODE else entry_price_hedge_put} | Stop: {stop_put:.2f}", flush=True)
-                append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), entry_put_strike, 'PE', initial_ep_price, entry_price_put_sold, 0, 0, final_realized_pnl, 'Open - Put_Sold'])
+                    hedge_ok_put = place_order_with_retry(kite, sym_hedge_put, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_hedge_put)
+                    if hedge_ok_put:
+                        entry_price_hedge_put = get_quote_price(kite, sym_hedge_put, 'BUY', exchange=OPT_EXCHANGE)
+                        time.sleep(0.05)
+                    else:
+                        print(f"[{get_now_str()}] ENTRY ABORTED (PUT): Hedge BUY failed for {sym_hedge_put}. Skipping naked short SELL.", flush=True)
+
+                if hedge_ok_put:
+                    sell_ok_put = place_order_with_retry(kite, sym_entry_put, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_put)
+                    if sell_ok_put:
+                        entry_price_put_sold = get_quote_price(kite, sym_entry_put, 'SELL', exchange=OPT_EXCHANGE)
+                        flag_sell_put = 1
+                        position_opened_this_tick = True
+                        if INDEX_BASED_ENTRY:
+                            stop_put = entry_price_put_sold * (1 + stop_percent * 0.01)
+                            print(f"[{get_now_str()}] [INDEX_BASED_ENTRY] PUT stop recomputed from fill price | Fill: {entry_price_put_sold} | Stop: {stop_put:.2f} ({stop_percent}%)", flush=True)
+                        print(f"[{get_now_str()}] OPENED PUT SIDE | Main: {entry_price_put_sold} | Hedge: {'DISABLED' if HEDGELESS_MODE else entry_price_hedge_put} | Stop: {stop_put:.2f}", flush=True)
+                        append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), entry_put_strike, 'PE', initial_ep_price, entry_price_put_sold, 0, 0, final_realized_pnl, 'Open - Put_Sold'])
+                    else:
+                        print(f"[{get_now_str()}] ENTRY FAILED (PUT): Main SELL failed for {sym_entry_put}. Keeping flag_sell_put=0.", flush=True)
+                        if not HEDGELESS_MODE:
+                            print(f"[{get_now_str()}] Unwinding orphan PUT hedge {sym_hedge_put}...", flush=True)
+                            place_order_with_retry(kite, sym_hedge_put, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_hedge_put, is_exit=True)
                 
             if call_entry_condition and flag_sell_call == 0:
                 if INDEX_BASED_ENTRY:
                     print(f"\n[{get_now_str()}] >>> ENTRY CALL SIDE [INDEX-BASED] | Index LTP: {ltp_index:.2f} < Index Threshold: {index_entry_threshold_call:.2f}", flush=True)
                 else:
                     print(f"\n[{get_now_str()}] >>> ENTRY CALL SIDE | LTP: {ltp_call} < Thresh: {threshold_call:.2f}", flush=True)
+                hedge_ok_call = True
                 if HEDGELESS_MODE:
                     entry_price_hedge_call = 0
                 else:
-                    place_order_with_retry(kite, sym_hedge_call, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_hedge_call)
-                    entry_price_hedge_call = get_quote_price(kite, sym_hedge_call, 'BUY', exchange=OPT_EXCHANGE)
-                    time.sleep(0.05)
-                place_order_with_retry(kite, sym_entry_call, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_call)
-                entry_price_call_sold = get_quote_price(kite, sym_entry_call, 'SELL', exchange=OPT_EXCHANGE)
-                flag_sell_call = 1
-                position_opened_this_tick = True
-                if INDEX_BASED_ENTRY:
-                    stop_call = entry_price_call_sold * (1 + stop_percent * 0.01)
-                    print(f"[{get_now_str()}] [INDEX_BASED_ENTRY] CALL stop recomputed from fill price | Fill: {entry_price_call_sold} | Stop: {stop_call:.2f} ({stop_percent}%)", flush=True)
-                print(f"[{get_now_str()}] OPENED CALL SIDE | Main: {entry_price_call_sold} | Hedge: {'DISABLED' if HEDGELESS_MODE else entry_price_hedge_call} | Stop: {stop_call:.2f}", flush=True)
-                append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), entry_call_strike, 'CE', initial_ec_price, entry_price_call_sold, 0, 0, final_realized_pnl, 'Open - Call_Sold'])
+                    hedge_ok_call = place_order_with_retry(kite, sym_hedge_call, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_hedge_call)
+                    if hedge_ok_call:
+                        entry_price_hedge_call = get_quote_price(kite, sym_hedge_call, 'BUY', exchange=OPT_EXCHANGE)
+                        time.sleep(0.05)
+                    else:
+                        print(f"[{get_now_str()}] ENTRY ABORTED (CALL): Hedge BUY failed for {sym_hedge_call}. Skipping naked short SELL.", flush=True)
+
+                if hedge_ok_call:
+                    sell_ok_call = place_order_with_retry(kite, sym_entry_call, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_call)
+                    if sell_ok_call:
+                        entry_price_call_sold = get_quote_price(kite, sym_entry_call, 'SELL', exchange=OPT_EXCHANGE)
+                        flag_sell_call = 1
+                        position_opened_this_tick = True
+                        if INDEX_BASED_ENTRY:
+                            stop_call = entry_price_call_sold * (1 + stop_percent * 0.01)
+                            print(f"[{get_now_str()}] [INDEX_BASED_ENTRY] CALL stop recomputed from fill price | Fill: {entry_price_call_sold} | Stop: {stop_call:.2f} ({stop_percent}%)", flush=True)
+                        print(f"[{get_now_str()}] OPENED CALL SIDE | Main: {entry_price_call_sold} | Hedge: {'DISABLED' if HEDGELESS_MODE else entry_price_hedge_call} | Stop: {stop_call:.2f}", flush=True)
+                        append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), entry_call_strike, 'CE', initial_ec_price, entry_price_call_sold, 0, 0, final_realized_pnl, 'Open - Call_Sold'])
+                    else:
+                        print(f"[{get_now_str()}] ENTRY FAILED (CALL): Main SELL failed for {sym_entry_call}. Keeping flag_sell_call=0.", flush=True)
+                        if not HEDGELESS_MODE:
+                            print(f"[{get_now_str()}] Unwinding orphan CALL hedge {sym_hedge_call}...", flush=True)
+                            place_order_with_retry(kite, sym_hedge_call, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_hedge_call, is_exit=True)
 
             # --- BUYS ---
             if use_buy_legs:
                 if flag_buy_put == 0 and ltp_buy_put >= (2 * initial_bp_price):
                     print(f"\n[{get_now_str()}] >>> ENTRY BUY PUT | LTP: {ltp_buy_put} >= Trigger: {2 * initial_bp_price:.2f}", flush=True)
-                    place_order_with_retry(kite, sym_buy_pe, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_buy_put)
-                    entry_price_put_bought = get_quote_price(kite, sym_buy_pe, 'BUY', exchange=OPT_EXCHANGE)
-                    flag_buy_put = 1
-                    position_opened_this_tick = True
-                    print(f"[{get_now_str()}] OPENED BUY PUT | Entry: {entry_price_put_bought}", flush=True)
-                    append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), buy_strike_pe, 'PE', initial_bp_price, entry_price_put_bought, 0, 0, final_realized_pnl, 'Open - Put_Bought'])
+                    if place_order_with_retry(kite, sym_buy_pe, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_buy_put):
+                        entry_price_put_bought = get_quote_price(kite, sym_buy_pe, 'BUY', exchange=OPT_EXCHANGE)
+                        flag_buy_put = 1
+                        position_opened_this_tick = True
+                        print(f"[{get_now_str()}] OPENED BUY PUT | Entry: {entry_price_put_bought}", flush=True)
+                        append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), buy_strike_pe, 'PE', initial_bp_price, entry_price_put_bought, 0, 0, final_realized_pnl, 'Open - Put_Bought'])
+                    else:
+                        print(f"[{get_now_str()}] ENTRY FAILED (BUY PUT): Order failed for {sym_buy_pe}. Keeping flag_buy_put=0.", flush=True)
                 
                 if flag_buy_call == 0 and ltp_buy_call >= (2 * initial_bc_price):
                     print(f"\n[{get_now_str()}] >>> ENTRY BUY CALL | LTP: {ltp_buy_call} >= Trigger: {2 * initial_bc_price:.2f}", flush=True)
-                    place_order_with_retry(kite, sym_buy_ce, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_buy_call)
-                    entry_price_call_bought = get_quote_price(kite, sym_buy_ce, 'BUY', exchange=OPT_EXCHANGE)
-                    flag_buy_call = 1
-                    position_opened_this_tick = True
-                    print(f"[{get_now_str()}] OPENED BUY CALL | Entry: {entry_price_call_bought}", flush=True)
-                    append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), buy_strike_ce, 'CE', initial_bc_price, entry_price_call_bought, 0, 0, final_realized_pnl, 'Open - Call_Bought'])
+                    if place_order_with_retry(kite, sym_buy_ce, QUANTITY, 'BUY', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=ltp_buy_call):
+                        entry_price_call_bought = get_quote_price(kite, sym_buy_ce, 'BUY', exchange=OPT_EXCHANGE)
+                        flag_buy_call = 1
+                        position_opened_this_tick = True
+                        print(f"[{get_now_str()}] OPENED BUY CALL | Entry: {entry_price_call_bought}", flush=True)
+                        append_csv_row(TRADEBOOK_CSV_PATH, [get_now_str(), buy_strike_ce, 'CE', initial_bc_price, entry_price_call_bought, 0, 0, final_realized_pnl, 'Open - Call_Bought'])
+                    else:
+                        print(f"[{get_now_str()}] ENTRY FAILED (BUY CALL): Order failed for {sym_buy_ce}. Keeping flag_buy_call=0.", flush=True)
 
             # --- PNL CALCULATION ---
             pnl_sp = (QUANTITY * (entry_price_put_sold - ltp_put)) if flag_sell_put == 1 else 0
@@ -1505,8 +1850,9 @@ def run_trading_process():
             ):
                 bypass_loss_limit = -(GLOBAL_MAX_LOSS * skip_checking_till_hour_loss_bypass)
                 print(f"!!! SKIP-HOUR LOSS BYPASS TRIGGERED: Net PnL {total_net_pnl:.2f} <= {bypass_loss_limit:.2f} while normal risk checks are skipped !!!", flush=True)
-                close_all_positions(f"Skip_Hour_Loss_Bypass_({total_net_pnl:.2f})")
-                break
+                if close_all_positions(f"Skip_Hour_Loss_Bypass_({total_net_pnl:.2f})"):
+                    break
+                continue
             
             # --- MINUTE LOG (Runs at :00s) ---
             if is_minute_tick or (now.minute != last_print_minute and now.second == 0):
@@ -1581,13 +1927,13 @@ def run_trading_process():
             # --- STOP LOSS CHECKS ---
             if risk_checks_enabled and flag_sell_put == 1 and ltp_put >= stop_put:
                 print(f"!!! STOP LOSS TRIGGERED: PUT SIDE ({ltp_put} >= {stop_put:.2f}) !!!", flush=True)
-                close_put_side("SL_Put", sl_price=stop_put) 
-                position_stopped_this_tick = True
+                if close_put_side("SL_Put", sl_price=stop_put):
+                    position_stopped_this_tick = True
                 
             if risk_checks_enabled and flag_sell_call == 1 and ltp_call >= stop_call:
                 print(f"!!! STOP LOSS TRIGGERED: CALL SIDE ({ltp_call} >= {stop_call:.2f}) !!!", flush=True)
-                close_call_side("SL_Call", sl_price=stop_call)
-                position_stopped_this_tick = True
+                if close_call_side("SL_Call", sl_price=stop_call):
+                    position_stopped_this_tick = True
 
             # Re-calculate open pnl
             pnl_sp = (QUANTITY * (entry_price_put_sold - ltp_put)) if flag_sell_put == 1 else 0
@@ -1615,8 +1961,8 @@ def run_trading_process():
                 continue
 
             if risk_checks_enabled and (net_main_total > GLOBAL_PROFIT_TARGET or net_main_total < -GLOBAL_MAX_LOSS):
-                close_all_positions(f"Global_Target_({net_main_total:.2f})")
-                break
+                if close_all_positions(f"Global_Target_({net_main_total:.2f})"):
+                    break
 
         # 8. End of Day Cleanup
         if tick_client:
@@ -1644,6 +1990,7 @@ def run_trading_process():
             ])
         append_csv_row(DAILY_PNL_CSV_PATH, pnl_row)
         print("Daily Process Finished Successfully.", flush=True)
+        print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG PREVIEW")
 
     except Exception as e:
         if tick_client:
@@ -1671,10 +2018,14 @@ if __name__ == "__main__":
     # 2. I AM THE SUPERVISOR
     else:
         worker_process = None
-        next_trading_dt, upcoming_day_config = get_next_trading_day_info()
+        now_ist = datetime.now(IST)
+        next_trading_dt, upcoming_day_config = get_next_trading_day_info(now_ist)
         upcoming_live_mode = 'LIVE TRADING (REAL MONEY)' if upcoming_day_config.get('live_mode', 0) else 'PAPER TRADING (SIMULATION)'
         print(f"Supervisor Active. Waiting for {TOKEN_SWAP_TIME} to start...", flush=True)
-        print(f"Next Trading Day Mode ({next_trading_dt.strftime('%Y-%m-%d')}): {upcoming_live_mode}", flush=True)
+        print(f"Next Trading Day Mode ({next_trading_dt.strftime('%Y-%m-%d')} | {next_trading_dt.strftime('%A')}): {upcoming_live_mode}", flush=True)
+        swap_h, swap_m = map(int, TOKEN_SWAP_TIME.split(':'))
+        if (now_ist.hour, now_ist.minute) >= (15, 30) or (now_ist.hour, now_ist.minute) < (swap_h, swap_m) or now_ist.weekday() in [5, 6]:
+            print_next_day_config_summary(header_title="ACTIVE CONFIG FOR NEXT SESSION (After-Hours / Pre-Open Restart)")
         
         try:
             while True:

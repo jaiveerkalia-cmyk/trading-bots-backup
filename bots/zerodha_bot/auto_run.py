@@ -713,6 +713,20 @@ def custom_render_master_banner(update_lots_callback):
 
 comp.render_master_banner = custom_render_master_banner
 
+DEFAULT_INDEX_BY_WEEKDAY = {0: 'NIFTY', 1: 'NIFTY', 2: 'SENSEX', 3: 'SENSEX', 4: 'NIFTY'}   # Mon..Fri
+
+
+def apply_default_index():
+    """Sets the global default index and the index of all four entry cards from today's weekday.
+    Weekends are left as they are. You can still change any of them by hand afterwards."""
+    idx = DEFAULT_INDEX_BY_WEEKDAY.get(datetime.now().weekday())
+    if idx not in INDICES:
+        return
+    params['trading_index'] = idx
+    for _c in ('call', 'put', 'bcall', 'bput'):
+        params[f'{_c}_index'] = idx
+
+
 def run_daily_scan():
     global kite, api_key, access_token
     
@@ -1017,6 +1031,7 @@ async def run_bot_logic():
             if (now.time() >= dtime(9, 0) and not shared_state.get('daily_scan_done', False)
                     and now >= shared_state.get('scan_retry_at', now)):
                 print(f"[{ts}] 🚀 INITIALIZING BOT: Running Daily Scan...")
+                apply_default_index()
                 run_daily_scan()
                 if shared_state.get('scan_ok'):
                     controller.reset()
@@ -1185,6 +1200,7 @@ if __name__ in {"__main__", "__mp_main__"}:
         shared_state['daily_scan_done'] = False
 
         print("--- WORKER STARTED ---")
+        apply_default_index()
 
         # Run the App (Blocking)
         ui.run(title='Zerodha Bot', host='0.0.0.0', port=9000, reload=False, show=False)
