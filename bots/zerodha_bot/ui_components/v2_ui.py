@@ -659,6 +659,7 @@ def render_positions(engine):
                 with ui.row().classes('items-baseline gap-2'):
                     closed_total = ui.label('0').classes('font-mono text-lg font-bold text-gray-500')
                     closed_count = ui.label('0 trades').classes('text-[11px] text-gray-500')
+                closed_chips = ui.row().classes('justify-end gap-1 max-w-[760px]')     # each closed trade's own PnL
         container = ui.column().classes('w-full gap-2')
         with ui.expansion('Closed trades today').classes('w-full').props('dense'):
             closed_box = ui.column().classes('w-full gap-0')
@@ -672,6 +673,15 @@ def render_positions(engine):
         if sig == state['closed_sig']:
             return
         state['closed_sig'] = sig
+        closed_chips.clear()
+        with closed_chips:
+            for r in rows[:8]:
+                cls = ('bg-green-100 text-green-800 border-green-300' if round(r['pnl']) > 0 else
+                       ('bg-red-100 text-red-800 border-red-300' if round(r['pnl']) < 0 else 'bg-gray-100 text-gray-600 border-gray-300'))
+                ui.label(f"{str(r['time'])[:5]} {r['inst']} {r['pnl']:+,.0f}" + (' (partial)' if r['partial'] else '')) \
+                    .classes(f'font-mono text-xs px-2 py-0.5 rounded-full border {cls}')
+            if len(rows) > 8:
+                ui.label(f'+{len(rows) - 8} more below').classes('text-xs text-gray-500 self-center')
         closed_box.clear()
         with closed_box:
             if not rows:
@@ -711,7 +721,8 @@ def render_positions(engine):
             raise
     tick()
     ui.timer(1.0, tick)
-    return {'tick': tick, 'state': state, 'closed_total': closed_total, 'closed_count': closed_count, 'closed_box': closed_box}
+    return {'tick': tick, 'state': state, 'closed_total': closed_total, 'closed_count': closed_count, 'closed_box': closed_box,
+            'closed_chips': closed_chips}
 
 
 def render_chart_and_log(comp):
