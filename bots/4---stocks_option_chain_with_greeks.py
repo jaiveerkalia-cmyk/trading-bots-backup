@@ -53,6 +53,7 @@ POLL_INTERVAL_MINUTES = 15
 PREP_START_TIME = dt_time(9, 0)
 MARKET_OPEN_TIME = dt_time(9, 15)
 LAST_COLLECTION_SLOT = dt_time(15, 45)
+LAST_SLOT_TRIGGER_TIME = dt_time(15, 44, 45)
 COLLECTION_OFFSET_SECONDS = 20
 COLLECTION_GRACE_SECONDS = 5
 RETRY_DELAY_SECONDS = 30
@@ -582,6 +583,17 @@ def collect_option_chain(state: MarketState, slot_time: datetime) -> None:
     print(summary, flush=True)
 
 
+def slot_trigger_time(slot: datetime) -> datetime:
+    if slot.time() == LAST_COLLECTION_SLOT:
+        return slot.replace(
+            hour=LAST_SLOT_TRIGGER_TIME.hour,
+            minute=LAST_SLOT_TRIGGER_TIME.minute,
+            second=LAST_SLOT_TRIGGER_TIME.second,
+            microsecond=0,
+        )
+    return slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
+
+
 def floor_to_collection_slot(now: datetime) -> Optional[datetime]:
     if now.weekday() >= 5:
         return None
@@ -593,18 +605,25 @@ def floor_to_collection_slot(now: datetime) -> Optional[datetime]:
 
 
 def resolve_target_slot(now: datetime, last_processed_slot: Optional[datetime]) -> Optional[datetime]:
+    if (
+        last_processed_slot is not None
+        and last_processed_slot.date() == now.date()
+        and last_processed_slot.time() >= LAST_COLLECTION_SLOT
+    ):
+        return None
+
     current_slot = floor_to_collection_slot(now)
     if current_slot is None:
         return None
 
     if last_processed_slot is not None:
         next_due_slot = last_processed_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
-        next_due_time = next_due_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
+        next_due_time = slot_trigger_time(next_due_slot)
         if next_due_slot < current_slot or now > next_due_time + timedelta(seconds=COLLECTION_GRACE_SECONDS):
             log(f'Previous cycle crossed into next slot, catching up {next_due_slot:%Y-%m-%d %H:%M}')
             return next_due_slot
 
-    slot_start_time = current_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
+    slot_start_time = slot_trigger_time(current_slot)
     if (
         current_slot.time() in {MARKET_OPEN_TIME, LAST_COLLECTION_SLOT}
         and now <= slot_start_time + timedelta(seconds=59)
@@ -617,6 +636,19 @@ def resolve_target_slot(now: datetime, last_processed_slot: Optional[datetime]) 
     if next_slot.time() <= LAST_COLLECTION_SLOT:
         return next_slot
     return None
+
+
+def sleep_until_next_open(
+    now: datetime,
+    reason: str,
+    last_closed_until: Optional[datetime],
+) -> datetime:
+    sleep_until = next_prep_or_market_open(now)
+    sleep_seconds = max(1, int((sleep_until - now).total_seconds()))
+    if last_closed_until != sleep_until:
+        log(f'{reason}, sleeping until {sleep_until:%Y-%m-%d %H:%M:%S}')
+    time.sleep(min(sleep_seconds, 300))
+    return sleep_until
 
 
 def next_prep_or_market_open(now: datetime) -> datetime:
@@ -699,16 +731,11 @@ def main() -> None:
             last_wait_target = None
 
         if now.weekday() >= 5 or now.time() < PREP_START_TIME or now > last_slot_deadline:
-            sleep_until = next_prep_or_market_open(now)
-            sleep_seconds = max(1, int((sleep_until - now).total_seconds()))
-            if last_closed_until != sleep_until:
-                log(f'Market window closed, sleeping until {sleep_until:%Y-%m-%d %H:%M:%S}')
-                last_closed_until = sleep_until
-            time.sleep(min(sleep_seconds, 300))
+            last_closed_until = sleep_until_next_open(now, 'Market window closed', last_closed_until)
             continue
 
-        last_closed_until = None
         if state is None:
+            last_closed_until = None
             try:
                 log('Loading auth and stock option instrument metadata')
                 state = prepare_market_state()
@@ -722,6 +749,7 @@ def main() -> None:
                 continue
 
         if now.time() < MARKET_OPEN_TIME:
+            last_closed_until = None
             market_open_dt = now.replace(
                 hour=MARKET_OPEN_TIME.hour,
                 minute=MARKET_OPEN_TIME.minute,
@@ -741,16 +769,12 @@ def main() -> None:
         now = datetime.now()
         target_slot = resolve_target_slot(now, last_processed_slot)
         if target_slot is None:
-            sleep_until = next_prep_or_market_open(now)
-            sleep_seconds = max(1, int((sleep_until - now).total_seconds()))
-            if last_closed_until != sleep_until:
-                log(f'No collection slot left today, sleeping until {sleep_until:%Y-%m-%d %H:%M:%S}')
-                last_closed_until = sleep_until
-            time.sleep(min(sleep_seconds, 300))
+            last_closed_until = sleep_until_next_open(now, 'No collection slot left today', last_closed_until)
             continue
 
-        target_time = target_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
+        target_time = slot_trigger_time(target_slot)
         if now < target_time:
+            last_closed_until = None
             if last_wait_target != target_time:
                 log(
                     'Setup complete, waiting for next collection slot at '
@@ -765,11 +789,15 @@ def main() -> None:
         if last_processed_slot == target_slot:
             next_slot = target_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
             if next_slot.time() > LAST_COLLECTION_SLOT:
+                last_closed_until = sleep_until_next_open(now, 'No collection slot left today', last_closed_until)
                 continue
-            next_time = next_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
+            last_closed_until = None
+            next_time = slot_trigger_time(next_slot)
             sleep_seconds = max(1, int((next_time - now).total_seconds()))
             time.sleep(max(1, sleep_seconds))
             continue
+
+        last_closed_until = None
 
         try:
             log(f'Starting collection for slot {target_slot:%Y-%m-%d %H:%M}')

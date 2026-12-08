@@ -25,8 +25,10 @@ PREP_MINUTE = 0
 FIRST_SLOT_HOUR = 9
 FIRST_SLOT_MINUTE = 15
 FIRST_SLOT_SECOND = 5
+EXPIRY_CLOSE_HOUR = 15
+EXPIRY_CLOSE_MINUTE = 30
 MARKET_CLOSE_HOUR = 15
-MARKET_CLOSE_MINUTE = 40
+MARKET_CLOSE_MINUTE = 45
 
 
 def short_error(exc):
@@ -55,6 +57,10 @@ def market_open_time(day):
 
 def market_prep_time(day):
     return day.replace(hour=PREP_HOUR, minute=PREP_MINUTE, second=0, microsecond=0)
+
+
+def expiry_close_time(day):
+    return day.replace(hour=EXPIRY_CLOSE_HOUR, minute=EXPIRY_CLOSE_MINUTE, second=0, microsecond=0)
 
 
 def market_close_slot_time(day):
@@ -227,10 +233,30 @@ def collect_slot(state, slot_time):
     file_count = 0
     timestamp = slot_label(slot_time)
     kite = state['kite']
+    today_str = slot_time.strftime('%Y-%m-%d')
+    after_expiry_close = slot_time > expiry_close_time(slot_time)
+    active_expiries = [
+        expiry for expiry in state['expiry_list']
+        if not (after_expiry_close and expiry == today_str)
+    ]
+
+    if not active_expiries:
+        print('It took {0:.2f}s | 0 rows across 0 files'.format(time.time() - started_at))
+        return True
+
+    if len(active_expiries) == len(state['expiry_list']):
+        symbols_to_fetch = state['all_symbols']
+    else:
+        symbols_to_fetch = [
+            symbol
+            for expiry in active_expiries
+            for _, call_symbol, put_symbol in state['expiry_pairs'].get(expiry, [])
+            for symbol in (call_symbol, put_symbol)
+        ]
 
     for attempt in range(1, QUOTE_MAX_ATTEMPTS + 1):
         try:
-            quotes = fetch_quotes(kite, state['all_symbols'])
+            quotes = fetch_quotes(kite, symbols_to_fetch)
             spot_price = get_spot_price(quotes)
             break
         except RuntimeError as exc:
@@ -242,7 +268,7 @@ def collect_slot(state, slot_time):
             print('Slot {} quote attempt {}/{} failed: {}; retrying in {}s'.format(timestamp, attempt, QUOTE_MAX_ATTEMPTS, exc, backoff_seconds))
             time.sleep(backoff_seconds)
 
-    for expiry in state['expiry_list']:
+    for expiry in active_expiries:
         rows = []
         for strike, call_symbol, put_symbol in state['expiry_pairs'].get(expiry, []):
             call_quote = quotes.get(call_symbol)

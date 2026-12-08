@@ -280,6 +280,12 @@ if os.environ.get("ZB_POSITIONS_V2") == "1":
     logic.v2.defer_entries = True      # Stop-Market entries and candle-based stops use Enter via Stop (same
     logic.v2.defer_exits = True        # params['enter_via_stop'] switch as the legacy page)
     print("--- POSITIONS V2 ENABLED ---")
+# Order log (default OFF; enable with env ZB_ORDER_LOG=1; V2 page only): one row per leg order in
+# orders_log.csv + Order History / Closed Positions cards. options_tradebook.csv is unchanged.
+if os.environ.get("ZB_ORDER_LOG") == "1":
+    from order_log import OrderLog
+    logic.order_log = OrderLog(logic, kite)
+    print("--- ORDER LOG ENABLED ---")
 daily_logger = DailyLogger() 
 #ticker.start()
 
@@ -1141,7 +1147,12 @@ def _build_v2_page():
     comp.render_active_alerts()
     comp.render_pattern_indicators()
     render_indicator_alerts_section()
-    comp.render_order_history()
+    if os.environ.get("ZB_ORDER_LOG") == "1":
+        from ui_components import order_log_ui
+        order_log_ui.render_order_history()
+        order_log_ui.render_closed_positions()
+    else:
+        comp.render_order_history()
     ui.timer(1.0, update_ui)
 
 

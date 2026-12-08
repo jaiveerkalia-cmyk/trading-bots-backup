@@ -114,6 +114,7 @@ class LogicEngine:
             try:
                 order_id = kite.place_order(variety=kite.VARIETY_REGULAR, exchange=exchange, tradingsymbol=symbol, transaction_type=txn_type, quantity=qty, product=product, order_type=kite.ORDER_TYPE_MARKET)
                 self.log_action(f"✅ ORDER: {symbol} {txn_type}", f"ID: {order_id}")
+                if getattr(self, 'order_log', None) is not None: self.order_log.note_placed(symbol, txn_type, order_id)   # ZB_ORDER_LOG
                 return True
             except Exception as e:
                 attempts += 1; self.log_action(f"⚠️ RETRY {attempts}: {symbol}", str(e)); time.sleep(1)

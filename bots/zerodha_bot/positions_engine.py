@@ -245,6 +245,7 @@ class PositionsEngine:
         kite = lg.inst_manager.kite
         ok, why = self._orders_open(kite, r['segment'], r['main_symbol'], r['hedge_symbol'], qty, r['buy'])
         if not ok:
+            self._olog_fail('OPEN', why, r['index'], r['main_symbol'], r['hedge_symbol'], qty, 'BUY' if r['buy'] else 'SELL', reason)
             return False, why, None
         legs = [(r['main_token'], r['main_symbol'])] + ([(r['hedge_token'], r['hedge_symbol'])] if r['hedge_token'] else [])
         self._subscribe(legs)
@@ -264,6 +265,7 @@ class PositionsEngine:
         }
         self.positions.append(pos)
         lg.csv_manager.log_open(pos['id'], pos)
+        self._olog_entry('OPEN', pos, qty, m_pr, h_pr if hedge else 0, reason, eval_ltp)
         tag = 'BUY' if r['buy'] else ('HEDGELESS' if not hedge else 'SELL')
         lg.log_action(f"OPENED {self.label(pos)} {tag} x{qty} ({reason})", f"Idx: {eval_ltp:.2f} | M: {r['main_strike']} ({m_pr:.2f})")
         lg.play_sound('open')
@@ -277,6 +279,7 @@ class PositionsEngine:
         buy = pos['direction'] == 'BUY'
         ok, why = self._orders_open(kite, segment, pos['main']['symbol'], pos['hedge']['symbol'] if pos['hedge'] else None, qty, buy)
         if not ok:
+            self._olog_fail('ADD', why, pos['index'], pos['main']['symbol'], pos['hedge']['symbol'] if pos['hedge'] else None, qty, 'BUY' if buy else 'SELL', reason, pos['pos_no'])
             return False, why, None
         m = pos['main']
         m_pr, _ = lg.inst_manager.get_fill_price(m['token'], m['symbol'], segment, qty, is_buy=buy)
@@ -295,6 +298,7 @@ class PositionsEngine:
         pos['qty'] = q0 + qty
         pos['brk_pending'] += 1
         pos['adds'] += 1
+        self._olog_entry('ADD', pos, qty, m_pr, h_pr if pos['hedge'] else 0, reason, eval_ltp)
         mod = getattr(lg.csv_manager, 'log_modify', None)
         if mod:
             mod(pos['id'], pos['qty'], m['entry_price'], h_avg, pos['index_entry_price'])
@@ -343,6 +347,7 @@ class PositionsEngine:
         was_buy = pos['direction'] == 'BUY'
         ok, why = self._orders_close(kite, segment, m['symbol'], h['symbol'] if h else None, qty, was_buy)
         if not ok:
+            self._olog_fail('EXIT', why, pos['index'], m['symbol'], None, qty, 'SELL' if was_buy else 'BUY', reason, pos['pos_no'])
             return False, why, 0.0
         m_curr, m_depth = lg.inst_manager.get_fill_price(m['token'], m['symbol'], segment, qty, is_buy=(not was_buy))
         m_entry = m['entry_price'] if m['entry_price'] > 0 else m_curr
@@ -390,10 +395,57 @@ class PositionsEngine:
         lg.log_action(f"CLOSED {self.label(pos)} ({reason}){part_note}", dtl)
         lg.play_sound('close')
         lg.add_chart_marker(f"Close {pos['type']}", shared_state['pnl']['realized'])
+        self._olog_exit(pos, qty, full, reason, m_curr, h_curr if h else 0, idx_curr, net)
         lg._last_close_pnl = net
         lg._last_close_side = side_label
         lg._closed_this_tick.append({'side': side_label, 'symbol': m['symbol'], 'pnl': net})
         return True, ('Closed' if full else 'Partial exit'), net
+
+    # ------------------------------------------------------------------ order log hooks (ZB_ORDER_LOG)
+    # No-ops unless auto_run set logic.order_log; every hook swallows its own errors so logging can
+    # never affect order placement or PnL.
+    def _olog_entry(self, action, pos, qty, m_pr, h_pr, reason, idx_px):
+        ol = getattr(self.logic, 'order_log', None)
+        if ol is None:
+            return
+        try:
+            if pos['hedge']:
+                ol.leg(pos['hedge']['symbol'], 'BUY', 'HEDGE', action, qty, h_pr, idx_px, reason, pos['pos_no'])
+            ol.leg(pos['main']['symbol'], 'BUY' if pos['direction'] == 'BUY' else 'SELL', 'MAIN', action, qty, m_pr,
+                   idx_px, reason, pos['pos_no'])
+        except Exception:
+            pass
+
+    def _olog_exit(self, pos, qty, full, reason, m_curr, h_curr, idx_px, net):
+        ol = getattr(self.logic, 'order_log', None)
+        if ol is None:
+            return
+        try:
+            action = 'NET' if str(reason).startswith('Netted') else ('EXIT' if full else 'PARTIAL')
+            was_buy = pos['direction'] == 'BUY'
+            ol.leg(pos['main']['symbol'], 'SELL' if was_buy else 'BUY', 'MAIN', action, qty, m_curr, idx_px, reason,
+                   pos['pos_no'], pnl=net)
+            if pos['hedge']:
+                ol.leg(pos['hedge']['symbol'], 'SELL', 'HEDGE', action, qty, h_curr, idx_px, reason, pos['pos_no'])
+        except Exception:
+            pass
+
+    def _olog_fail(self, action, why, index, main_sym, hedge_sym, qty, main_txn, reason, pos_no=''):
+        ol = getattr(self.logic, 'order_log', None)
+        if ol is None:
+            return
+        try:
+            idx_px = get_eval_price(index)
+            if action == 'EXIT':
+                ol.failed(main_sym, main_txn, 'MAIN', action, qty, idx_px, reason, pos_no, why)
+            elif why == 'Hedge Fail':
+                ol.failed(hedge_sym, 'BUY', 'HEDGE', action, qty, idx_px, reason, pos_no, why)
+            else:       # Main Fail: the hedge BUY (if any) was already placed before the main order failed
+                if hedge_sym:
+                    ol.leg(hedge_sym, 'BUY', 'HEDGE', action, qty, '', idx_px, reason, pos_no)
+                ol.failed(main_sym, main_txn, 'MAIN', action, qty, idx_px, reason, pos_no, why)
+        except Exception:
+            pass
 
     def close_all(self, reason='Global Exit', save_pnl=True):
         lg = self.logic

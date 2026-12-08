@@ -452,10 +452,20 @@ def floor_to_collection_slot(now: datetime) -> Optional[datetime]:
     return None
 
 
-def resolve_target_slot(now: datetime) -> Optional[datetime]:
+def resolve_target_slot(
+    now: datetime,
+    last_processed_slot: Optional[datetime] = None,
+) -> Optional[datetime]:
     # On startup between slots, finish setup first but wait for the next slot.
     # Each slot begins collection 10 seconds after the boundary, e.g. 16:45:10.
     # A small grace window avoids skipping a slot because of a tiny wake-up delay.
+    if (
+        last_processed_slot is not None
+        and last_processed_slot.date() == now.date()
+        and last_processed_slot.time() >= LAST_COLLECTION_SLOT
+    ):
+        return None
+
     current_slot = floor_to_collection_slot(now)
     if current_slot is None:
         return None
@@ -473,6 +483,19 @@ def resolve_target_slot(now: datetime) -> Optional[datetime]:
     if next_slot.time() <= LAST_COLLECTION_SLOT:
         return next_slot
     return None
+
+
+def sleep_until_next_open(
+    now: datetime,
+    reason: str,
+    last_closed_until: Optional[datetime],
+) -> datetime:
+    sleep_until = next_market_open(now)
+    sleep_seconds = max(1, int((sleep_until - now).total_seconds()))
+    if last_closed_until != sleep_until:
+        log(f'{reason}, sleeping until {sleep_until:%Y-%m-%d %H:%M:%S}')
+    time.sleep(min(sleep_seconds, 300))
+    return sleep_until
 
 
 def next_market_open(now: datetime) -> datetime:
@@ -558,16 +581,11 @@ def main() -> None:
             last_wait_target = None
 
         if current_slot is None:
-            sleep_until = next_market_open(now)
-            sleep_seconds = max(1, int((sleep_until - now).total_seconds()))
-            if last_closed_until != sleep_until:
-                log(f'Market window closed, sleeping until {sleep_until:%Y-%m-%d %H:%M:%S}')
-                last_closed_until = sleep_until
-            time.sleep(min(sleep_seconds, 300))
+            last_closed_until = sleep_until_next_open(now, 'Market window closed', last_closed_until)
             continue
 
-        last_closed_until = None
         if state is None:
+            last_closed_until = None
             try:
                 # Keep retrying here until auth/instruments become valid.
                 log('Loading auth and MCX instrument metadata')
@@ -582,18 +600,14 @@ def main() -> None:
                 continue
 
         now = datetime.now()
-        target_slot = resolve_target_slot(now)
+        target_slot = resolve_target_slot(now, last_processed_slot)
         if target_slot is None:
-            sleep_until = next_market_open(now)
-            sleep_seconds = max(1, int((sleep_until - now).total_seconds()))
-            if last_closed_until != sleep_until:
-                log(f'No collection slot left today, sleeping until {sleep_until:%Y-%m-%d %H:%M:%S}')
-                last_closed_until = sleep_until
-            time.sleep(min(sleep_seconds, 300))
+            last_closed_until = sleep_until_next_open(now, 'No collection slot left today', last_closed_until)
             continue
 
         target_time = target_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
         if now < target_time:
+            last_closed_until = None
             if last_wait_target != target_slot:
                 log(
                     'Setup complete, waiting for next collection slot at '
@@ -608,10 +622,14 @@ def main() -> None:
         if last_processed_slot == target_slot:
             next_slot = target_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
             if next_slot.time() > LAST_COLLECTION_SLOT:
+                last_closed_until = sleep_until_next_open(now, 'No collection slot left today', last_closed_until)
                 continue
+            last_closed_until = None
             sleep_seconds = max(1, int((next_slot - now).total_seconds()))
             time.sleep(sleep_seconds)
             continue
+
+        last_closed_until = None
 
         try:
             # Stamp rows with the slot time itself so every write lands exactly
