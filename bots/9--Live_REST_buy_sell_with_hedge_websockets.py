@@ -279,7 +279,56 @@ def print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG PREVIEW"
 
 def get_now_str():
     """Returns clean timestamp string 'YYYY-MM-DD HH:MM:SS'"""
-    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    return datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')
+
+def wait_until_epoch(target_ts):
+    """Sleeps coarsely until 2ms before target_ts, then spin-waits so wake-up is NEVER before target_ts and within ~1ms after."""
+    while True:
+        rem = target_ts - time.time()
+        if rem <= 0.002:
+            break
+        if rem > 0.025:
+            time.sleep(min(0.5, rem - 0.020))
+        else:
+            time.sleep(rem - 0.002)
+    while time.time() < target_ts:
+        pass
+
+def wait_for_next_boundary(interval_secs, exit_time_str, last_fired_ts):
+    """Waits until the exact clock-aligned boundary (e.g., HH:MM:00.000 IST for 60s cadence) or exit time."""
+    now_ts = time.time()
+    now_dt = datetime.fromtimestamp(now_ts, IST)
+    exit_h, exit_m = map(int, exit_time_str.split(':'))
+    exit_dt = now_dt.replace(hour=exit_h, minute=exit_m, second=0, microsecond=0)
+    exit_ts = exit_dt.timestamp()
+
+    if now_ts >= exit_ts:
+        return True, now_dt, now_dt, False, False, now_ts
+
+    midnight = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    secs_today = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+    step_mon = max(1, int(interval_secs))
+
+    while True:
+        next_mon_secs = ((secs_today // step_mon) + 1) * step_mon
+        next_min_secs = ((secs_today // 60) + 1) * 60
+        target_secs = min(next_mon_secs, next_min_secs)
+        target_dt = midnight + timedelta(seconds=target_secs)
+        target_ts = target_dt.timestamp()
+        if target_ts > last_fired_ts:
+            break
+        secs_today += 1
+
+    if exit_ts <= target_ts:
+        wait_until_epoch(exit_ts)
+        return True, exit_dt, datetime.now(IST), False, False, exit_ts
+
+    wait_until_epoch(target_ts)
+    capture_dt = datetime.now(IST)
+    if time.time() >= exit_ts:
+        return True, exit_dt, capture_dt, False, False, exit_ts
+
+    return False, target_dt, capture_dt, (target_secs == next_mon_secs), (target_secs == next_min_secs), target_ts
 
 def commission(quantity, buy_price, sell_price):
     """
@@ -1271,12 +1320,13 @@ def run_trading_process():
             tick_client.subscribe([spot_token])
             print(f"[{get_now_str()}] Pre-subscribed spot index token {spot_token} ({spot_sym_full}) to WebSocket.", flush=True)
         
-        # 6. Wait for Start Time
-        print(f"\n[{get_now_str()}] Waiting for Start Time: {config['start']}...", flush=True)
-        while True:
-            now_str = datetime.now().strftime("%H:%M")
-            if now_str >= config['start']: break
-            time.sleep(1)
+        # 6. Wait for Start Time (exact .000 alignment)
+        print(f"\n[{get_now_str()}] Waiting for Start Time: {config['start']}:00.000...", flush=True)
+        start_h, start_m = map(int, config['start'].split(':'))
+        now_ist_start = datetime.now(IST)
+        start_target_ts = now_ist_start.replace(hour=start_h, minute=start_m, second=0, microsecond=0).timestamp()
+        if time.time() < start_target_ts:
+            wait_until_epoch(start_target_ts)
             
         # 7. Levels
         print(f"\n[{get_now_str()}] --- CALCULATING LEVELS ---", flush=True)
@@ -1490,6 +1540,7 @@ def run_trading_process():
         last_monitored_marker = (-1, -1)
         last_pnl_print_minute = -1
         last_print_minute = datetime.now(IST).minute
+        last_boundary_ts = -1.0
         
         # --- CLOSING HELPER FUNCTIONS ---
         
@@ -1671,35 +1722,13 @@ def run_trading_process():
             b_ok = close_buy_legs(reason)
             return p_ok and c_ok and b_ok
 
-        print(f"[{get_now_str()}] Starting Main Loop (Monitoring Interval: {MONITORING_INTERVAL_SECONDS}s)...", flush=True)
+        print(f"[{get_now_str()}] Starting Main Loop (Monitoring Interval: {MONITORING_INTERVAL_SECONDS}s | Exact Boundary Mode)...", flush=True)
         while True:
-            time.sleep(0.5)
-            now = datetime.now(IST)
-            
-            if now.strftime("%H:%M") >= config['exit']:
-                if close_all_positions("Time_Exit"):
-                    break
-                print(f"[{get_now_str()}] [RETRY] One or more legs still open after Time_Exit. Retrying in 1s...", flush=True)
-                time.sleep(1)
-                continue
-                
-            current_second_marker = (now.minute, now.second)
-            if MONITORING_INTERVAL_SECONDS >= 60:
-                interval_mins = max(1, MONITORING_INTERVAL_SECONDS // 60)
-                is_monitoring_tick = (now.second == 0 and now.minute % interval_mins == 0) and (current_second_marker != last_monitored_marker)
-            else:
-                is_monitoring_tick = (now.second % MONITORING_INTERVAL_SECONDS == 0) and (current_second_marker != last_monitored_marker)
+            is_exit_time, boundary_dt, capture_dt, mon_due, min_due, last_boundary_ts = wait_for_next_boundary(
+                MONITORING_INTERVAL_SECONDS, config['exit'], last_boundary_ts
+            )
 
-            is_minute_tick = (now.second == 0) and (now.minute != last_pnl_print_minute)
-
-            if not is_monitoring_tick and not is_minute_tick:
-                continue
-
-            if is_monitoring_tick:
-                last_monitored_marker = current_second_marker
-            if is_minute_tick:
-                last_pnl_print_minute = now.minute
-
+            # Immediately snapshot prices under lock BEFORE any checks/logging
             with tick_lock:
                 ltp_put = live_market_data.get(token_entry_put, 0)
                 ltp_call = live_market_data.get(token_entry_call, 0)
@@ -1708,6 +1737,27 @@ def run_trading_process():
                 ltp_buy_put = live_market_data.get(token_buy_pe, 0) if token_buy_pe else 0
                 ltp_buy_call = live_market_data.get(token_buy_ce, 0) if token_buy_ce else 0
                 ltp_index = live_market_data.get(token_spot_index, 0) if (INDEX_BASED_ENTRY and token_spot_index) else 0
+
+            now = boundary_dt
+
+            if is_exit_time:
+                if close_all_positions("Time_Exit"):
+                    break
+                print(f"[{get_now_str()}] [RETRY] One or more legs still open after Time_Exit. Retrying in 1s...", flush=True)
+                time.sleep(1)
+                continue
+
+            current_second_marker = (now.minute, now.second)
+            is_monitoring_tick = mon_due and (current_second_marker != last_monitored_marker)
+            is_minute_tick = min_due and (now.minute != last_pnl_print_minute)
+
+            if not is_monitoring_tick and not is_minute_tick:
+                continue
+
+            if is_monitoring_tick:
+                last_monitored_marker = current_second_marker
+            if is_minute_tick:
+                last_pnl_print_minute = now.minute
                 
             if ltp_put == 0 or ltp_call == 0: continue
             risk_checks_enabled = now.hour > config.get('skip_till_hour', 8)
@@ -1717,7 +1767,7 @@ def run_trading_process():
             # --- ENTRIES ---
             if INDEX_BASED_ENTRY:
                 if ltp_index == 0:
-                    if datetime.now().minute != last_print_minute:
+                    if now.minute != last_print_minute:
                         print(f"[{get_now_str()}] Index Based Entry | WARNING: index LTP is 0 (WebSocket not ticked yet?). Skipping entry checks this iteration.", flush=True)
                     put_entry_condition  = False
                     call_entry_condition = False
@@ -1852,11 +1902,13 @@ def run_trading_process():
                 print(f"!!! SKIP-HOUR LOSS BYPASS TRIGGERED: Net PnL {total_net_pnl:.2f} <= {bypass_loss_limit:.2f} while normal risk checks are skipped !!!", flush=True)
                 if close_all_positions(f"Skip_Hour_Loss_Bypass_({total_net_pnl:.2f})"):
                     break
+                time.sleep(1)
                 continue
             
-            # --- MINUTE LOG (Runs at :00s) ---
+            # --- MINUTE LOG (Runs at exact :00.000s) ---
             if is_minute_tick or (now.minute != last_print_minute and now.second == 0):
-                print(f"\n[STATUS {now.strftime('%H:%M:00')}] Net PnL: {round(current_net_pnl + final_realized_pnl, 2)} (Gross: {round(gross_pnl + final_realized_pnl, 2)} - Comm: {round(comm_curr, 2)})", flush=True)
+                cap_ms = capture_dt.strftime('%H:%M:%S.%f')[:-3]
+                print(f"\n[STATUS {now.strftime('%H:%M:%S')} | Capture: {cap_ms}] Net PnL: {round(current_net_pnl + final_realized_pnl, 2)} (Gross: {round(gross_pnl + final_realized_pnl, 2)} - Comm: {round(comm_curr, 2)})", flush=True)
                 print(f"STRIKES    | PUT: {entry_put_strike} PE ({sym_entry_put}) | CALL: {entry_call_strike} CE ({sym_entry_call})" + (f" | HEDGE PE: {hedge_put_strike} | HEDGE CE: {hedge_call_strike}" if not HEDGELESS_MODE else " | HEDGES: DISABLED") + (f" | BUY PE: {buy_strike_pe} | BUY CE: {buy_strike_ce}" if use_buy_legs else ""), flush=True)
                 print(f"RISK INFO  | Put Thresh: {threshold_put:.2f} | Put Stop: {stop_put:.2f} | Call Thresh: {threshold_call:.2f} | Call Stop: {stop_call:.2f} | Global Stop: {-GLOBAL_MAX_LOSS:.2f} | Stops Active: {'YES' if risk_checks_enabled else 'NO (SKIPPED)'}", flush=True)
                 if INDEX_BASED_ENTRY:
@@ -1963,6 +2015,7 @@ def run_trading_process():
             if risk_checks_enabled and (net_main_total > GLOBAL_PROFIT_TARGET or net_main_total < -GLOBAL_MAX_LOSS):
                 if close_all_positions(f"Global_Target_({net_main_total:.2f})"):
                     break
+                time.sleep(1)
 
         # 8. End of Day Cleanup
         if tick_client:
