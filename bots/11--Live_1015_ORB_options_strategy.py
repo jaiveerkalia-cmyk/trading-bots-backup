@@ -84,38 +84,38 @@ INDIA_VIX_QUOTE_SYM         = "NSE:INDIA VIX"
 
 INSTRUMENT_SPECS = {
     'NIFTY 50': {
-        'sym': 'NIFTY',
-        'exchange': 'NFO',          # Options trading exchange
-        'index_exchange': 'NSE',    # Spot index exchange
-        'charge_exchange': 'NSE',   # Statutory fee schedule (0.03553%)
-        'instrument_token': 256265, # NSE NIFTY 50 Index Token
-        'lot_size': 65,
-        'strike_diff': 50,
-        'sl_2l_b12': 24.5,
-        'sl_1l_b12': 49.0,
-        'sl_2l_b3': 22.0,
-        'sl_1l_b3': 44.0,
-        'crisis_buy_sl': 49.0,
-        'floor_low_vix': 85.0,
-        'floor_normal_0dte': 85.0,
-        'dust_default': 1.0,
+        'sym': 'NIFTY',             # Underlying name matched in instrument_tokens.csv
+        'exchange': 'NFO',          # Derivatives exchange for option quotes and orders
+        'index_exchange': 'NSE',    # Cash exchange for the underlying spot index
+        'charge_exchange': 'NSE',   # Exchange rate used in commission() (0.03553% txn fee)
+        'instrument_token': 256265, # Kite token for NIFTY 50 spot 5m candles and Redis ticks
+        'lot_size': 65,             # Contract multiplier (option quantity per 1 lot)
+        'strike_diff': 50,          # Strike interval in index points
+        'sl_2l_b12': 24.5,          # Fallback Hard SL (option pts) for B1/B2 on 2 lots
+        'sl_1l_b12': 49.0,          # Fallback Hard SL (option pts) for B1/B2 on 1 lot (VIX 20-35)
+        'sl_2l_b3': 22.0,           # Fallback tighter Hard SL (option pts) for B3 on 2 lots
+        'sl_1l_b3': 44.0,           # Fallback tighter Hard SL (option pts) for B3 on 1 lot (VIX 20-35)
+        'crisis_buy_sl': 49.0,      # Fallback Hard SL (option pts below entry) for VIX > 35 Crisis Buy
+        'floor_low_vix': 85.0,      # Fallback min ATM Bid (Rs.) in Low VIX before stepping 1-ITM
+        'floor_normal_0dte': 85.0,  # Fallback min ATM Bid (Rs.) in Low/Normal VIX (< 17) before 1-ITM
+        'dust_default': 1.0,        # Fallback Dust Exit price (Rs.) to close near-zero shorts early
     },
     'SENSEX': {
-        'sym': 'SENSEX',
-        'exchange': 'BFO',          # Options trading exchange
-        'index_exchange': 'BSE',    # Spot index exchange
-        'charge_exchange': 'BSE',   # Statutory fee schedule (0.03250%)
-        'instrument_token': 265,    # BSE SENSEX Index Token
-        'lot_size': 20,
-        'strike_diff': 100,
-        'sl_2l_b12': 79.5,
-        'sl_1l_b12': 159.0,
-        'sl_2l_b3': 71.5,
-        'sl_1l_b3': 143.0,
-        'crisis_buy_sl': 159.0,
-        'floor_low_vix': 275.0,
-        'floor_normal_0dte': 275.0,
-        'dust_default': 3.0,
+        'sym': 'SENSEX',            # Underlying name matched in instrument_tokens.csv
+        'exchange': 'BFO',          # Derivatives exchange for option quotes and orders
+        'index_exchange': 'BSE',    # Cash exchange for the underlying spot index
+        'charge_exchange': 'BSE',   # Exchange rate used in commission() (0.03250% txn fee)
+        'instrument_token': 265,    # Kite token for SENSEX spot 5m candles and Redis ticks
+        'lot_size': 20,             # Contract multiplier (option quantity per 1 lot)
+        'strike_diff': 100,         # Strike interval in index points
+        'sl_2l_b12': 79.5,          # Fallback Hard SL (option pts) for B1/B2 on 2 lots
+        'sl_1l_b12': 159.0,         # Fallback Hard SL (option pts) for B1/B2 on 1 lot (VIX 20-35)
+        'sl_2l_b3': 71.5,           # Fallback tighter Hard SL (option pts) for B3 on 2 lots
+        'sl_1l_b3': 143.0,          # Fallback tighter Hard SL (option pts) for B3 on 1 lot (VIX 20-35)
+        'crisis_buy_sl': 159.0,     # Fallback Hard SL (option pts below entry) for VIX > 35 Crisis Buy
+        'floor_low_vix': 275.0,     # Fallback min ATM Bid (Rs.) in Low VIX before stepping 1-ITM
+        'floor_normal_0dte': 275.0, # Fallback min ATM Bid (Rs.) in Low/Normal VIX (< 17) before 1-ITM
+        'dust_default': 3.0,        # Fallback Dust Exit price (Rs.) to close near-zero shorts early
     },
 }
 
@@ -156,46 +156,48 @@ CONFIG = {
             'skip': False,
             'live_mode_1s': 0,
             'live_mode_60s': 0,
-            'low_normal_atm_floor': 85.0,
-            'elevated_strike_rule': 'ATM',
-            'elevated_otm_floor': 0.0,
+            'low_normal_atm_floor': 85.0,    # VIX < 17: min ATM Bid (Rs.); if lower, step 1-ITM
+            'elevated_strike_rule': 'ATM',   # VIX 17-20: sell ATM (avoids 1-OTM on Nifty)
+            'elevated_otm_floor': 0.0,       # VIX 17-20: N/A for ATM rule (0 = no OTM floor)
         },
         2: {  # Tuesday — Sensex (2 DTE)
             'index': 'SENSEX',
             'skip': False,
             'live_mode_1s': 0,
             'live_mode_60s': 0,
-            'low_normal_atm_floor': 275.0,
-            'elevated_strike_rule': '1OTM',
-            'elevated_otm_floor': 0.0,
+            'low_normal_atm_floor': 275.0,   # VIX < 17: min ATM Bid (Rs.); if lower, step 1-ITM
+            'elevated_strike_rule': '1OTM',  # VIX 17-20: sell 1-OTM on Sensex
+            'elevated_otm_floor': 0.0,       # VIX 17-20: no Bid floor on non-0-DTE (pure 1-OTM)
         },
         3: {  # Wednesday — Sit Out (auto-runs SENSEX 0-DTE if Thu is exchange holiday)
             'index': 'SENSEX',
-            'skip': True,
+            'skip': False,
             'live_mode_1s': 0,
             'live_mode_60s': 0,
-            'low_normal_atm_floor': 275.0,
-            'elevated_strike_rule': '1OTM',
-            'elevated_otm_floor': 125.0,
+            'low_normal_atm_floor': 275.0,   # VIX < 17: min ATM Bid (Rs.); if lower, step 1-ITM
+            'elevated_strike_rule': '1OTM',  # VIX 17-20: sell 1-OTM on Sensex
+            'elevated_otm_floor': 125.0,     # VIX 17-20: min 1-OTM Bid (Rs.) on shifted 0-DTE; else ATM
         },
         4: {  # Thursday — Sensex (0 DTE)
             'index': 'SENSEX',
             'skip': False,
             'live_mode_1s': 0,
             'live_mode_60s': 0,
-            'low_normal_atm_floor': 275.0,
-            'elevated_strike_rule': '1OTM',
-            'elevated_otm_floor': 125.0,
+            'low_normal_atm_floor': 275.0,   # VIX < 17: min ATM Bid (Rs.); if lower, step 1-ITM
+            'elevated_strike_rule': '1OTM',  # VIX 17-20: sell 1-OTM on Sensex
+            'elevated_otm_floor': 125.0,     # VIX 17-20: min 1-OTM Bid (Rs.) on 0-DTE; else fall back to ATM
         },
         5: {  # Friday — Nifty 50 (1-2 DTE)
             'index': 'NIFTY 50',
             'skip': False,
             'live_mode_1s': 0,
             'live_mode_60s': 0,
-            'low_normal_atm_floor': 85.0,
-            'elevated_strike_rule': 'ATM',
-            'elevated_otm_floor': 0.0,
+            'low_normal_atm_floor': 85.0,    # VIX < 17: min ATM Bid (Rs.); if lower, step 1-ITM
+            'elevated_strike_rule': 'ATM',   # VIX 17-20: sell ATM (avoids 1-OTM on Nifty)
+            'elevated_otm_floor': 0.0,       # VIX 17-20: N/A for ATM rule (0 = no OTM floor)
         },
+
+
     },
 
     # ---- Capital Base (for Fixed Target % Calculation) & Lot Sizing ----
@@ -209,76 +211,76 @@ CONFIG = {
     'crisis_buy_target_delta': 0.75,      # Deep-ITM target absolute delta
 
     # ---- Hard SL Distances (Option Points) ----
-    'sl_2l_b12_nifty': 24.5,
-    'sl_2l_b3_nifty': 22.0,
-    'crisis_buy_sl_nifty': 49.0,
+    'sl_2l_b12_nifty': 24.5,                 # Hard SL (pts above entry) for Nifty B1/B2 on 2 lots
+    'sl_2l_b3_nifty': 22.0,                  # Tighter Hard SL (pts) for Nifty B3 on 2 lots
+    'crisis_buy_sl_nifty': 49.0,             # Hard SL (pts below entry) for Nifty VIX > 35 Crisis Buy
 
-    'sl_2l_b12_sensex': 79.5,
-    'sl_2l_b3_sensex': 71.5,
-    'crisis_buy_sl_sensex': 159.0,
-    'high_vix_sl_mult': 2.0,              # Applied to sl_2l_* unless sl_1l_* overridden
+    'sl_2l_b12_sensex': 79.5,                # Hard SL (pts above entry) for Sensex B1/B2 on 2 lots
+    'sl_2l_b3_sensex': 71.5,                 # Tighter Hard SL (pts) for Sensex B3 on 2 lots
+    'crisis_buy_sl_sensex': 159.0,           # Hard SL (pts below entry) for Sensex VIX > 35 Crisis Buy
+    'high_vix_sl_mult': 2.0,                 # SL multiplier in VIX 20-35 (1L) unless sl_1l_* overridden
 
     # ---- VIX Regime Thresholds (Prior-Day India VIX Close) ----
-    'vix_low_thresh': 12.0,
-    'vix_normal_thresh': 17.0,
-    'vix_elevated_thresh': 20.0,
-    'vix_crisis_thresh': 35.0,
-    'enable_crisis_buy': True,            # False = Sit Out at VIX > 35; True = Next-Week Deep-ITM Buy
+    'vix_low_thresh': 12.0,                  # Upper bound for LOW regime (< 12)
+    'vix_normal_thresh': 17.0,               # Upper bound for NORMAL regime (12 to < 17)
+    'vix_elevated_thresh': 20.0,             # Upper bound for ELEVATED regime (17 to < 20)
+    'vix_crisis_thresh': 35.0,               # Upper bound for HIGH_THROTTLE (20 to <= 35); > 35 = CRISIS
+    'enable_crisis_buy': True,               # True = Deep-ITM next-week buy at VIX > 35; False = sit out
 
     # ---- Default Strike & Bid-Floor Rules ----
-    'low_normal_strike_rule': 'ATM_OR_1ITM',
-    'low_normal_atm_floor_nifty': 85.0,
-    'low_normal_atm_floor_sensex': 275.0,
-    'elevated_strike_nifty': 'ATM',
-    'elevated_strike_sensex': '1OTM',
-    'elevated_atm_floor': 0.0,
-    'elevated_otm_floor_sensex_0dte': 125.0,
-    'elevated_otm_floor_sensex_nondte': 0.0,
-    'high_vix_strike_rule': 'ATM',
-    'high_vix_atm_floor': 0.0,
-    'high_vix_otm_floor': 0.0,
-    'spot_room_pct_normal': 0.0020,       # Intrabar SL-miss audit diagnostic (VIX < 20)
-    'spot_room_pct_high': 0.0040,         # Intrabar SL-miss audit diagnostic (VIX >= 20)
+    'low_normal_strike_rule': 'ATM_OR_1ITM', # Strike rule for VIX < 17 (ATM, stepping 1-ITM below floor)
+    'low_normal_atm_floor_nifty': 85.0,      # Min Nifty ATM Bid (Rs.) in VIX < 17 before stepping 1-ITM
+    'low_normal_atm_floor_sensex': 275.0,    # Min Sensex ATM Bid (Rs.) in VIX < 17 before stepping 1-ITM
+    'elevated_strike_nifty': 'ATM',          # Nifty strike rule in VIX 17-20 (avoids 1-OTM)
+    'elevated_strike_sensex': '1OTM',        # Sensex strike rule in VIX 17-20
+    'elevated_atm_floor': 0.0,               # Optional ATM Bid floor (Rs.) if elevated rule is ATM_OR_1ITM
+    'elevated_otm_floor_sensex_0dte': 125.0, # Min Sensex 0-DTE 1-OTM Bid (Rs.) in VIX 17-20; else ATM
+    'elevated_otm_floor_sensex_nondte': 0.0, # Min Sensex non-0-DTE 1-OTM Bid (Rs.) in VIX 17-20 (0 = none)
+    'high_vix_strike_rule': 'ATM',           # Strike rule in VIX 20-35 ('ATM', 'ATM_OR_1ITM', or '1OTM')
+    'high_vix_atm_floor': 0.0,               # Optional ATM Bid floor (Rs.) in VIX 20-35
+    'high_vix_otm_floor': 0.0,               # Optional 1-OTM Bid floor (Rs.) in VIX 20-35
+    'spot_room_pct_normal': 0.0020,          # 5m intrabar SL-miss audit warning (0.20% spot move, VIX < 20)
+    'spot_room_pct_high': 0.0040,            # 5m intrabar SL-miss audit warning (0.40% spot move, VIX >= 20)
 
     # ---- Session Timing (IST) ----
-    'or_start_time': '09:15',
-    'or_end_time': '10:15',
-    'b1_cutoff_0dte': '14:00',
-    'b1_cutoff_non_expiry': '14:30',
-    'b2_stop_cutoff': '14:00',
-    'b3_cutoff': '14:30',
-    'eod_exit_time': '15:25',
+    'or_start_time': '09:15',                # Start of Opening Range and daily anchored TWAP
+    'or_end_time': '10:15',                  # End of 1-Hr Opening Range (locks ORH/ORL after 10:10 bar)
+    'b1_cutoff_0dte': '14:00',               # Latest B1 entry/confirmation time on 0-DTE expiry days
+    'b1_cutoff_non_expiry': '14:30',         # Latest B1 entry/confirmation time on non-expiry days
+    'b2_stop_cutoff': '14:00',               # Latest B1 stop-out time eligible to trigger B2 TWAP gate
+    'b3_cutoff': '14:30',                    # Latest time for B2 confirmation, B3 arm/reclaim, & B3 confirm
+    'eod_exit_time': '15:25',                # Mandatory EOD square-off time for any open position
 
     # ---- Bullet Rules & Toggles ----
-    'entry_mode': 'HIGH_LOW',             # 'CLOSE' or 'HIGH_LOW'
-    'b2_allow_after_be': True,
-    'b2_confirm_bar_break': False,        # Applies in 'CLOSE' mode; 'HIGH_LOW' always confirms
-    'enable_bullet_3': True,
+    'entry_mode': 'HIGH_LOW',                # 'CLOSE' = 5m close entry; 'HIGH_LOW' = spot break of bar H/L
+    'b2_allow_after_be': True,               # True = allow B2 flip after BE_SLM exit (not only HARD_SLM)
+    'b2_confirm_bar_break': False,           # In 'CLOSE' mode, require stop-bar H/L break before B2 entry
+    'enable_bullet_3': True,                 # Enable B3 ORH/ORL reclaim on red days (<= 14:30, non-Friday)
 
     # ---- Trade Management Toggles (Evaluated on NET MTM) ----
-    'use_breakeven': False,
-    'be_trigger_2l': 5000.0,
-    'be_trigger_1l': 2500.0,
-    'be_confirm_on_5m_close': True,
+    'use_breakeven': False,                  # Toggle Stage 2 move-to-net-breakeven SL ratchet
+    'be_trigger_2l': 5000.0,                 # Trade Net MTM (Rs.) to move SL to net BE on 2 lots (VIX < 20)
+    'be_trigger_1l': 2500.0,                 # Trade Net MTM (Rs.) to move SL to net BE on 1 lot (VIX 20-35)
+    'be_confirm_on_5m_close': True,          # True = check BE only on 5m bar close; False = every monitor tick
 
-    'use_step_trail': False,
-    'trail_start_mtm': 10000.0,
-    'trail_step_mtm': 2500.0,
-    'trail_lock_offset': 2500.0,
-    'trail_confirm_on_5m_close': True,
+    'use_step_trail': False,                 # Toggle Stage 3 uncapped Day Net MTM profit-floor trail
+    'trail_start_mtm': 10000.0,              # Day Net MTM (Rs.) required to arm the step-trail floor
+    'trail_step_mtm': 2500.0,                # Day Net MTM increment (Rs.) per upward floor ratchet
+    'trail_lock_offset': 2500.0,             # Buffer (Rs.) locked below each reached trail milestone
+    'trail_confirm_on_5m_close': True,       # True = ratchet floor only on 5m close; False = every monitor tick
 
-    'use_fixed_target': False,
-    'fixed_target_mtm': 1.0,              # % of starting_capital (1.0 = Rs. 10,000 on 10L)
+    'use_fixed_target': False,               # True = exit immediately and lock day at fixed Day Net MTM target
+    'fixed_target_mtm': 1.0,                 # Fixed target as % of starting_capital (1.0 = Rs. 10,000 on 10L)
 
-    'use_dust_exit': True,
-    'dust_price_nifty': 1.0,              # Exit short Nifty option if LTP < Rs. 1.0
-    'dust_price_sensex': 3.0,             # Exit short Sensex option if LTP < Rs. 3.0
+    'use_dust_exit': True,                   # Close short option early when LTP drops below dust threshold
+    'dust_price_nifty': 1.0,                 # Exit short Nifty option if LTP < Rs. 1.0
+    'dust_price_sensex': 3.0,                # Exit short Sensex option if LTP < Rs. 3.0
 
     # ---- Optional Step 0 Crash Wings ----
-    'use_crash_wings': False,
-    'wing_min_price': 2.0,
-    'wing_max_price': 5.0,
-    'wing_target_price': 3.5,
+    'use_crash_wings': False,                # Buy far-OTM same-side hedge wing before shorting main leg
+    'wing_min_price': 2.0,                   # Minimum acceptable Ask price (Rs.) when scanning crash wings
+    'wing_max_price': 5.0,                   # Maximum acceptable Ask price (Rs.) when scanning crash wings
+    'wing_target_price': 3.5,                # Preferred Ask price (Rs.) to pick closest matching wing
 
     # ---- Logging (Light-Mode Dozzle ANSI + Plain File Mirror) ----
     'use_ansi_colors': True,
