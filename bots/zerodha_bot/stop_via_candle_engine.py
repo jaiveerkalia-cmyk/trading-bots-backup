@@ -194,6 +194,7 @@ class StopViaCandleEngine:
             'id': self._next_id, 'v2': True, 'kind': 'premium_stop' if premium else 'index_stop', 'slot': kind,
             'pos_id': pos_id, 'side': label, 'interval': interval, 'boundary_time': now.replace(second=0, microsecond=0),
             'index_name': index_name, 'is_downside': is_downside, 'reason': reason, 'qty': qty,
+            'orig_trigger': _to_float(pos['exits'][kind].get('val')) or None,   # candle close is verified against this (_try_fetch)
             'status': 'awaiting_fetch', 'first_attempt_at': None, 'trigger_price': None,
         }
         if premium:
@@ -214,6 +215,7 @@ class StopViaCandleEngine:
             'id': self._next_id, 'v2': True, 'kind': 'entry', 'card': card, 'side': title,
             'interval': interval, 'boundary_time': now.replace(second=0, microsecond=0),
             'index_name': index_name, 'is_downside': is_downside, 'lots': lots, 'strike_offset': strike_offset,
+            'orig_trigger': _to_float(params.get(f'{card}_trigger_price')) or None,   # candle close is verified against this (_try_fetch)
             'new_stop': new_stop, 'new_target': new_target, 'reason': reason, 'net_ok': bool(net_ok),
             'status': 'awaiting_fetch', 'first_attempt_at': None, 'trigger_price': None,
         }
@@ -428,8 +430,22 @@ class StopViaCandleEngine:
         self.logic_engine.log_action(
             f"🕯️ ENTER VIA STOP: {job['side']} {job['kind']} matched {interval} candle "
             f"{last_candle_start.strftime('%H:%M')}-{job['boundary_time'].strftime('%H:%M')} "
-            f"(H:{high} L:{low})"
+            f"(H:{high} L:{low} O:{target_candle.get('open')} C:{target_candle.get('close')})"
         )
+
+        # V2 close verification: the deferring check ran on the first tick of the NEW candle, which is not the
+        # closed candle's close. Place the stop only if that candle's actual close is beyond the ORIGINAL trigger
+        # (downside: close <= trigger, upside: close >= trigger); otherwise place nothing and re-arm the original.
+        orig = job.get('orig_trigger')
+        if job.get('v2') and orig is not None:
+            close = _to_float(target_candle.get('close'))
+            if close is None:
+                self._maybe_give_up(job, now, "candle missing close")
+                return
+            if not ((close <= orig) if job['is_downside'] else (close >= orig)):
+                self._rearm_unconfirmed(job, orig, close)
+                job['status'] = 'dropped'
+                return
 
         # Tick buffer: index-specific and user-configurable from the UI for entry/index_stop
         # jobs (config.get_enter_via_stop_tick(), reading params['enter_via_stop_tick_nifty']/
@@ -446,6 +462,38 @@ class StopViaCandleEngine:
 
         self._handoff(job, trigger_price)
         job['status'] = 'dropped'
+
+    def _rearm_unconfirmed(self, job, orig, close):
+        """V2 only. The closed candle's CLOSE was not beyond the ORIGINAL trigger, so nothing is placed: the
+        original entry / stop goes back to waiting (same trigger and period) for the next candle. A manual
+        change made meanwhile always wins; nothing is re-armed after EOD_TIME."""
+        eng = getattr(self.logic_engine, 'v2', None)
+        log = self.logic_engine.log_action
+        side, interval = job['side'], job['interval']
+        log(f"🕯️ ENTER VIA STOP: {side} {job['kind']} - {interval} close {close:.2f} not beyond trigger {orig:.2f}, nothing placed; waiting for next {interval} close")
+        if eng is None:
+            return
+        if job['kind'] == 'entry':
+            card = job['card']
+            if params.get(f'{card}_armed', False):
+                return
+            if self._past_eod():
+                params[f'{card}_net_ok'] = False
+                log(f"ℹ️ ENTER VIA STOP: {side} entry dropped - past end of day")
+                return
+            params[f'{card}_armed_at'] = datetime.now()
+            params[f'{card}_armed'] = True
+            return
+        pos = eng.find(job['pos_id'])
+        if pos is None:
+            return
+        slot = pos['exits'][job['slot']]
+        if slot['state'] != 'deferred':
+            return
+        if self._past_eod():
+            slot.update(val='', period='Current', active=False, state='off')
+            return
+        slot.update(active=True, state='working')
 
     def _maybe_give_up(self, job, now, status_msg):
         if job['first_attempt_at'] and (now - job['first_attempt_at']).total_seconds() > MAX_RETRY_SECONDS:
