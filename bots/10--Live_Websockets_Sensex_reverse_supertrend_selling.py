@@ -66,22 +66,27 @@ else:
 # Keys: 0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday
 # ─────────────────────────────────────────────────────────────────────────────
 DAY_CONFIG = {
+    ######## Monday #######
     0: {'lots_num': 3, 'live_mode': 0, 'start_time': '09:20', 'consistency_time': '09:30',
         'supertrend_period': 3, 'stop_percent': 75, 'global_stop_per_lot': 40000,
         'hedgeless_mode': 1, 'itm_gap': 2, 'atr_stop_multiplier': 20.0, 'atr_tp_multiplier': 10.0,
         'max_positions_per_day': 3, 'entry_on_open': 1, 'position_cutoff_time': '15:15', 'exit_time': '15:19'},
+    ######## Tuesday #######
     1: {'lots_num': 3, 'live_mode': 0, 'start_time': '09:20', 'consistency_time': '09:30',
         'supertrend_period': 3, 'stop_percent': 75, 'global_stop_per_lot': 40000,
         'hedgeless_mode': 1, 'itm_gap': 2, 'atr_stop_multiplier': 20.0, 'atr_tp_multiplier': 10.0,
         'max_positions_per_day': 3, 'entry_on_open': 1, 'position_cutoff_time': '15:15', 'exit_time': '15:19'},
-    2: {'lots_num': 3, 'live_mode': 0, 'start_time': '09:30', 'consistency_time': '09:30',
-        'supertrend_period': 3, 'stop_percent': 75, 'global_stop_per_lot': 5000,
+    ######## Wednesday #######
+    2: {'lots_num': 3, 'live_mode': 0, 'start_time': '09:20', 'consistency_time': '09:30',
+        'supertrend_period': 3, 'stop_percent': 75, 'global_stop_per_lot': 3000,
         'hedgeless_mode': 1, 'itm_gap': 2, 'atr_stop_multiplier': 20.0, 'atr_tp_multiplier': 20.0,
-        'max_positions_per_day': 2, 'entry_on_open': 0, 'position_cutoff_time': '15:15', 'exit_time': '15:19'},
+        'max_positions_per_day': 2, 'entry_on_open': 0, 'position_cutoff_time': '15:15', 'exit_time': '15:25'},
+    ######## Thursday #######
     3: {'lots_num': 3, 'live_mode': 0, 'start_time': '09:20', 'consistency_time': '09:30',
-        'supertrend_period': 3, 'stop_percent': 75, 'global_stop_per_lot': 40000,
-        'hedgeless_mode': 1, 'itm_gap': 2, 'atr_stop_multiplier': 2.0, 'atr_tp_multiplier': 10.0,
-        'max_positions_per_day': 2, 'entry_on_open': 0, 'position_cutoff_time': '15:15', 'exit_time': '15:19'},
+        'supertrend_period': 3, 'stop_percent': 75, 'global_stop_per_lot': 3000,
+        'hedgeless_mode': 1, 'itm_gap': 2, 'atr_stop_multiplier': 20.0, 'atr_tp_multiplier': 20.0,
+        'max_positions_per_day': 2, 'entry_on_open': 0, 'position_cutoff_time': '15:15', 'exit_time': '15:25'},
+    ######## Friday #######
     4: {'lots_num': 3, 'live_mode': 0, 'start_time': '09:20', 'consistency_time': '09:30',
         'supertrend_period': 3, 'stop_percent': 75, 'global_stop_per_lot': 40000,
         'hedgeless_mode': 1, 'itm_gap': 2, 'atr_stop_multiplier': 20.0, 'atr_tp_multiplier': 10.0,
