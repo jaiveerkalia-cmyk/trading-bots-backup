@@ -1,16 +1,31 @@
 import csv
 import gc
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import time
+import traceback
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from kiteconnect import KiteConnect
 
 
-# CSV structure must stay identical to the existing downstream files.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+COMMON_DIR = os.path.abspath(os.path.join(BASE_DIR, '..', 'common'))
+
+AUTH_PATH = '/app/config/auth.txt'
+PARQUET_OUTPUT_ROOT = '/app/data/MCX_options_data'
+DATA_ROOT = PARQUET_OUTPUT_ROOT
+LIVE_TMP_ROOT = os.environ.get('MCX_OPTIONS_LIVE_TMP_DIR') or '/app/data/_mcx_options_live_tmp'
+LOG_DIR_ROOT = '/app/data/logs/mcx_options_chain'
+
 HEADER = [
     'Expiry date',
     'Date',
@@ -25,17 +40,37 @@ HEADER = [
     'OI-Put',
     'Underlying Price',
 ]
+
 POLL_INTERVAL_MINUTES = 15
+PREP_START_TIME = dt_time(8, 55)
 MARKET_OPEN_TIME = dt_time(9, 0)
 LAST_COLLECTION_SLOT = dt_time(23, 30)
+NSE_PRIORITY_START = dt_time(9, 10)
+NSE_PRIORITY_END = dt_time(15, 50)
+
+COLLECTION_OFFSET_SECONDS = 10
+COLLECTION_GRACE_SECONDS = 5
+SLOT_ABORT_MINUTES = 5
 RETRY_DELAY_SECONDS = 30
+EOD_RETRY_COOLDOWN_SECONDS = 300
+
 INITIAL_QUOTE_CHUNK_SIZE = 250
 MIN_QUOTE_CHUNK_SIZE = 100
 QUOTE_REQUEST_INTERVAL_SECONDS = 1.05
-COLLECTION_OFFSET_SECONDS = 10
-COLLECTION_GRACE_SECONDS = 5
-AUTH_PATH = '/app/config/auth.txt'
-DATA_ROOT = '/app/data/MCX_options_data'
+QUOTE_FETCH_MAX_ATTEMPTS = 10
+QUOTE_FETCH_RETRY_DELAYS_SECONDS = (5, 10, 15, 20, 30, 30, 30, 30, 30)
+
+# Yield around every :00 mark during NSE/BSE hours so priority index bots (bot1-bot3) get uncontested Kite bandwidth
+MINUTE_YIELD_ENABLED = True
+MINUTE_YIELD_START_SECOND = 59
+MINUTE_YIELD_END_SECOND = 4
+
+MAX_BOOK_WORKERS = max(4, min(12, (os.cpu_count() or 8)))
+EOD_MERGE_WORKERS = 2
+
+_LOG_LOCK = threading.Lock()
+_LOG_FILENAME = 'mcx_option_chain.log'
+_FILE_LOGGING_ENABLED = True
 
 # Compact quote tuple indices: (oi, volume, sell_depth_price, buy_depth_price, last_price)
 Q_OI = 0
@@ -43,6 +78,25 @@ Q_VOLUME = 1
 Q_SELL = 2
 Q_BUY = 3
 Q_LTP = 4
+
+_NETWORK_ERROR_TOKENS = (
+    'httpsconnectionpool',
+    'max retries exceeded',
+    'connection',
+    'timed out',
+    'timeout',
+    'network',
+    'temporarily unavailable',
+    'remote end closed',
+    'name resolution',
+    'dns',
+    'unreachable',
+    'reset by peer',
+    'broken pipe',
+    'eof occurred',
+    'ssl',
+    'socket',
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,30 +109,75 @@ class StrikePair:
 
 @dataclass(frozen=True, slots=True)
 class OptionBook:
-    # One output CSV corresponds to one commodity symbol + one option expiry.
+    # One output book corresponds to one commodity symbol + one option expiry.
     symbol: str
     expiry_date: date
     expiry_text: str
     future_symbol: str
     output_path: str
+    parquet_path: str
     pairs: Tuple[StrikePair, ...]
 
 
 @dataclass(slots=True)
 class MarketState:
-    # Daily cache of instrument metadata so the hot path only does quote fetch + CSV append.
+    # Daily cache of instrument metadata so the hot path only does quote fetch + temp CSV append.
     kite: KiteConnect
     trading_day: date
     quote_symbols: Tuple[str, ...]
     books: Tuple[OptionBook, ...]
 
 
-def log(message: str) -> None:
-    print(f'[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}', flush=True)
+def _append_file_log(lines: Sequence[str]) -> None:
+    if not _FILE_LOGGING_ENABLED or not lines:
+        return
+    day_str = datetime.now().strftime('%Y-%m-%d')
+    payload = '\n'.join(lines) + '\n'
+    for attempt in range(3):
+        try:
+            day_dir = os.path.join(LOG_DIR_ROOT, day_str)
+            os.makedirs(day_dir, exist_ok=True)
+            log_path = os.path.join(day_dir, _LOG_FILENAME)
+            with open(log_path, 'a', encoding='utf-8') as fh:
+                fh.write(payload)
+            return
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.05 * (attempt + 1))
+    try:
+        fb_dir = os.path.join(tempfile.gettempdir(), 'mcx_options_chain_logs', day_str)
+        os.makedirs(fb_dir, exist_ok=True)
+        with open(os.path.join(fb_dir, _LOG_FILENAME), 'a', encoding='utf-8') as fh:
+            fh.write(payload)
+    except OSError:
+        pass
+
+
+def log(message: str, *, level: str = 'INFO', console: bool = True) -> None:
+    ts = f'{datetime.now():%Y-%m-%d %H:%M:%S}'
+    console_line = f'[{ts}] {message}'
+    file_line = f'[{ts}] [{level}] {message}'
+    with _LOG_LOCK:
+        if console:
+            print(console_line, flush=True)
+        _append_file_log([file_line])
+
+
+def log_exception(context: str, exc: BaseException, *, level: str = 'ERROR', console: bool = True) -> None:
+    ts = f'{datetime.now():%Y-%m-%d %H:%M:%S}'
+    tb = traceback.format_exc().rstrip()
+    summary = f'{context}: {type(exc).__name__}: {exc}'
+    with _LOG_LOCK:
+        if console:
+            print(f'[{ts}] [{level}] {summary}', flush=True)
+        lines = [f'[{ts}] [{level}] {summary}']
+        if tb and tb != 'NoneType: None':
+            lines.append(tb)
+        _append_file_log(lines)
 
 
 def get_base_dir() -> str:
-    return os.path.dirname(os.path.abspath(__file__))
+    return BASE_DIR
 
 
 def get_auth_path(base_dir: str) -> str:
@@ -86,11 +185,27 @@ def get_auth_path(base_dir: str) -> str:
 
 
 def get_output_root(base_dir: str) -> str:
-    return DATA_ROOT
+    return PARQUET_OUTPUT_ROOT
+
+
+def build_temp_csv_path(
+    trading_day: date,
+    symbol: str,
+    expiry_text: str,
+    tmp_root: str = LIVE_TMP_ROOT,
+) -> str:
+    return os.path.join(tmp_root, trading_day.strftime('%Y-%m-%d'), symbol, f'{symbol}-{expiry_text}.csv')
+
+
+def build_parquet_path(
+    symbol: str,
+    expiry_text: str,
+    parquet_root: str = PARQUET_OUTPUT_ROOT,
+) -> str:
+    return os.path.join(parquet_root, symbol, f'{symbol}-{expiry_text}.parquet')
 
 
 def parse_auth_file(auth_path: str) -> Tuple[str, str]:
-    # auth.txt is expected to contain: api_key,access_token
     with open(auth_path, 'r', encoding='utf-8') as handle:
         parts = [part.strip() for part in handle.read().strip().split(',') if part.strip()]
     if len(parts) < 2:
@@ -99,7 +214,6 @@ def parse_auth_file(auth_path: str) -> Tuple[str, str]:
 
 
 def ensure_date(value) -> Optional[date]:
-    # Kite may return expiry as a date, datetime, or string depending on environment/version.
     if value is None:
         return None
     if isinstance(value, datetime):
@@ -116,9 +230,6 @@ def choose_nearest_future_symbol(
     future_contracts: List[Tuple[date, str]],
     option_expiry: date,
 ) -> Optional[str]:
-    # Pick the future contract whose expiry is closest to the option expiry.
-    # If two contracts are equally close, prefer the later one because it is
-    # usually the safer underlying reference for commodity options.
     if not future_contracts:
         return None
     return min(
@@ -131,22 +242,23 @@ def choose_nearest_future_symbol(
     )[1]
 
 
-def extract_compact_quote(quote: Optional[dict]) -> Tuple[float, float, float, float, float]:
+def _parse_int_quote_val(value) -> int:
+    try:
+        return int(round(float(value or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def extract_compact_quote(quote: Optional[dict]) -> Tuple[int, int, float, float, float]:
     """Extract only the required 5 values into a compact tuple:
     (oi, volume, sell_depth_price, buy_depth_price, last_price).
     This immediately discards heavy nested depth/ohlc dictionaries to save RAM.
     """
     if not isinstance(quote, dict):
-        return (0.0, 0.0, 0.0, 0.0, 0.0)
+        return (0, 0, 0.0, 0.0, 0.0)
 
-    try:
-        oi = float(quote.get('oi') or 0)
-    except (TypeError, ValueError):
-        oi = 0.0
-    try:
-        volume = float(quote.get('volume') or 0)
-    except (TypeError, ValueError):
-        volume = 0.0
+    oi = _parse_int_quote_val(quote.get('oi'))
+    volume = _parse_int_quote_val(quote.get('volume'))
     try:
         last_price = float(quote.get('last_price') or 0)
     except (TypeError, ValueError):
@@ -192,12 +304,16 @@ def get_number(quote: dict, key: str) -> float:
         return 0.0
 
 
-def prepare_market_state(base_dir: str) -> MarketState:
-    # Build all reusable metadata once so each 15-minute cycle stays fast.
+def prepare_market_state(
+    base_dir: str = BASE_DIR,
+    trading_day: Optional[date] = None,
+    tmp_root: str = LIVE_TMP_ROOT,
+) -> MarketState:
     api_key, access_token = parse_auth_file(get_auth_path(base_dir))
     kite = KiteConnect(api_key=api_key)
     kite.set_access_token(access_token)
 
+    day_obj = trading_day or datetime.now().date()
     # Restrict to exchange='MCX' to avoid downloading 150k+ instruments across other exchanges.
     instruments = kite.instruments(exchange='MCX')
     futures_by_symbol: Dict[str, List[Tuple[date, str]]] = {}
@@ -221,8 +337,6 @@ def prepare_market_state(base_dir: str) -> MarketState:
             instrument_type = instrument.get('instrument_type')
             if strike is None or instrument_type not in {'CE', 'PE'}:
                 continue
-            # Store CE/PE legs under the same (symbol, expiry, strike) key so we
-            # can quickly keep only complete pairs.
             option_rows.setdefault((symbol_interned, expiry_date, float(strike)), {})[instrument_type] = quote_symbol
 
     del instruments
@@ -240,12 +354,9 @@ def prepare_market_state(base_dir: str) -> MarketState:
             StrikePair(strike=strike, call_symbol=call_symbol, put_symbol=put_symbol)
         )
 
-    output_root = get_output_root(base_dir)
     books: List[OptionBook] = []
     quote_symbol_set = set()
     for (symbol, expiry_date), pairs in books_map.items():
-        # Map each option expiry to the nearest available future contract so we
-        # can use that future's LTP as the underlying price in the CSV.
         future_symbol = choose_nearest_future_symbol(
             futures_by_symbol.get(symbol, []),
             expiry_date,
@@ -255,7 +366,8 @@ def prepare_market_state(base_dir: str) -> MarketState:
 
         pairs.sort(key=lambda item: item.strike)
         expiry_text = sys.intern(expiry_date.strftime('%Y-%m-%d'))
-        output_path = os.path.join(output_root, symbol, f'{symbol}-{expiry_text}.csv')
+        output_path = build_temp_csv_path(day_obj, symbol, expiry_text, tmp_root=tmp_root)
+        parquet_path = build_parquet_path(symbol, expiry_text)
 
         books.append(
             OptionBook(
@@ -264,6 +376,7 @@ def prepare_market_state(base_dir: str) -> MarketState:
                 expiry_text=expiry_text,
                 future_symbol=future_symbol,
                 output_path=output_path,
+                parquet_path=parquet_path,
                 pairs=tuple(pairs),
             )
         )
@@ -279,55 +392,124 @@ def prepare_market_state(base_dir: str) -> MarketState:
     books.sort(key=lambda item: (item.symbol, item.expiry_date))
     if not books:
         raise ValueError('No MCX option books found from the instrument master')
-    ensure_output_files(books)
 
     return MarketState(
         kite=kite,
-        trading_day=datetime.now().date(),
+        trading_day=day_obj,
         quote_symbols=tuple(sorted(quote_symbol_set)),
         books=tuple(books),
     )
 
 
-def ensure_output_files(books: Sequence[OptionBook]) -> None:
-    # Create folders and write the header only once per file.
-    seen_paths = set()
-    for book in books:
-        if book.output_path in seen_paths:
-            continue
-        seen_paths.add(book.output_path)
-        os.makedirs(os.path.dirname(book.output_path), exist_ok=True)
-        if not os.path.exists(book.output_path) or os.path.getsize(book.output_path) == 0:
-            with open(book.output_path, 'w', newline='', encoding='utf-8') as handle:
-                csv.writer(handle).writerow(HEADER)
+def compute_minute_yield_seconds(now_dt: datetime) -> float:
+    """Pause around [:59, :04) during NSE/BSE hours so priority index bots get uncontested bandwidth."""
+    if not MINUTE_YIELD_ENABLED:
+        return 0.0
+    now_t = now_dt.time()
+    if now_t < NSE_PRIORITY_START or now_t > NSE_PRIORITY_END:
+        return 0.0
+    sec = now_dt.second + (now_dt.microsecond / 1_000_000.0)
+    if sec >= MINUTE_YIELD_START_SECOND:
+        return max(0.0, (60.0 - sec) + MINUTE_YIELD_END_SECOND)
+    if sec < MINUTE_YIELD_END_SECOND:
+        return max(0.0, MINUTE_YIELD_END_SECOND - sec)
+    return 0.0
+
+
+def wait_for_quote_window(
+    last_request_at: Optional[float],
+    now_fn: Callable[[], datetime] = datetime.now,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> float:
+    total_slept = 0.0
+    for _ in range(3):
+        sleep_needed = 0.0
+        if last_request_at is not None:
+            elapsed = monotonic_fn() - last_request_at
+            if elapsed < QUOTE_REQUEST_INTERVAL_SECONDS:
+                sleep_needed = QUOTE_REQUEST_INTERVAL_SECONDS - elapsed
+        yield_needed = compute_minute_yield_seconds(now_fn())
+        wait_sec = max(sleep_needed, yield_needed)
+        if wait_sec <= 0.0:
+            break
+        sleep_fn(wait_sec)
+        total_slept += wait_sec
+    return total_slept
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    lowered = ' '.join(str(exc).split()).lower()
+    return any(token in lowered for token in _NETWORK_ERROR_TOKENS)
+
+
+def should_reset_session(exc: BaseException) -> bool:
+    if _is_network_error(exc):
+        return False
+    exc_name = type(exc).__name__.lower()
+    if 'tokenexception' in exc_name or 'permissionexception' in exc_name:
+        return True
+    message = str(exc).lower()
+    return any(
+        text in message
+        for text in (
+            'token',
+            'access',
+            'author',
+            'forbidden',
+            'permission',
+            'login',
+            'session',
+        )
+    )
+
+
+def summarize_collection_error(exc: BaseException) -> str:
+    if _is_network_error(exc):
+        return 'network issue while reaching Kite quote API'
+    if should_reset_session(exc):
+        return 'auth/session issue while talking to Kite'
+    message = ' '.join(str(exc).split())
+    if not message:
+        return 'unexpected error while collecting quotes'
+    if len(message) > 140:
+        return f'{message[:137]}...'
+    return message
 
 
 def fetch_quotes(
     kite: KiteConnect,
     symbols: Tuple[str, ...],
-) -> Dict[str, Tuple[float, float, float, float, float]]:
-    # Pull all futures and options in compact form with minimal memory overhead.
-    # Zerodha's docs specify a 1 request/second rate limit for Quote APIs, so
-    # we pace chunked /quote calls accordingly.
-    quotes: Dict[str, Tuple[float, float, float, float, float]] = {}
+    slot_deadline: Optional[datetime] = None,
+) -> Dict[str, Tuple[int, int, float, float, float]]:
+    """
+    Pull all futures and options into compact 5-tuples with per-chunk retry and
+    stale-slot deadline enforcement so transient blips resume at the failed chunk.
+    """
+    quotes: Dict[str, Tuple[int, int, float, float, float]] = {}
     start_index = 0
     chunk_size = min(INITIAL_QUOTE_CHUNK_SIZE, len(symbols))
     last_request_at: Optional[float] = None
+    chunk_attempt = 0
 
     while start_index < len(symbols):
+        if slot_deadline is not None and datetime.now() >= slot_deadline:
+            raise TimeoutError(
+                f'Slot deadline {slot_deadline:%H:%M:%S} reached at chunk [{start_index}/{len(symbols)}]'
+            )
         end_index = min(start_index + chunk_size, len(symbols))
         chunk = list(symbols[start_index:end_index])
         try:
-            if last_request_at is not None:
-                elapsed = time.monotonic() - last_request_at
-                if elapsed < QUOTE_REQUEST_INTERVAL_SECONDS:
-                    time.sleep(QUOTE_REQUEST_INTERVAL_SECONDS - elapsed)
+            wait_for_quote_window(last_request_at)
             raw_quotes = kite.quote(chunk)
             last_request_at = time.monotonic()
             for sym, raw_quote in raw_quotes.items():
                 quotes[sys.intern(sym)] = extract_compact_quote(raw_quote)
             del raw_quotes
             start_index = end_index
+            chunk_attempt = 0
         except Exception as exc:
             last_request_at = time.monotonic()
             message = str(exc).lower()
@@ -335,31 +517,57 @@ def fetch_quotes(
                 chunk_size = max(MIN_QUOTE_CHUNK_SIZE, chunk_size - 25)
                 log(f'Reducing quote chunk size to {chunk_size}')
                 continue
-            raise
+            if should_reset_session(exc):
+                raise
+            chunk_attempt += 1
+            if chunk_attempt >= QUOTE_FETCH_MAX_ATTEMPTS:
+                log_exception(
+                    f'Quote chunk [{start_index}:{end_index}] (size={len(chunk)}, sample={chunk[:2]}) exhausted retries',
+                    exc,
+                )
+                raise
+            delay = QUOTE_FETCH_RETRY_DELAYS_SECONDS[
+                min(chunk_attempt - 1, len(QUOTE_FETCH_RETRY_DELAYS_SECONDS) - 1)
+            ]
+            if slot_deadline is not None:
+                remaining = (slot_deadline - datetime.now()).total_seconds()
+                if remaining <= 1.0:
+                    raise TimeoutError(
+                        f'Slot deadline {slot_deadline:%H:%M:%S} exceeded during retry on chunk [{start_index}:{end_index}]'
+                    ) from exc
+                delay = min(delay, max(1.0, remaining - 0.5))
+            log_exception(
+                f'Quote chunk [{start_index}:{end_index}] (attempt {chunk_attempt}/{QUOTE_FETCH_MAX_ATTEMPTS}, '
+                f'sample={chunk[:2]}) failed; retrying in {delay:.0f}s',
+                exc,
+                level='WARN',
+            )
+            time.sleep(delay)
 
     return quotes
 
 
 def build_rows_for_book(
     book: OptionBook,
-    quotes: Dict[str, Tuple[float, float, float, float, float]],
+    quotes: Dict[str, Tuple[int, int, float, float, float]],
     timestamp_text: str,
-) -> List[list]:
-    # Convert the quote payload for one expiry file into raw CSV rows.
+) -> Tuple[List[list], Optional[str]]:
     future_quote = quotes.get(book.future_symbol)
     if not future_quote:
-        return []
+        return [], f'missing future quote for {book.future_symbol}'
 
     future_price = future_quote[Q_LTP]
     if future_price == 0:
-        return []
+        return [], f'underlying future price is 0 for {book.future_symbol}'
 
     rows: List[list] = []
+    missing_pairs = 0
     expiry_text = book.expiry_text
     for pair in book.pairs:
         call_quote = quotes.get(pair.call_symbol)
         put_quote = quotes.get(pair.put_symbol)
         if not call_quote or not put_quote:
+            missing_pairs += 1
             continue
 
         rows.append(
@@ -380,45 +588,88 @@ def build_rows_for_book(
             ]
         )
 
-    return rows
+    if rows:
+        return rows, None
+    if missing_pairs:
+        return [], f'no complete CE/PE quote pairs available, missing {missing_pairs} strike pairs'
+    return [], 'no rows could be built for this expiry'
 
 
 def append_rows(output_path: str, rows: Sequence[Sequence[object]]) -> None:
     if not rows:
         return
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    needs_header = not os.path.exists(output_path) or os.path.getsize(output_path) == 0
     with open(output_path, 'a', newline='', encoding='utf-8') as handle:
-        csv.writer(handle).writerows(rows)
+        writer = csv.writer(handle)
+        if needs_header:
+            writer.writerow(HEADER)
+        writer.writerows(rows)
 
 
-def collect_option_chain(state: MarketState, timestamp_text: str) -> None:
+def process_book(
+    book: OptionBook,
+    quotes: Dict[str, Tuple[int, int, float, float, float]],
+    timestamp_text: str,
+) -> Tuple[str, str, int, Optional[str], bool]:
+    try:
+        rows, skip_reason = build_rows_for_book(book, quotes, timestamp_text)
+        if not rows:
+            return book.symbol, book.expiry_text, 0, skip_reason, False
+        append_rows(book.output_path, rows)
+        return book.symbol, book.expiry_text, len(rows), None, False
+    except Exception as exc:
+        log_exception(
+            f'Book write error {book.symbol} {book.expiry_text} (fut={book.future_symbol}, path={book.output_path})',
+            exc,
+            console=False,
+        )
+        return book.symbol, book.expiry_text, 0, summarize_collection_error(exc), True
+
+
+def collect_option_chain(state: MarketState, target_slot: datetime) -> None:
     started_at = time.time()
+    timestamp_text = target_slot.strftime('%Y-%m-%d %H:%M')
+    slot_deadline = target_slot + timedelta(minutes=SLOT_ABORT_MINUTES)
+    quotes: Optional[Dict[str, Tuple[int, int, float, float, float]]] = None
+
     gc_was_enabled = gc.isenabled()
     if gc_was_enabled:
         gc.disable()
     try:
-        quotes = fetch_quotes(state.kite, state.quote_symbols)
+        quotes = fetch_quotes(state.kite, state.quote_symbols, slot_deadline=slot_deadline)
 
         written_files = 0
         written_rows = 0
+        write_errors = 0
         symbol_stats: Dict[str, Dict[str, int]] = {}
-        for book in state.books:
-            rows = build_rows_for_book(book, quotes, timestamp_text)
-            if not rows:
-                continue
-            append_rows(book.output_path, rows)
-            written_files += 1
-            written_rows += len(rows)
-            stats = symbol_stats.setdefault(book.symbol, {'files': 0, 'rows': 0})
-            stats['files'] += 1
-            stats['rows'] += len(rows)
-            log(
-                f'Done {book.symbol} {book.expiry_text} using {book.future_symbol}: '
-                f'{len(rows)} rows'
-            )
+        symbol_errors: Dict[str, str] = {}
+        book_skips: List[str] = []
 
+        workers = min(MAX_BOOK_WORKERS, len(state.books))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process_book, book, quotes, timestamp_text) for book in state.books]
+            for future in as_completed(futures):
+                symbol, expiry_text, row_count, skip_reason, is_exc = future.result()
+                if skip_reason:
+                    symbol_errors.setdefault(symbol, skip_reason)
+                    book_skips.append(f'{symbol} {expiry_text}: {skip_reason}')
+                    if is_exc:
+                        write_errors += 1
+                    continue
+                written_files += 1
+                written_rows += row_count
+                stats = symbol_stats.setdefault(symbol, {'files': 0, 'rows': 0})
+                stats['files'] += 1
+                stats['rows'] += row_count
+
+        quotes.clear()
         del quotes
+        quotes = None
     finally:
+        if quotes is not None:
+            quotes.clear()
+            del quotes
         if gc_was_enabled:
             gc.enable()
         gc.collect()
@@ -431,15 +682,24 @@ def collect_option_chain(state: MarketState, timestamp_text: str) -> None:
         )
     else:
         symbol_summary = 'No symbols written'
-    log(
+
+    msg = (
         f'15-minute cycle completed in {elapsed:0.2f}s | '
         f'{written_rows} rows across {written_files} files | '
-        f'Symbols done: {symbol_summary}'
+        f'Symbols: {symbol_summary}'
     )
+    if write_errors:
+        msg = f'{msg} | write_errors={write_errors}'
+    log(msg)
+    if book_skips:
+        log(
+            f'Slot {timestamp_text} skipped {len(book_skips)} book(s): ' + ' ; '.join(book_skips[:25]),
+            level='WARN',
+            console=False,
+        )
 
 
 def floor_to_collection_slot(now: datetime) -> Optional[datetime]:
-    # Round down to the nearest 15-minute boundary inside the trading window.
     if now.weekday() >= 5:
         return None
     slot = now.replace(
@@ -456,9 +716,6 @@ def resolve_target_slot(
     now: datetime,
     last_processed_slot: Optional[datetime] = None,
 ) -> Optional[datetime]:
-    # On startup between slots, finish setup first but wait for the next slot.
-    # Each slot begins collection 10 seconds after the boundary, e.g. 16:45:10.
-    # A small grace window avoids skipping a slot because of a tiny wake-up delay.
     if (
         last_processed_slot is not None
         and last_processed_slot.date() == now.date()
@@ -480,9 +737,23 @@ def resolve_target_slot(
         return current_slot
 
     next_slot = current_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
-    if next_slot.time() <= LAST_COLLECTION_SLOT:
+    if next_slot.date() == current_slot.date() and next_slot.time() <= LAST_COLLECTION_SLOT:
         return next_slot
     return None
+
+
+def next_prep_or_market_open(now: datetime) -> datetime:
+    next_time = now.replace(
+        hour=PREP_START_TIME.hour,
+        minute=PREP_START_TIME.minute,
+        second=0,
+        microsecond=0,
+    )
+    if now.weekday() >= 5 or now >= next_time:
+        next_time += timedelta(days=1)
+    while next_time.weekday() >= 5:
+        next_time += timedelta(days=1)
+    return next_time
 
 
 def sleep_until_next_open(
@@ -490,7 +761,7 @@ def sleep_until_next_open(
     reason: str,
     last_closed_until: Optional[datetime],
 ) -> datetime:
-    sleep_until = next_market_open(now)
+    sleep_until = next_prep_or_market_open(now)
     sleep_seconds = max(1, int((sleep_until - now).total_seconds()))
     if last_closed_until != sleep_until:
         log(f'{reason}, sleeping until {sleep_until:%Y-%m-%d %H:%M:%S}')
@@ -498,68 +769,330 @@ def sleep_until_next_open(
     return sleep_until
 
 
-def next_market_open(now: datetime) -> datetime:
-    # Used only when we are outside the trading window or on a weekend.
-    next_open = now.replace(
-        hour=MARKET_OPEN_TIME.hour,
-        minute=MARKET_OPEN_TIME.minute,
-        second=0,
-        microsecond=0,
-    )
-
-    if now.weekday() >= 5 or now >= next_open:
-        next_open += timedelta(days=1)
-
-    while next_open.weekday() >= 5:
-        next_open += timedelta(days=1)
-
-    return next_open
+def add_missed_slot(missed_slots_today: List[str], slot_time: datetime) -> None:
+    slot_label = slot_time.strftime('%Y-%m-%d %H:%M')
+    if slot_label not in missed_slots_today:
+        missed_slots_today.append(slot_label)
 
 
-def should_reset_session(exc: Exception) -> bool:
-    # Treat auth/session failures as recoverable and rebuild the client on retry.
-    message = str(exc).lower()
-    return any(
-        text in message
-        for text in (
-            'token',
-            'access',
-            'author',
-            'forbidden',
-            'permission',
-            'login',
-            'session',
+def mark_overdue_slots(
+    now: datetime,
+    last_processed_slot: Optional[datetime],
+    missed_slots_today: List[str],
+) -> Optional[datetime]:
+    current_slot = floor_to_collection_slot(now)
+    if current_slot is None:
+        return last_processed_slot
+
+    if last_processed_slot is None:
+        next_due_slot = now.replace(
+            hour=MARKET_OPEN_TIME.hour,
+            minute=MARKET_OPEN_TIME.minute,
+            second=0,
+            microsecond=0,
         )
+    else:
+        next_due_slot = last_processed_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
+
+    while next_due_slot < current_slot:
+        add_missed_slot(missed_slots_today, next_due_slot)
+        last_processed_slot = next_due_slot
+        next_due_slot = last_processed_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
+
+    slot_start_time = current_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
+    edge_slot_still_allowed = (
+        current_slot.time() in {MARKET_OPEN_TIME, LAST_COLLECTION_SLOT}
+        and now <= slot_start_time + timedelta(seconds=59)
     )
-
-
-def summarize_collection_error(exc: Exception) -> str:
-    # Keep retry logs short and readable during long outages.
-    message = ' '.join(str(exc).split())
-    lowered = message.lower()
-    if any(
-        text in lowered
-        for text in (
-            'httpsconnectionpool',
-            'max retries exceeded',
-            'connection',
-            'timed out',
-            'timeout',
-            'network',
-            'temporarily unavailable',
-            'remote end closed',
-            'name resolution',
-            'dns',
-        )
+    if (
+        next_due_slot == current_slot
+        and now > slot_start_time + timedelta(seconds=COLLECTION_GRACE_SECONDS)
+        and not edge_slot_still_allowed
     ):
-        return 'network issue while reaching Kite quote API'
-    if should_reset_session(exc):
-        return 'auth/session issue while talking to Kite'
-    if not message:
-        return 'unexpected error while collecting quotes'
-    if len(message) > 140:
-        return f'{message[:137]}...'
-    return message
+        add_missed_slot(missed_slots_today, current_slot)
+        last_processed_slot = current_slot
+
+    return last_processed_slot
+
+
+# ==============================================================================
+# EOD PARQUET MERGE SUBPROCESS (LAZY PYARROW IMPORT - ZERO DAEMON RAM BLOAT)
+# ==============================================================================
+def _list_pending_temp_dates(tmp_root: str, max_date_str: str) -> List[str]:
+    if not os.path.isdir(tmp_root):
+        return []
+    pending: List[str] = []
+    for name in sorted(os.listdir(tmp_root)):
+        full = os.path.join(tmp_root, name)
+        if not os.path.isdir(full):
+            continue
+        try:
+            datetime.strptime(name, '%Y-%m-%d')
+        except ValueError:
+            continue
+        if name <= max_date_str:
+            pending.append(name)
+    return pending
+
+
+def trigger_eod_merge_subprocess(
+    max_date_str: str,
+    tmp_root: str = LIVE_TMP_ROOT,
+    parquet_root: str = PARQUET_OUTPUT_ROOT,
+    workers: int = EOD_MERGE_WORKERS,
+) -> bool:
+    """
+    Launch `--eod-merge` in an isolated child process with MALLOC_ARENA_MAX=2 so
+    PyArrow/Pandas memory is returned completely to the OS right after merge.
+    """
+    pending_dates = _list_pending_temp_dates(tmp_root, max_date_str)
+    if not pending_dates:
+        return True
+
+    log(f'Starting EOD Parquet merge subprocess for date(s): {", ".join(pending_dates)}')
+    cmd = [
+        sys.executable,
+        '-u',
+        os.path.abspath(__file__),
+        '--eod-merge',
+        '--eod-child',
+        '--max-date', max_date_str,
+        '--tmp-root', tmp_root,
+        '--parquet-root', parquet_root,
+        '--workers', str(workers),
+    ]
+    child_env = os.environ.copy()
+    child_env.setdefault('MALLOC_ARENA_MAX', '2')
+    child_env.setdefault('MALLOC_TRIM_THRESHOLD_', '65536')
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=child_env,
+    )
+    if proc.stdout is not None:
+        for line in proc.stdout:
+            text = line.rstrip()
+            if text:
+                log(f'[CHILD] {text}')
+    rc = proc.wait()
+    if rc != 0:
+        log(f'EOD merge subprocess exited with code {rc}; remaining temp files retained for retry', level='ERROR')
+        return False
+    return True
+
+
+def _dedup_canonical_table(table, io_mod, pa):
+    df = (
+        table.to_pandas()
+        .drop_duplicates(subset=[io_mod.DATE_COLUMN, 'Strike'], keep='last')
+        .sort_values([io_mod.DATE_COLUMN, 'Strike'])
+        .reset_index(drop=True)
+    )
+    return pa.Table.from_pandas(df, schema=io_mod.CANONICAL_SCHEMA, preserve_index=False)
+
+
+def _check_existing_parquet_resilient(target_pq_path, io_mod, gate) -> bool:
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            if not target_pq_path.exists():
+                return False
+            sz = target_pq_path.stat().st_size
+            if sz == 0:
+                return False
+            if not io_mod.is_valid_existing_parquet(target_pq_path):
+                if gate is not None and not gate.is_drive_healthy():
+                    raise OSError(f'Storage unavailable while checking {target_pq_path}')
+                raise RuntimeError(f'Existing target Parquet failed PAR1 check ({sz} B): {target_pq_path}')
+            return True
+        except OSError as exc:
+            if not io_mod.is_transient_io_error(exc):
+                raise
+            if gate is not None and not gate.is_drive_healthy():
+                if not gate.wait_until_ready(f'Checking target Parquet {target_pq_path.name}: {exc}'):
+                    raise
+                attempt = 0
+                continue
+            if attempt >= 5:
+                raise
+            time.sleep(min(5.0, attempt * 1.5))
+
+
+def _merge_single_temp_csv(
+    temp_csv_path,
+    target_pq_path,
+    io_mod,
+    pa,
+    pc,
+    pd,
+    gate,
+) -> Tuple[str, int, str]:
+    """
+    Merge one daily temp CSV into target_pq_path at Zstd-19, verify PAR1 + row-group
+    parity in RAM, replace atomically, and permanently unlink temp_csv_path.
+    """
+    raw_bytes, _, _, err, is_trunc = io_mod.read_bytes_resilient(temp_csv_path, gate=gate)
+    if err is not None and not is_trunc:
+        raise OSError(f'Temp CSV read failed: {err}')
+    if not raw_bytes:
+        os.unlink(temp_csv_path)
+        return 'EMPTY_TEMP', 0, ''
+
+    effective_trunc = is_trunc or not raw_bytes.endswith((b'\n', b'\r'))
+    new_tbl, _, _ = io_mod.csv_bytes_to_canonical_table(
+        raw_bytes,
+        is_truncated=effective_trunc,
+        use_threads=False,
+    )
+    del raw_bytes
+    if new_tbl.num_rows == 0:
+        os.unlink(temp_csv_path)
+        return 'EMPTY_TEMP', 0, ''
+
+    if new_tbl.num_rows > 1:
+        has_intraday_dupes = bool(
+            new_tbl.select([io_mod.DATE_COLUMN, 'Strike'])
+            .to_pandas()
+            .duplicated()
+            .any()
+        )
+        if has_intraday_dupes:
+            new_tbl = _dedup_canonical_table(new_tbl, io_mod, pa)
+
+    if _check_existing_parquet_resilient(target_pq_path, io_mod, gate):
+        old_tbl = io_mod.read_parquet_table_resilient(target_pq_path, gate=gate)
+        if old_tbl.num_rows == 0:
+            combined = new_tbl
+        else:
+            mm_old = pc.min_max(old_tbl[io_mod.DATE_COLUMN]).as_py()
+            max_existing_raw = mm_old['max'] if mm_old else None
+            mm_new = pc.min_max(new_tbl[io_mod.DATE_COLUMN]).as_py()
+            min_new_raw = mm_new['min'] if mm_new else None
+            if (
+                max_existing_raw is not None
+                and min_new_raw is not None
+                and pd.Timestamp(min_new_raw) > pd.Timestamp(max_existing_raw)
+            ):
+                combined = pa.concat_tables([old_tbl, new_tbl])
+            else:
+                combined = _dedup_canonical_table(pa.concat_tables([old_tbl, new_tbl]), io_mod, pa)
+        del old_tbl
+    else:
+        combined = new_tbl
+
+    new_rows = new_tbl.num_rows
+    total_rows = combined.num_rows
+    del new_tbl
+
+    pq_buf, _ = io_mod.serialize_and_validate_parquet(
+        combined,
+        compression_level=io_mod.DEFAULT_COMPRESSION_LEVEL,
+        validate=True,
+    )
+    del combined
+
+    pq_bytes = io_mod.write_bytes_atomic_resilient(pq_buf, target_pq_path, gate=gate)
+    del pq_buf
+
+    os.unlink(temp_csv_path)
+    return 'MERGED', total_rows, f'+{new_rows} rows -> {pq_bytes:,} B'
+
+
+def run_eod_merge(
+    tmp_root: str = LIVE_TMP_ROOT,
+    parquet_root: str = PARQUET_OUTPUT_ROOT,
+    max_date_str: Optional[str] = None,
+    workers: int = EOD_MERGE_WORKERS,
+) -> int:
+    """Standalone low-RAM EOD merger entrypoint invoked inside child subprocess."""
+    from pathlib import Path
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if COMMON_DIR not in sys.path:
+        sys.path.insert(0, COMMON_DIR)
+    import stock_options_parquet_io as io_mod  # noqa: E402
+
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
+    io_mod.set_low_process_priority('below_normal')
+
+    cutoff = max_date_str or datetime.now().strftime('%Y-%m-%d')
+    pending_dates = _list_pending_temp_dates(tmp_root, cutoff)
+    if not pending_dates:
+        log('[EOD MERGE] No pending temp date folders to merge.')
+        return 0
+
+    pq_root_path = Path(parquet_root).resolve()
+    tmp_root_path = Path(tmp_root).resolve()
+    gate = io_mod.DriveGate([pq_root_path])
+    overall_failures = 0
+
+    for day_str in pending_dates:
+        day_dir = tmp_root_path / day_str
+        csv_files = sorted(day_dir.rglob('*.csv'))
+        if not csv_files:
+            shutil.rmtree(day_dir, ignore_errors=True)
+            continue
+
+        t0 = time.perf_counter()
+        merged_count = 0
+        failed_count = 0
+        work_items = []
+        for src_csv in csv_files:
+            sym = src_csv.parent.name
+            target_pq = pq_root_path / sym / (src_csv.stem + '.parquet')
+            work_items.append((src_csv, target_pq))
+
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futs = {
+                pool.submit(
+                    _merge_single_temp_csv,
+                    src_csv,
+                    target_pq,
+                    io_mod,
+                    pa,
+                    pc,
+                    pd,
+                    gate,
+                ): (src_csv, target_pq)
+                for src_csv, target_pq in work_items
+            }
+            for fut in as_completed(futs):
+                src_csv, target_pq = futs[fut]
+                try:
+                    status, _, _ = fut.result()
+                    if status in ('MERGED', 'EMPTY_TEMP'):
+                        merged_count += 1
+                except Exception as exc:
+                    failed_count += 1
+                    overall_failures += 1
+                    log_exception(f'[EOD MERGE ERROR] {src_csv} -> {target_pq}', exc)
+
+        for sym_dir in sorted(day_dir.iterdir()):
+            if sym_dir.is_dir():
+                try:
+                    if not any(sym_dir.iterdir()):
+                        sym_dir.rmdir()
+                except OSError:
+                    pass
+        if failed_count == 0:
+            shutil.rmtree(day_dir, ignore_errors=True)
+
+        io_mod.release_memory()
+        elapsed = time.perf_counter() - t0
+        ram_now = io_mod.get_process_ram_mb()
+        log(
+            f'[EOD MERGE] {day_str}: merged={merged_count}/{len(work_items)} '
+            f'failed={failed_count} | {elapsed:.1f}s | RAM={ram_now:.1f} MB'
+        )
+
+    return 1 if overall_failures > 0 else 0
 
 
 def main() -> None:
@@ -568,26 +1101,68 @@ def main() -> None:
     last_processed_slot: Optional[datetime] = None
     last_wait_target: Optional[datetime] = None
     last_closed_until: Optional[datetime] = None
+    missed_slots_today: List[str] = []
+    missed_slots_day: Optional[date] = None
+    missed_slots_reported_for_day: Optional[date] = None
+    eod_merged_for_day: Optional[date] = None
+    startup_merge_checked_for_day: Optional[date] = None
+    next_eod_retry_at: Optional[datetime] = None
 
     while True:
         now = datetime.now()
-        current_slot = floor_to_collection_slot(now)
+        today_str = now.strftime('%Y-%m-%d')
+        last_slot_deadline = now.replace(
+            hour=LAST_COLLECTION_SLOT.hour,
+            minute=LAST_COLLECTION_SLOT.minute,
+            second=59,
+            microsecond=999999,
+        )
+
+        # Recover any stranded prior-day temp CSV folders once per calendar day (with cooldown retry if failed)
+        if startup_merge_checked_for_day != now.date() and (next_eod_retry_at is None or now >= next_eod_retry_at):
+            yesterday_str = (now.date() - timedelta(days=1)).strftime('%Y-%m-%d')
+            if trigger_eod_merge_subprocess(yesterday_str):
+                startup_merge_checked_for_day = now.date()
+                next_eod_retry_at = None
+            else:
+                next_eod_retry_at = now + timedelta(seconds=EOD_RETRY_COOLDOWN_SECONDS)
+
+        if missed_slots_day != now.date():
+            missed_slots_today = []
+            missed_slots_day = now.date()
+            missed_slots_reported_for_day = None
 
         if state is not None and state.trading_day != now.date():
-            # Refresh the instrument master once the calendar date changes.
             log('New trading day detected, refreshing instrument state')
             state = None
             last_processed_slot = None
             last_wait_target = None
 
-        if current_slot is None:
+        if now.weekday() >= 5 or now.time() < PREP_START_TIME or now > last_slot_deadline:
+            if now.weekday() < 5 and now > last_slot_deadline and missed_slots_reported_for_day != now.date():
+                if missed_slots_today:
+                    log(f"Missed slots today: {', '.join(missed_slots_today)}")
+                else:
+                    log('Missed slots today: none')
+                missed_slots_reported_for_day = now.date()
+
+            if (
+                eod_merged_for_day != now.date()
+                and (now.weekday() >= 5 or now > last_slot_deadline)
+                and (next_eod_retry_at is None or now >= next_eod_retry_at)
+            ):
+                if trigger_eod_merge_subprocess(today_str):
+                    eod_merged_for_day = now.date()
+                    next_eod_retry_at = None
+                else:
+                    next_eod_retry_at = now + timedelta(seconds=EOD_RETRY_COOLDOWN_SECONDS)
+
             last_closed_until = sleep_until_next_open(now, 'Market window closed', last_closed_until)
             continue
 
+        last_closed_until = None
         if state is None:
-            last_closed_until = None
             try:
-                # Keep retrying here until auth/instruments become valid.
                 log('Loading auth and MCX instrument metadata')
                 state = prepare_market_state(base_dir)
                 log(
@@ -595,19 +1170,48 @@ def main() -> None:
                     f'{len(state.quote_symbols)} quote symbols'
                 )
             except Exception as exc:
-                log(f'Unable to prepare market state: {exc}')
+                log_exception('Unable to prepare market state', exc)
                 time.sleep(RETRY_DELAY_SECONDS)
                 continue
 
+        if now.time() < MARKET_OPEN_TIME:
+            market_open_dt = now.replace(
+                hour=MARKET_OPEN_TIME.hour,
+                minute=MARKET_OPEN_TIME.minute,
+                second=COLLECTION_OFFSET_SECONDS,
+                microsecond=0,
+            )
+            if last_wait_target != market_open_dt:
+                log(
+                    'Setup complete, waiting for first collection slot at '
+                    f'{market_open_dt:%Y-%m-%d %H:%M:%S}'
+                )
+                last_wait_target = market_open_dt
+            sleep_seconds = max(1, int((market_open_dt - now).total_seconds()))
+            time.sleep(min(sleep_seconds, 60))
+            continue
+
         now = datetime.now()
+        last_processed_slot = mark_overdue_slots(now, last_processed_slot, missed_slots_today)
         target_slot = resolve_target_slot(now, last_processed_slot)
         if target_slot is None:
+            if (
+                eod_merged_for_day != now.date()
+                and (next_eod_retry_at is None or now >= next_eod_retry_at)
+            ):
+                if missed_slots_reported_for_day != now.date():
+                    log(f"Missed slots today: {', '.join(missed_slots_today) if missed_slots_today else 'none'}")
+                    missed_slots_reported_for_day = now.date()
+                if trigger_eod_merge_subprocess(today_str):
+                    eod_merged_for_day = now.date()
+                    next_eod_retry_at = None
+                else:
+                    next_eod_retry_at = now + timedelta(seconds=EOD_RETRY_COOLDOWN_SECONDS)
             last_closed_until = sleep_until_next_open(now, 'No collection slot left today', last_closed_until)
             continue
 
         target_time = target_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
         if now < target_time:
-            last_closed_until = None
             if last_wait_target != target_slot:
                 log(
                     'Setup complete, waiting for next collection slot at '
@@ -615,41 +1219,89 @@ def main() -> None:
                 )
                 last_wait_target = target_slot
             sleep_seconds = max(1, int((target_time - now).total_seconds()))
-            time.sleep(sleep_seconds)
+            time.sleep(min(sleep_seconds, 300))
             continue
 
         last_wait_target = None
         if last_processed_slot == target_slot:
             next_slot = target_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
-            if next_slot.time() > LAST_COLLECTION_SLOT:
+            if next_slot.date() != target_slot.date() or next_slot.time() > LAST_COLLECTION_SLOT:
+                if (
+                    eod_merged_for_day != target_slot.date()
+                    and (next_eod_retry_at is None or now >= next_eod_retry_at)
+                ):
+                    if missed_slots_reported_for_day != target_slot.date():
+                        log(
+                            f"Missed slots today: "
+                            f"{', '.join(missed_slots_today) if missed_slots_today else 'none'}"
+                        )
+                        missed_slots_reported_for_day = target_slot.date()
+                    if trigger_eod_merge_subprocess(target_slot.strftime('%Y-%m-%d')):
+                        eod_merged_for_day = target_slot.date()
+                        next_eod_retry_at = None
+                    else:
+                        next_eod_retry_at = now + timedelta(seconds=EOD_RETRY_COOLDOWN_SECONDS)
                 last_closed_until = sleep_until_next_open(now, 'No collection slot left today', last_closed_until)
                 continue
-            last_closed_until = None
             sleep_seconds = max(1, int((next_slot - now).total_seconds()))
-            time.sleep(sleep_seconds)
+            time.sleep(min(sleep_seconds, 300))
             continue
 
-        last_closed_until = None
-
         try:
-            # Stamp rows with the slot time itself so every write lands exactly
-            # on 15-minute boundaries like 16:30, 16:45, 17:00, etc.
-            timestamp_text = target_slot.strftime('%Y-%m-%d %H:%M')
-            collect_option_chain(state, timestamp_text)
+            log(f'Starting collection for slot {target_slot:%Y-%m-%d %H:%M}')
+            collect_option_chain(state, target_slot)
             last_processed_slot = target_slot
         except Exception as exc:
-            log(
-                f'Skipping slot {target_slot:%Y-%m-%d %H:%M}: '
-                f'{summarize_collection_error(exc)}'
+            log_exception(
+                f'Skipping slot {target_slot:%Y-%m-%d %H:%M} ({summarize_collection_error(exc)})',
+                exc,
             )
-            # Mark this slot as missed so a later recovery does not backfill it
-            # with delayed live quotes carrying an old timestamp.
+            add_missed_slot(missed_slots_today, target_slot)
             last_processed_slot = target_slot
             if should_reset_session(exc):
-                log('Resetting Kite session state and waiting for valid auth')
+                log('Resetting Kite session state and waiting for valid auth', level='WARN')
                 state = None
             time.sleep(RETRY_DELAY_SECONDS)
 
+        if last_processed_slot == target_slot and target_slot.time() >= LAST_COLLECTION_SLOT:
+            if missed_slots_reported_for_day != target_slot.date():
+                log(f"Missed slots today: {', '.join(missed_slots_today) if missed_slots_today else 'none'}")
+                missed_slots_reported_for_day = target_slot.date()
+            if trigger_eod_merge_subprocess(target_slot.strftime('%Y-%m-%d')):
+                eod_merged_for_day = target_slot.date()
+                next_eod_retry_at = None
+            else:
+                next_eod_retry_at = datetime.now() + timedelta(seconds=EOD_RETRY_COOLDOWN_SECONDS)
+
 
 if __name__ == '__main__':
-    main()
+    if '--eod-merge' in sys.argv:
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--eod-merge', action='store_true')
+        parser.add_argument('--eod-child', action='store_true')
+        parser.add_argument('--max-date', default=None)
+        parser.add_argument('--tmp-root', default=LIVE_TMP_ROOT)
+        parser.add_argument('--parquet-root', default=PARQUET_OUTPUT_ROOT)
+        parser.add_argument('--workers', type=int, default=EOD_MERGE_WORKERS)
+        eod_args = parser.parse_args()
+        if eod_args.eod_child:
+            _FILE_LOGGING_ENABLED = False
+        else:
+            _LOG_FILENAME = 'mcx_option_chain_eod.log'
+        sys.exit(
+            run_eod_merge(
+                tmp_root=eod_args.tmp_root,
+                parquet_root=eod_args.parquet_root,
+                max_date_str=eod_args.max_date,
+                workers=eod_args.workers,
+            )
+        )
+    try:
+        main()
+    except KeyboardInterrupt:
+        log('Stopped by KeyboardInterrupt', level='WARN')
+    except Exception as fatal_exc:
+        log_exception('Fatal unhandled error in main loop', fatal_exc, level='CRITICAL')
+        raise
