@@ -2624,8 +2624,14 @@ def run_trading_worker():
         twap_count = 0
         last_bar_open_dt = None
 
-        def _ingest_bars(bar_list):
+        def _ingest_bars(bar_list, reset=False):
             nonlocal twap_sum, twap_count, last_bar_open_dt
+            if reset:
+                today_bars.clear()
+                bars_by_close.clear()
+                twap_sum = 0.0
+                twap_count = 0
+                last_bar_open_dt = None
             newly_added = []
             for b in bar_list:
                 if b['open_dt'].date() != today_date:
@@ -2739,12 +2745,16 @@ def run_trading_worker():
 
             now_naive = datetime.now(IST).replace(tzinfo=None, microsecond=0)
             latest_done_open = get_latest_completed_5m_open(now_naive)
+            prev_b0 = today_bars[0] if today_bars else None
             or_fetch = fetch_verified_5m_candles(
                 kite, spec['instrument_token'],
                 datetime.combine(today_date, or_start_t), now_naive,
                 expected_open_dt=latest_done_open, retries=5,
             )
-            _ingest_bars(or_fetch)
+            today_or_fetch = [b for b in or_fetch if b['open_dt'].date() == today_date]
+            if today_or_fetch:
+                # Rebuild 09:15..10:10 bars from scratch so any Kite backfill since 09:20:05 is captured
+                _ingest_bars(today_or_fetch, reset=True)
 
             or_bars = [
                 b for b in today_bars
@@ -2753,6 +2763,20 @@ def run_trading_worker():
             if not or_bars:
                 logger.sys('WARN', "Missing 09:15-10:15 spot bars -> Cannot lock OR. Exiting.", style='loss')
                 return
+
+            b0_cur = or_bars[0]
+            if prev_b0 is not None and b0_cur['open_dt'] == prev_b0['open_dt']:
+                if (
+                    abs(b0_cur['open'] - prev_b0['open']) > 0.05
+                    or abs(b0_cur['high'] - prev_b0['high']) > 0.05
+                    or abs(b0_cur['low'] - prev_b0['low']) > 0.05
+                ):
+                    logger.sys(
+                        'OR_SYNC',
+                        f"Refreshed 09:15 bar at 10:15 | Old(O:{prev_b0['open']:,.2f} H:{prev_b0['high']:,.2f} L:{prev_b0['low']:,.2f}) -> "
+                        f"New(O:{b0_cur['open']:,.2f} H:{b0_cur['high']:,.2f} L:{b0_cur['low']:,.2f})",
+                        style='signal',
+                    )
 
             orh = max(b['high'] for b in or_bars)
             orl = min(b['low'] for b in or_bars)
@@ -2770,6 +2794,34 @@ def run_trading_worker():
                 f"TWAP: {or_twap:,.2f} | Bars: {len(or_bars)}",
                 style='header',
             )
+
+            # Diagnostic reconciliation: compare 09:15 bar Open vs kite.ohlc()['open'] (warn only)
+            spot_quote_sym = f"{spec['index_exchange']}:{symbol}"
+            try:
+                ohlc_resp = kite.ohlc([spot_quote_sym]) or {}
+                ohlc_open = float(((ohlc_resp.get(spot_quote_sym) or {}).get('ohlc') or {}).get('open') or 0.0)
+                if ohlc_open > 0.0:
+                    if abs(b0_cur['open'] - ohlc_open) <= 0.05:
+                        logger.sys(
+                            'OR_CHK',
+                            f"09:15 Open {b0_cur['open']:,.2f} matches kite.ohlc open {ohlc_open:,.2f}",
+                            style='plain',
+                        )
+                    else:
+                        outside = (ohlc_open > orh) or (ohlc_open < orl)
+                        range_note = "OUTSIDE [ORL..ORH]" if outside else "inside [ORL..ORH]"
+                        logger.sys(
+                            'WARN',
+                            f"09:15 Bar (O:{b0_cur['open']:,.2f} H:{b0_cur['high']:,.2f} L:{b0_cur['low']:,.2f}) "
+                            f"!= kite.ohlc open {ohlc_open:,.2f} (diff {ohlc_open - b0_cur['open']:+.2f}, {range_note}) "
+                            f"— warn only, ORH/ORL unchanged",
+                            style='loss',
+                        )
+                else:
+                    logger.sys('WARN', f"kite.ohlc({spot_quote_sym}) returned no open price for 09:15 reconciliation", style='loss')
+            except Exception as exc:
+                logger.sys('WARN', f"kite.ohlc({spot_quote_sym}) diagnostic fetch failed: {exc}", style='loss')
+
             logger.sep('-', style='header')
             save_intraday_state(json, state_path, session_meta, engines)
 

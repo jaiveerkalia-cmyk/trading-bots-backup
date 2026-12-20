@@ -1,6 +1,7 @@
 import csv
 import gc
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -60,7 +61,7 @@ INDEX_SPOT_SYMBOLS = {
     'NIFTYFPI': 'NSE:NIFTY FPI 150',
     'NIFTYNXT50': 'NSE:NIFTY NEXT 50',
 }
-POLL_INTERVAL_MINUTES = 5
+POLL_INTERVAL_MINUTES = 15
 PREP_START_TIME = dt_time(9, 0)
 MARKET_OPEN_TIME = dt_time(9, 15)
 LAST_COLLECTION_SLOT = dt_time(15, 45)
@@ -87,6 +88,13 @@ EOD_MERGE_WORKERS = 2
 _LOG_LOCK = threading.Lock()
 _LOG_FILENAME = 'stocks_option_chain.log'
 _FILE_LOGGING_ENABLED = True
+
+_RATE_LIMIT_LOCK = threading.Lock()
+_rate_limit_day: Optional[date] = None
+_rate_limit_hits_today = 0
+_rate_limit_slots_today: List[str] = []
+_rate_limit_events_today: List[str] = []
+_RATE_LIMIT_EVENT_CAP = 25
 
 # Compact quote tuple indices: (oi, volume, sell_depth_price, buy_depth_price, last_price)
 Q_OI = 0
@@ -236,22 +244,57 @@ def parse_margin_lot_sizes(page_soup: BeautifulSoup) -> List[Tuple[str, int]]:
     return results
 
 
+def _replace_file_atomic(tmp_path: str, final_path: str, retries: int = 8) -> None:
+    delay = 0.1
+    for attempt in range(retries):
+        try:
+            os.replace(tmp_path, final_path)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.8, 2.0)
+
+
 def write_symbol_csv(symbols: Sequence[str]) -> None:
     os.makedirs(os.path.dirname(SYMBOL_CSV_PATH), exist_ok=True)
-    with open(SYMBOL_CSV_PATH, 'w', newline='', encoding='utf-8') as handle:
-        writer = csv.writer(handle)
-        writer.writerow(['Symbol'])
-        for symbol in symbols:
-            writer.writerow([symbol])
+    tmp_path = f'{SYMBOL_CSV_PATH}.tmp'
+    try:
+        with open(tmp_path, 'w', newline='', encoding='utf-8') as handle:
+            writer = csv.writer(handle)
+            writer.writerow(['Symbol'])
+            for symbol in symbols:
+                writer.writerow([symbol])
+            handle.flush()
+        _replace_file_atomic(tmp_path, SYMBOL_CSV_PATH)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def write_lot_size_csv(rows: Sequence[Tuple[str, int]]) -> None:
     os.makedirs(os.path.dirname(LOT_SIZE_CSV_PATH), exist_ok=True)
-    with open(LOT_SIZE_CSV_PATH, 'w', newline='', encoding='utf-8') as handle:
-        writer = csv.writer(handle)
-        writer.writerow(['Scrip', 'Lot_Size'])
-        for symbol, lot_size in rows:
-            writer.writerow([symbol, lot_size])
+    tmp_path = f'{LOT_SIZE_CSV_PATH}.tmp'
+    try:
+        with open(tmp_path, 'w', newline='', encoding='utf-8') as handle:
+            writer = csv.writer(handle)
+            writer.writerow(['Scrip', 'Lot_Size'])
+            for symbol, lot_size in rows:
+                writer.writerow([symbol, lot_size])
+            handle.flush()
+        _replace_file_atomic(tmp_path, LOT_SIZE_CSV_PATH)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def read_cached_symbols() -> List[str]:
@@ -318,10 +361,21 @@ def fetch_nfo_instruments(kite: KiteConnect) -> List[dict]:
             os.makedirs(os.path.dirname(INSTRUMENT_CACHE_PATH), exist_ok=True)
             if instruments:
                 fieldnames = sorted({key for row in instruments for key in row.keys()})
-                with open(INSTRUMENT_CACHE_PATH, 'w', newline='', encoding='utf-8') as handle:
-                    writer = csv.DictWriter(handle, fieldnames=fieldnames)
-                    writer.writeheader()
-                    writer.writerows(instruments)
+                tmp_path = f'{INSTRUMENT_CACHE_PATH}.tmp'
+                try:
+                    with open(tmp_path, 'w', newline='', encoding='utf-8') as handle:
+                        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                        writer.writeheader()
+                        writer.writerows(instruments)
+                        handle.flush()
+                    _replace_file_atomic(tmp_path, INSTRUMENT_CACHE_PATH)
+                except Exception:
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
             return instruments
         except Exception as exc:
             tries += 1
@@ -454,7 +508,8 @@ def prepare_market_state(
 
     active_expiries: Dict[str, set] = {}
     for symbol, expiry_dates in expiries_by_symbol.items():
-        ordered_expiries = sorted(expiry_dates)
+        unexpired = sorted(d for d in expiry_dates if d >= day_obj)
+        ordered_expiries = unexpired if unexpired else sorted(expiry_dates)
         active_expiries[symbol] = set(ordered_expiries[:MAX_EXPIRIES_PER_SYMBOL])
 
     books: List[OptionBook] = []
@@ -556,6 +611,7 @@ def wait_for_quote_window(
 def fetch_quotes(
     kite: KiteConnect,
     symbols: Tuple[str, ...],
+    slot_label_text: str = '',
 ) -> Dict[str, Tuple[int, int, float, float, float]]:
     """
     Fetch Kite quotes into compact 5-tuples with per-chunk retry and :59-:04
@@ -588,22 +644,39 @@ def fetch_quotes(
                 continue
             if should_reset_session(exc):
                 raise
+            rate_limited = is_rate_limit_error(exc)
+            hit_num = 0
+            if rate_limited:
+                hit_num = record_rate_limit_hit(
+                    slot_label_text,
+                    f'chunk [{start_index}:{end_index}] attempt {chunk_attempt + 1}/{QUOTE_FETCH_MAX_ATTEMPTS}: {exc}',
+                )
             chunk_attempt += 1
             if chunk_attempt >= QUOTE_FETCH_MAX_ATTEMPTS:
+                prefix = f'[RATE LIMIT] (hit #{hit_num} today) ' if rate_limited else ''
                 log_exception(
-                    f'Quote chunk [{start_index}:{end_index}] (size={len(chunk)}, sample={chunk[:2]}) exhausted retries',
+                    f'{prefix}Quote chunk [{start_index}:{end_index}] (size={len(chunk)}, sample={chunk[:2]}) exhausted retries',
                     exc,
                 )
                 raise
             delay = QUOTE_FETCH_RETRY_DELAYS_SECONDS[
                 min(chunk_attempt - 1, len(QUOTE_FETCH_RETRY_DELAYS_SECONDS) - 1)
             ]
-            log_exception(
-                f'Quote chunk [{start_index}:{end_index}] (attempt {chunk_attempt}/{QUOTE_FETCH_MAX_ATTEMPTS}, '
-                f'sample={chunk[:2]}) failed; retrying in {delay}s',
-                exc,
-                level='WARN',
-            )
+            if rate_limited:
+                log_exception(
+                    f'[RATE LIMIT] Kite API rate limit hit (#{hit_num} today, slot={slot_label_text or "live"}) '
+                    f'on chunk [{start_index}:{end_index}] (attempt {chunk_attempt}/{QUOTE_FETCH_MAX_ATTEMPTS}, '
+                    f'sample={chunk[:2]}); retrying in {delay}s',
+                    exc,
+                    level='WARN',
+                )
+            else:
+                log_exception(
+                    f'Quote chunk [{start_index}:{end_index}] (attempt {chunk_attempt}/{QUOTE_FETCH_MAX_ATTEMPTS}, '
+                    f'sample={chunk[:2]}) failed; retrying in {delay}s',
+                    exc,
+                    level='WARN',
+                )
             time.sleep(delay)
 
     return quotes
@@ -694,7 +767,7 @@ def collect_option_chain(state: MarketState, slot_time: datetime) -> None:
     if gc_was_enabled:
         gc.disable()
     try:
-        quotes = fetch_quotes(state.kite, state.quote_symbols)
+        quotes = fetch_quotes(state.kite, state.quote_symbols, slot_label_text=f'{slot_time:%Y-%m-%d %H:%M}')
 
         written_files = 0
         written_rows = 0
@@ -877,8 +950,104 @@ def mark_overdue_slots(
     return last_processed_slot
 
 
+def is_rate_limit_error(exc: BaseException) -> bool:
+    code = getattr(exc, 'code', None)
+    resp_code = getattr(getattr(exc, 'response', None), 'status_code', None)
+    if code == 429 or resp_code == 429:
+        return True
+    lowered = ' '.join(str(exc).split()).lower()
+    if (
+        'too many requests' in lowered
+        or 'rate limit' in lowered
+        or 'ratelimit' in lowered
+        or 'rate_limit' in lowered
+        or 'throttl' in lowered
+        or 'requests exceeded' in lowered
+        or 'limit exceeded' in lowered
+    ):
+        return True
+    return bool(re.search(r'\b429\b', lowered))
+
+
+def reset_rate_limit_tracker_if_needed(current_day: Optional[date] = None) -> None:
+    day_obj = current_day or datetime.now().date()
+    with _RATE_LIMIT_LOCK:
+        global _rate_limit_day, _rate_limit_hits_today
+        if _rate_limit_day != day_obj:
+            _rate_limit_day = day_obj
+            _rate_limit_hits_today = 0
+            _rate_limit_slots_today.clear()
+            _rate_limit_events_today.clear()
+
+
+def record_rate_limit_hit(slot_label_text: str, detail: str) -> int:
+    now_dt = datetime.now()
+    slot_key = slot_label_text or now_dt.strftime('%Y-%m-%d %H:%M')
+    compact_detail = ' '.join(str(detail).split())
+    if len(compact_detail) > 120:
+        compact_detail = f'{compact_detail[:117]}...'
+    with _RATE_LIMIT_LOCK:
+        global _rate_limit_day, _rate_limit_hits_today
+        if _rate_limit_day != now_dt.date():
+            _rate_limit_day = now_dt.date()
+            _rate_limit_hits_today = 0
+            _rate_limit_slots_today.clear()
+            _rate_limit_events_today.clear()
+        _rate_limit_hits_today += 1
+        hits = _rate_limit_hits_today
+        if slot_key not in _rate_limit_slots_today:
+            _rate_limit_slots_today.append(slot_key)
+        if len(_rate_limit_events_today) < _RATE_LIMIT_EVENT_CAP:
+            _rate_limit_events_today.append(f'{slot_key}: {compact_detail}')
+    return hits
+
+
+def get_rate_limit_snapshot() -> Tuple[int, Tuple[str, ...], Tuple[str, ...]]:
+    with _RATE_LIMIT_LOCK:
+        return (
+            _rate_limit_hits_today,
+            tuple(_rate_limit_slots_today),
+            tuple(_rate_limit_events_today),
+        )
+
+
+def report_eod_summary(missed_slots_today: Sequence[str]) -> None:
+    if missed_slots_today:
+        log(f"Missed slots today: {', '.join(missed_slots_today)}")
+    else:
+        log('Missed slots today: none')
+    hits, slots, events = get_rate_limit_snapshot()
+    if hits > 0:
+        log(
+            f'[RATE LIMIT EOD] Rate limits hit today: {hits} time(s) across '
+            f"slot(s): {', '.join(slots)} | Sample events: {' ; '.join(events[:10])}",
+            level='WARN',
+        )
+    else:
+        log('Rate limits hit today: 0')
+
+
 def should_reset_session(exc: Exception) -> bool:
+    if is_rate_limit_error(exc):
+        return False
     message = str(exc).lower()
+    if any(
+        net_tok in message
+        for net_tok in (
+            'httpsconnectionpool',
+            'connection',
+            'timeout',
+            'timed out',
+            'remotedisconnected',
+            'name or service not known',
+            'temporary failure',
+            'max retries',
+            'ssl',
+            'socket',
+            'broken pipe',
+        )
+    ):
+        return False
     return any(
         text in message
         for text in (
@@ -894,6 +1063,11 @@ def should_reset_session(exc: Exception) -> bool:
 
 
 def summarize_collection_error(exc: Exception) -> str:
+    if is_rate_limit_error(exc):
+        message = ' '.join(str(exc).split())
+        if len(message) > 100:
+            message = f'{message[:97]}...'
+        return f'Kite API rate limit (429 / too many requests): {message}'
     message = ' '.join(str(exc).split())
     lowered = message.lower()
     if any(
@@ -1042,8 +1216,8 @@ def _merge_single_temp_csv(
         if has_intraday_dupes:
             new_tbl = _dedup_canonical_table(new_tbl, io_mod, pa)
 
-    if io_mod.is_valid_existing_parquet(target_pq_path):
-        max_existing_dt = io_mod.read_parquet_max_date_fast(target_pq_path)
+    if io_mod.check_existing_parquet_resilient(target_pq_path, gate=gate):
+        max_existing_dt = io_mod.read_parquet_max_date_fast(target_pq_path, gate=gate)
         old_tbl = io_mod.read_parquet_table_resilient(target_pq_path, gate=gate)
 
         if old_tbl.num_rows == 0:
@@ -1107,6 +1281,9 @@ def run_eod_merge(
     pq_root_path = Path(parquet_root).resolve()
     tmp_root_path = Path(tmp_root).resolve()
     gate = io_mod.DriveGate([pq_root_path])
+    if not gate.is_drive_healthy():
+        if not gate.wait_until_ready('EOD merge startup storage check'):
+            return 1
     overall_failures = 0
 
     for day_str in pending_dates:
@@ -1192,16 +1369,22 @@ def main() -> None:
             microsecond=999999,
         )
 
-        # Recover any stranded prior-day temp CSV folders once per calendar day
-        if startup_merge_checked_for_day != now.date():
+        # Recover any stranded prior-day temp CSV folders once per calendar day (with 300s retry on failure)
+        if startup_merge_checked_for_day != now.date() and (
+            'next_eod_retry_at' not in locals() or next_eod_retry_at is None or now >= next_eod_retry_at
+        ):
             yesterday_str = (now.date() - timedelta(days=1)).strftime('%Y-%m-%d')
-            trigger_eod_merge_subprocess(yesterday_str)
-            startup_merge_checked_for_day = now.date()
+            if trigger_eod_merge_subprocess(yesterday_str):
+                startup_merge_checked_for_day = now.date()
+                next_eod_retry_at = None
+            else:
+                next_eod_retry_at = now + timedelta(seconds=300)
 
         if missed_slots_day != now.date():
             missed_slots_today = []
             missed_slots_day = now.date()
             missed_slots_reported_for_day = None
+            reset_rate_limit_tracker_if_needed(now.date())
 
         if state is not None and state.trading_day != now.date():
             log('New trading day detected, refreshing instrument state')
@@ -1211,15 +1394,19 @@ def main() -> None:
 
         if now.weekday() >= 5 or now.time() < PREP_START_TIME or now > last_slot_deadline:
             if now.weekday() < 5 and now > last_slot_deadline and missed_slots_reported_for_day != now.date():
-                if missed_slots_today:
-                    log(f"Missed slots today: {', '.join(missed_slots_today)}")
-                else:
-                    log('Missed slots today: none')
+                report_eod_summary(missed_slots_today)
                 missed_slots_reported_for_day = now.date()
 
-            if eod_merged_for_day != now.date() and (now.weekday() >= 5 or now > last_slot_deadline):
+            if (
+                eod_merged_for_day != now.date()
+                and (now.weekday() >= 5 or now > last_slot_deadline)
+                and (next_eod_retry_at is None or now >= next_eod_retry_at)
+            ):
                 if trigger_eod_merge_subprocess(today_str):
                     eod_merged_for_day = now.date()
+                    next_eod_retry_at = None
+                else:
+                    next_eod_retry_at = now + timedelta(seconds=300)
 
             last_closed_until = sleep_until_next_open(now, 'Market window closed', last_closed_until)
             continue
@@ -1234,7 +1421,15 @@ def main() -> None:
                     f'{len(state.quote_symbols)} quote symbols'
                 )
             except Exception as exc:
-                log_exception('Unable to prepare market state', exc)
+                if is_rate_limit_error(exc):
+                    hit_num = record_rate_limit_hit(now.strftime('%Y-%m-%d %H:%M'), f'instruments: {exc}')
+                    log_exception(
+                        f'[RATE LIMIT] Hit #{hit_num} today while loading stock instrument metadata',
+                        exc,
+                        level='WARN',
+                    )
+                else:
+                    log_exception('Unable to prepare market state', exc)
                 time.sleep(RETRY_DELAY_SECONDS)
                 continue
 
@@ -1259,6 +1454,18 @@ def main() -> None:
         last_processed_slot = mark_overdue_slots(now, last_processed_slot, missed_slots_today)
         target_slot = resolve_target_slot(now, last_processed_slot)
         if target_slot is None:
+            if now.weekday() < 5 and missed_slots_reported_for_day != now.date():
+                report_eod_summary(missed_slots_today)
+                missed_slots_reported_for_day = now.date()
+            if (
+                eod_merged_for_day != now.date()
+                and (next_eod_retry_at is None or now >= next_eod_retry_at)
+            ):
+                if trigger_eod_merge_subprocess(today_str):
+                    eod_merged_for_day = now.date()
+                    next_eod_retry_at = None
+                else:
+                    next_eod_retry_at = now + timedelta(seconds=300)
             last_closed_until = sleep_until_next_open(now, 'No collection slot left today', last_closed_until)
             continue
 
@@ -1278,6 +1485,18 @@ def main() -> None:
         if last_processed_slot == target_slot:
             next_slot = target_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
             if next_slot.time() > LAST_COLLECTION_SLOT:
+                if now.weekday() < 5 and missed_slots_reported_for_day != target_slot.date():
+                    report_eod_summary(missed_slots_today)
+                    missed_slots_reported_for_day = target_slot.date()
+                if (
+                    eod_merged_for_day != target_slot.date()
+                    and (next_eod_retry_at is None or now >= next_eod_retry_at)
+                ):
+                    if trigger_eod_merge_subprocess(target_slot.strftime('%Y-%m-%d')):
+                        eod_merged_for_day = target_slot.date()
+                        next_eod_retry_at = None
+                    else:
+                        next_eod_retry_at = now + timedelta(seconds=300)
                 last_closed_until = sleep_until_next_open(now, 'No collection slot left today', last_closed_until)
                 continue
             next_time = slot_trigger_time(next_slot)

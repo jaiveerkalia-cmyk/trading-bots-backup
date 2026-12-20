@@ -1,6 +1,7 @@
 import csv
 import gc
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,9 +43,12 @@ HEADER = [
 ]
 
 POLL_INTERVAL_MINUTES = 15
+FAR_POLL_INTERVAL_MINUTES = 15
+NEAR_EXPIRY_POLL_COUNT = 2
 PREP_START_TIME = dt_time(8, 55)
 MARKET_OPEN_TIME = dt_time(9, 0)
-LAST_COLLECTION_SLOT = dt_time(23, 30)
+SUMMER_LAST_COLLECTION_SLOT = dt_time(23, 30)  # US DST active (2nd Sun Mar -> 1st Sun Nov)
+WINTER_LAST_COLLECTION_SLOT = dt_time(23, 55)  # US DST inactive (1st Sun Nov -> 2nd Sun Mar)
 NSE_PRIORITY_START = dt_time(9, 10)
 NSE_PRIORITY_END = dt_time(15, 50)
 
@@ -71,6 +75,13 @@ EOD_MERGE_WORKERS = 2
 _LOG_LOCK = threading.Lock()
 _LOG_FILENAME = 'mcx_option_chain.log'
 _FILE_LOGGING_ENABLED = True
+
+_RATE_LIMIT_LOCK = threading.Lock()
+_rate_limit_day: Optional[date] = None
+_rate_limit_hits_today = 0
+_rate_limit_slots_today: List[str] = []
+_rate_limit_events_today: List[str] = []
+_RATE_LIMIT_EVENT_CAP = 25
 
 # Compact quote tuple indices: (oi, volume, sell_depth_price, buy_depth_price, last_price)
 Q_OI = 0
@@ -126,6 +137,8 @@ class MarketState:
     trading_day: date
     quote_symbols: Tuple[str, ...]
     books: Tuple[OptionBook, ...]
+    near_quote_symbols: Tuple[str, ...]
+    near_books: Tuple[OptionBook, ...]
 
 
 def _append_file_log(lines: Sequence[str]) -> None:
@@ -235,8 +248,8 @@ def choose_nearest_future_symbol(
     return min(
         future_contracts,
         key=lambda item: (
-            abs((item[0] - option_expiry).days),
             item[0] < option_expiry,
+            abs((item[0] - option_expiry).days),
             item[0],
         ),
     )[1]
@@ -331,7 +344,8 @@ def prepare_market_state(
         symbol_interned = sys.intern(str(symbol).strip())
         quote_symbol = sys.intern(f'MCX:{tradingsymbol}')
         if segment == 'MCX-FUT':
-            futures_by_symbol.setdefault(symbol_interned, []).append((expiry_date, quote_symbol))
+            if expiry_date >= day_obj:
+                futures_by_symbol.setdefault(symbol_interned, []).append((expiry_date, quote_symbol))
         elif segment == 'MCX-OPT':
             strike = instrument.get('strike')
             instrument_type = instrument.get('instrument_type')
@@ -393,11 +407,41 @@ def prepare_market_state(
     if not books:
         raise ValueError('No MCX option books found from the instrument master')
 
+    expiries_by_symbol: Dict[str, List[date]] = {}
+    for book in books:
+        expiries_by_symbol.setdefault(book.symbol, []).append(book.expiry_date)
+
+    near_expiries_by_symbol: Dict[str, set] = {}
+    for symbol, exp_list in expiries_by_symbol.items():
+        sorted_exps = sorted(set(exp_list))
+        active_exps = [exp for exp in sorted_exps if exp >= day_obj]
+        chosen_pool = active_exps if active_exps else sorted_exps
+        near_expiries_by_symbol[symbol] = set(chosen_pool[:NEAR_EXPIRY_POLL_COUNT])
+
+    near_books: List[OptionBook] = []
+    near_quote_symbol_set = set()
+    for book in books:
+        if book.expiry_date not in near_expiries_by_symbol.get(book.symbol, set()):
+            continue
+        near_books.append(book)
+        near_quote_symbol_set.add(book.future_symbol)
+        for pair in book.pairs:
+            near_quote_symbol_set.add(pair.call_symbol)
+            near_quote_symbol_set.add(pair.put_symbol)
+
+    log(
+        f'Tiered MCX expiries: {len(near_books)} near/next books '
+        f'({len(near_quote_symbol_set)} symbols @ {POLL_INTERVAL_MINUTES}m) | '
+        f'{len(books)} total books ({len(quote_symbol_set)} symbols @ {FAR_POLL_INTERVAL_MINUTES}m, no expiry cap)'
+    )
+
     return MarketState(
         kite=kite,
         trading_day=day_obj,
         quote_symbols=tuple(sorted(quote_symbol_set)),
         books=tuple(books),
+        near_quote_symbols=tuple(sorted(near_quote_symbol_set)),
+        near_books=tuple(near_books),
     )
 
 
@@ -438,7 +482,86 @@ def wait_for_quote_window(
     return total_slept
 
 
+def is_rate_limit_error(exc: BaseException) -> bool:
+    code = getattr(exc, 'code', None)
+    resp_code = getattr(getattr(exc, 'response', None), 'status_code', None)
+    if code == 429 or resp_code == 429:
+        return True
+    lowered = ' '.join(str(exc).split()).lower()
+    if (
+        'too many requests' in lowered
+        or 'rate limit' in lowered
+        or 'ratelimit' in lowered
+        or 'rate_limit' in lowered
+        or 'throttl' in lowered
+        or 'requests exceeded' in lowered
+        or 'limit exceeded' in lowered
+    ):
+        return True
+    return bool(re.search(r'\b429\b', lowered))
+
+
+def reset_rate_limit_tracker_if_needed(current_day: Optional[date] = None) -> None:
+    day_obj = current_day or datetime.now().date()
+    with _RATE_LIMIT_LOCK:
+        global _rate_limit_day, _rate_limit_hits_today
+        if _rate_limit_day != day_obj:
+            _rate_limit_day = day_obj
+            _rate_limit_hits_today = 0
+            _rate_limit_slots_today.clear()
+            _rate_limit_events_today.clear()
+
+
+def record_rate_limit_hit(slot_label_text: str, detail: str) -> int:
+    now_dt = datetime.now()
+    slot_key = slot_label_text or now_dt.strftime('%Y-%m-%d %H:%M')
+    compact_detail = ' '.join(str(detail).split())
+    if len(compact_detail) > 120:
+        compact_detail = f'{compact_detail[:117]}...'
+    with _RATE_LIMIT_LOCK:
+        global _rate_limit_day, _rate_limit_hits_today
+        if _rate_limit_day != now_dt.date():
+            _rate_limit_day = now_dt.date()
+            _rate_limit_hits_today = 0
+            _rate_limit_slots_today.clear()
+            _rate_limit_events_today.clear()
+        _rate_limit_hits_today += 1
+        hits = _rate_limit_hits_today
+        if slot_key not in _rate_limit_slots_today:
+            _rate_limit_slots_today.append(slot_key)
+        if len(_rate_limit_events_today) < _RATE_LIMIT_EVENT_CAP:
+            _rate_limit_events_today.append(f'{slot_key}: {compact_detail}')
+    return hits
+
+
+def get_rate_limit_snapshot() -> Tuple[int, Tuple[str, ...], Tuple[str, ...]]:
+    with _RATE_LIMIT_LOCK:
+        return (
+            _rate_limit_hits_today,
+            tuple(_rate_limit_slots_today),
+            tuple(_rate_limit_events_today),
+        )
+
+
+def report_eod_summary(missed_slots_today: Sequence[str]) -> None:
+    if missed_slots_today:
+        log(f"Missed slots today: {', '.join(missed_slots_today)}")
+    else:
+        log('Missed slots today: none')
+    hits, slots, events = get_rate_limit_snapshot()
+    if hits > 0:
+        log(
+            f'[RATE LIMIT EOD] Rate limits hit today: {hits} time(s) across '
+            f"slot(s): {', '.join(slots)} | Sample events: {' ; '.join(events[:10])}",
+            level='WARN',
+        )
+    else:
+        log('Rate limits hit today: 0')
+
+
 def _is_network_error(exc: BaseException) -> bool:
+    if is_rate_limit_error(exc):
+        return False
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
         return True
     lowered = ' '.join(str(exc).split()).lower()
@@ -446,7 +569,7 @@ def _is_network_error(exc: BaseException) -> bool:
 
 
 def should_reset_session(exc: BaseException) -> bool:
-    if _is_network_error(exc):
+    if is_rate_limit_error(exc) or _is_network_error(exc):
         return False
     exc_name = type(exc).__name__.lower()
     if 'tokenexception' in exc_name or 'permissionexception' in exc_name:
@@ -467,6 +590,11 @@ def should_reset_session(exc: BaseException) -> bool:
 
 
 def summarize_collection_error(exc: BaseException) -> str:
+    if is_rate_limit_error(exc):
+        message = ' '.join(str(exc).split())
+        if len(message) > 100:
+            message = f'{message[:97]}...'
+        return f'Kite API rate limit (429 / too many requests): {message}'
     if _is_network_error(exc):
         return 'network issue while reaching Kite quote API'
     if should_reset_session(exc):
@@ -483,10 +611,11 @@ def fetch_quotes(
     kite: KiteConnect,
     symbols: Tuple[str, ...],
     slot_deadline: Optional[datetime] = None,
+    slot_label_text: str = '',
 ) -> Dict[str, Tuple[int, int, float, float, float]]:
     """
     Pull all futures and options into compact 5-tuples with per-chunk retry and
-    stale-slot deadline enforcement so transient blips resume at the failed chunk.
+    stale-slot deadline enforcement so transient blips/429s resume at the failed chunk.
     """
     quotes: Dict[str, Tuple[int, int, float, float, float]] = {}
     start_index = 0
@@ -519,10 +648,18 @@ def fetch_quotes(
                 continue
             if should_reset_session(exc):
                 raise
+            rate_limited = is_rate_limit_error(exc)
+            hit_num = 0
+            if rate_limited:
+                hit_num = record_rate_limit_hit(
+                    slot_label_text,
+                    f'chunk [{start_index}:{end_index}] attempt {chunk_attempt + 1}/{QUOTE_FETCH_MAX_ATTEMPTS}: {exc}',
+                )
             chunk_attempt += 1
             if chunk_attempt >= QUOTE_FETCH_MAX_ATTEMPTS:
+                prefix = f'[RATE LIMIT] (hit #{hit_num} today) ' if rate_limited else ''
                 log_exception(
-                    f'Quote chunk [{start_index}:{end_index}] (size={len(chunk)}, sample={chunk[:2]}) exhausted retries',
+                    f'{prefix}Quote chunk [{start_index}:{end_index}] (size={len(chunk)}, sample={chunk[:2]}) exhausted retries',
                     exc,
                 )
                 raise
@@ -536,12 +673,21 @@ def fetch_quotes(
                         f'Slot deadline {slot_deadline:%H:%M:%S} exceeded during retry on chunk [{start_index}:{end_index}]'
                     ) from exc
                 delay = min(delay, max(1.0, remaining - 0.5))
-            log_exception(
-                f'Quote chunk [{start_index}:{end_index}] (attempt {chunk_attempt}/{QUOTE_FETCH_MAX_ATTEMPTS}, '
-                f'sample={chunk[:2]}) failed; retrying in {delay:.0f}s',
-                exc,
-                level='WARN',
-            )
+            if rate_limited:
+                log_exception(
+                    f'[RATE LIMIT] Kite API rate limit hit (#{hit_num} today, slot={slot_label_text or "live"}) '
+                    f'on chunk [{start_index}:{end_index}] (attempt {chunk_attempt}/{QUOTE_FETCH_MAX_ATTEMPTS}, '
+                    f'sample={chunk[:2]}); retrying in {delay:.0f}s',
+                    exc,
+                    level='WARN',
+                )
+            else:
+                log_exception(
+                    f'Quote chunk [{start_index}:{end_index}] (attempt {chunk_attempt}/{QUOTE_FETCH_MAX_ATTEMPTS}, '
+                    f'sample={chunk[:2]}) failed; retrying in {delay:.0f}s',
+                    exc,
+                    level='WARN',
+                )
             time.sleep(delay)
 
     return quotes
@@ -631,13 +777,26 @@ def collect_option_chain(state: MarketState, target_slot: datetime) -> None:
     started_at = time.time()
     timestamp_text = target_slot.strftime('%Y-%m-%d %H:%M')
     slot_deadline = target_slot + timedelta(minutes=SLOT_ABORT_MINUTES)
+    is_full_15m_slot = (target_slot.minute % FAR_POLL_INTERVAL_MINUTES == 0)
+    active_books = state.books if is_full_15m_slot else state.near_books
+    symbols_to_fetch = state.quote_symbols if is_full_15m_slot else state.near_quote_symbols
+    tier_label = (
+        f'{FAR_POLL_INTERVAL_MINUTES}-min full (all expiries)'
+        if is_full_15m_slot
+        else f'{POLL_INTERVAL_MINUTES}-min near ({NEAR_EXPIRY_POLL_COUNT} expiries)'
+    )
     quotes: Optional[Dict[str, Tuple[int, int, float, float, float]]] = None
 
     gc_was_enabled = gc.isenabled()
     if gc_was_enabled:
         gc.disable()
     try:
-        quotes = fetch_quotes(state.kite, state.quote_symbols, slot_deadline=slot_deadline)
+        quotes = fetch_quotes(
+            state.kite,
+            symbols_to_fetch,
+            slot_deadline=slot_deadline,
+            slot_label_text=timestamp_text,
+        )
 
         written_files = 0
         written_rows = 0
@@ -646,9 +805,9 @@ def collect_option_chain(state: MarketState, target_slot: datetime) -> None:
         symbol_errors: Dict[str, str] = {}
         book_skips: List[str] = []
 
-        workers = min(MAX_BOOK_WORKERS, len(state.books))
+        workers = min(MAX_BOOK_WORKERS, len(active_books))
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(process_book, book, quotes, timestamp_text) for book in state.books]
+            futures = [executor.submit(process_book, book, quotes, timestamp_text) for book in active_books]
             for future in as_completed(futures):
                 symbol, expiry_text, row_count, skip_reason, is_exc = future.result()
                 if skip_reason:
@@ -684,7 +843,7 @@ def collect_option_chain(state: MarketState, target_slot: datetime) -> None:
         symbol_summary = 'No symbols written'
 
     msg = (
-        f'15-minute cycle completed in {elapsed:0.2f}s | '
+        f'{tier_label} cycle completed in {elapsed:0.2f}s | '
         f'{written_rows} rows across {written_files} files | '
         f'Symbols: {symbol_summary}'
     )
@@ -699,15 +858,34 @@ def collect_option_chain(state: MarketState, target_slot: datetime) -> None:
         )
 
 
+def _nth_sunday(year: int, month: int, n: int) -> date:
+    first = date(year, month, 1)
+    days_until_sunday = (6 - first.weekday()) % 7
+    return first + timedelta(days=days_until_sunday + 7 * (n - 1))
+
+
+def is_us_dst(day_obj: date) -> bool:
+    """Return True when US DST is active (2nd Sunday of March <= day < 1st Sunday of November)."""
+    dst_start = _nth_sunday(day_obj.year, 3, 2)
+    dst_end = _nth_sunday(day_obj.year, 11, 1)
+    return dst_start <= day_obj < dst_end
+
+
+def get_last_collection_slot(day_obj: date) -> dt_time:
+    """Return MCX closing slot: 23:30 during US DST, 23:55 outside US DST."""
+    return SUMMER_LAST_COLLECTION_SLOT if is_us_dst(day_obj) else WINTER_LAST_COLLECTION_SLOT
+
+
 def floor_to_collection_slot(now: datetime) -> Optional[datetime]:
     if now.weekday() >= 5:
         return None
+    last_slot = get_last_collection_slot(now.date())
     slot = now.replace(
         minute=(now.minute // POLL_INTERVAL_MINUTES) * POLL_INTERVAL_MINUTES,
         second=0,
         microsecond=0,
     )
-    if MARKET_OPEN_TIME <= slot.time() <= LAST_COLLECTION_SLOT:
+    if MARKET_OPEN_TIME <= slot.time() <= last_slot:
         return slot
     return None
 
@@ -716,10 +894,11 @@ def resolve_target_slot(
     now: datetime,
     last_processed_slot: Optional[datetime] = None,
 ) -> Optional[datetime]:
+    last_slot = get_last_collection_slot(now.date())
     if (
         last_processed_slot is not None
         and last_processed_slot.date() == now.date()
-        and last_processed_slot.time() >= LAST_COLLECTION_SLOT
+        and last_processed_slot.time() >= last_slot
     ):
         return None
 
@@ -729,7 +908,7 @@ def resolve_target_slot(
 
     slot_start_time = current_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
     if (
-        current_slot.time() in {MARKET_OPEN_TIME, LAST_COLLECTION_SLOT}
+        current_slot.time() in {MARKET_OPEN_TIME, last_slot}
         and now <= slot_start_time + timedelta(seconds=59)
     ):
         return current_slot
@@ -737,7 +916,7 @@ def resolve_target_slot(
         return current_slot
 
     next_slot = current_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
-    if next_slot.date() == current_slot.date() and next_slot.time() <= LAST_COLLECTION_SLOT:
+    if next_slot.date() == current_slot.date() and next_slot.time() <= last_slot:
         return next_slot
     return None
 
@@ -800,8 +979,9 @@ def mark_overdue_slots(
         next_due_slot = last_processed_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
 
     slot_start_time = current_slot + timedelta(seconds=COLLECTION_OFFSET_SECONDS)
+    last_slot = get_last_collection_slot(now.date())
     edge_slot_still_allowed = (
-        current_slot.time() in {MARKET_OPEN_TIME, LAST_COLLECTION_SLOT}
+        current_slot.time() in {MARKET_OPEN_TIME, last_slot}
         and now <= slot_start_time + timedelta(seconds=59)
     )
     if (
@@ -895,31 +1075,7 @@ def _dedup_canonical_table(table, io_mod, pa):
 
 
 def _check_existing_parquet_resilient(target_pq_path, io_mod, gate) -> bool:
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            if not target_pq_path.exists():
-                return False
-            sz = target_pq_path.stat().st_size
-            if sz == 0:
-                return False
-            if not io_mod.is_valid_existing_parquet(target_pq_path):
-                if gate is not None and not gate.is_drive_healthy():
-                    raise OSError(f'Storage unavailable while checking {target_pq_path}')
-                raise RuntimeError(f'Existing target Parquet failed PAR1 check ({sz} B): {target_pq_path}')
-            return True
-        except OSError as exc:
-            if not io_mod.is_transient_io_error(exc):
-                raise
-            if gate is not None and not gate.is_drive_healthy():
-                if not gate.wait_until_ready(f'Checking target Parquet {target_pq_path.name}: {exc}'):
-                    raise
-                attempt = 0
-                continue
-            if attempt >= 5:
-                raise
-            time.sleep(min(5.0, attempt * 1.5))
+    return io_mod.check_existing_parquet_resilient(target_pq_path, gate=gate)
 
 
 def _merge_single_temp_csv(
@@ -1031,6 +1187,9 @@ def run_eod_merge(
     pq_root_path = Path(parquet_root).resolve()
     tmp_root_path = Path(tmp_root).resolve()
     gate = io_mod.DriveGate([pq_root_path])
+    if not gate.is_drive_healthy():
+        if not gate.wait_until_ready('EOD merge startup storage check'):
+            return 1
     overall_failures = 0
 
     for day_str in pending_dates:
@@ -1111,9 +1270,10 @@ def main() -> None:
     while True:
         now = datetime.now()
         today_str = now.strftime('%Y-%m-%d')
+        last_slot_time = get_last_collection_slot(now.date())
         last_slot_deadline = now.replace(
-            hour=LAST_COLLECTION_SLOT.hour,
-            minute=LAST_COLLECTION_SLOT.minute,
+            hour=last_slot_time.hour,
+            minute=last_slot_time.minute,
             second=59,
             microsecond=999999,
         )
@@ -1131,6 +1291,7 @@ def main() -> None:
             missed_slots_today = []
             missed_slots_day = now.date()
             missed_slots_reported_for_day = None
+            reset_rate_limit_tracker_if_needed(now.date())
 
         if state is not None and state.trading_day != now.date():
             log('New trading day detected, refreshing instrument state')
@@ -1140,10 +1301,7 @@ def main() -> None:
 
         if now.weekday() >= 5 or now.time() < PREP_START_TIME or now > last_slot_deadline:
             if now.weekday() < 5 and now > last_slot_deadline and missed_slots_reported_for_day != now.date():
-                if missed_slots_today:
-                    log(f"Missed slots today: {', '.join(missed_slots_today)}")
-                else:
-                    log('Missed slots today: none')
+                report_eod_summary(missed_slots_today)
                 missed_slots_reported_for_day = now.date()
 
             if (
@@ -1165,12 +1323,23 @@ def main() -> None:
             try:
                 log('Loading auth and MCX instrument metadata')
                 state = prepare_market_state(base_dir)
+                dst_tag = 'US DST active' if is_us_dst(state.trading_day) else 'US DST inactive'
                 log(
-                    f'Market state ready with {len(state.books)} expiry files and '
-                    f'{len(state.quote_symbols)} quote symbols'
+                    f'Market state ready: {len(state.near_books)} near/next books ({len(state.near_quote_symbols)} '
+                    f'symbols @ {POLL_INTERVAL_MINUTES}m), {len(state.books)} total books '
+                    f'({len(state.quote_symbols)} symbols @ {FAR_POLL_INTERVAL_MINUTES}m) | Schedule: '
+                    f'{MARKET_OPEN_TIME:%H:%M}-{last_slot_time:%H:%M} ({dst_tag})'
                 )
             except Exception as exc:
-                log_exception('Unable to prepare market state', exc)
+                if is_rate_limit_error(exc):
+                    hit_num = record_rate_limit_hit(now.strftime('%Y-%m-%d %H:%M'), f'instruments: {exc}')
+                    log_exception(
+                        f'[RATE LIMIT] Hit #{hit_num} today while loading MCX instrument metadata',
+                        exc,
+                        level='WARN',
+                    )
+                else:
+                    log_exception('Unable to prepare market state', exc)
                 time.sleep(RETRY_DELAY_SECONDS)
                 continue
 
@@ -1200,7 +1369,7 @@ def main() -> None:
                 and (next_eod_retry_at is None or now >= next_eod_retry_at)
             ):
                 if missed_slots_reported_for_day != now.date():
-                    log(f"Missed slots today: {', '.join(missed_slots_today) if missed_slots_today else 'none'}")
+                    report_eod_summary(missed_slots_today)
                     missed_slots_reported_for_day = now.date()
                 if trigger_eod_merge_subprocess(today_str):
                     eod_merged_for_day = now.date()
@@ -1225,16 +1394,13 @@ def main() -> None:
         last_wait_target = None
         if last_processed_slot == target_slot:
             next_slot = target_slot + timedelta(minutes=POLL_INTERVAL_MINUTES)
-            if next_slot.date() != target_slot.date() or next_slot.time() > LAST_COLLECTION_SLOT:
+            if next_slot.date() != target_slot.date() or next_slot.time() > get_last_collection_slot(target_slot.date()):
                 if (
                     eod_merged_for_day != target_slot.date()
                     and (next_eod_retry_at is None or now >= next_eod_retry_at)
                 ):
                     if missed_slots_reported_for_day != target_slot.date():
-                        log(
-                            f"Missed slots today: "
-                            f"{', '.join(missed_slots_today) if missed_slots_today else 'none'}"
-                        )
+                        report_eod_summary(missed_slots_today)
                         missed_slots_reported_for_day = target_slot.date()
                     if trigger_eod_merge_subprocess(target_slot.strftime('%Y-%m-%d')):
                         eod_merged_for_day = target_slot.date()
@@ -1263,9 +1429,9 @@ def main() -> None:
                 state = None
             time.sleep(RETRY_DELAY_SECONDS)
 
-        if last_processed_slot == target_slot and target_slot.time() >= LAST_COLLECTION_SLOT:
+        if last_processed_slot == target_slot and target_slot.time() >= get_last_collection_slot(target_slot.date()):
             if missed_slots_reported_for_day != target_slot.date():
-                log(f"Missed slots today: {', '.join(missed_slots_today) if missed_slots_today else 'none'}")
+                report_eod_summary(missed_slots_today)
                 missed_slots_reported_for_day = target_slot.date()
             if trigger_eod_merge_subprocess(target_slot.strftime('%Y-%m-%d')):
                 eod_merged_for_day = target_slot.date()

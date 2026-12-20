@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta
 import csv
 import os
+import re
+import threading
 import time
 
 from kiteconnect import KiteConnect
@@ -31,9 +33,83 @@ MARKET_CLOSE_HOUR = 15
 MARKET_CLOSE_MINUTE = 45
 
 
+_RATE_LIMIT_LOCK = threading.Lock()
+_rate_limit_day = None
+_rate_limit_hits_today = 0
+_rate_limit_slots_today = []
+_rate_limit_events_today = []
+_RATE_LIMIT_EVENT_CAP = 25
+
+
+def is_rate_limit_error(exc):
+    code = getattr(exc, 'code', None)
+    resp_code = getattr(getattr(exc, 'response', None), 'status_code', None)
+    if code == 429 or resp_code == 429:
+        return True
+    lower_text = ' '.join(str(exc).split()).lower()
+    if (
+        'too many requests' in lower_text
+        or 'rate limit' in lower_text
+        or 'ratelimit' in lower_text
+        or 'rate_limit' in lower_text
+        or 'throttl' in lower_text
+        or 'requests exceeded' in lower_text
+        or 'limit exceeded' in lower_text
+    ):
+        return True
+    return bool(re.search(r'\b429\b', lower_text))
+
+
+def reset_rate_limit_tracker_if_needed(current_day):
+    with _RATE_LIMIT_LOCK:
+        global _rate_limit_day, _rate_limit_hits_today
+        if _rate_limit_day != current_day:
+            _rate_limit_day = current_day
+            _rate_limit_hits_today = 0
+            _rate_limit_slots_today.clear()
+            _rate_limit_events_today.clear()
+
+
+def record_rate_limit_hit(slot_text, detail):
+    now_dt = datetime.now()
+    slot_key = slot_text or now_dt.strftime('%Y-%m-%d %H:%M')
+    compact_detail = ' '.join(str(detail).split())[:120]
+    with _RATE_LIMIT_LOCK:
+        global _rate_limit_day, _rate_limit_hits_today
+        if _rate_limit_day != now_dt.date():
+            _rate_limit_day = now_dt.date()
+            _rate_limit_hits_today = 0
+            _rate_limit_slots_today.clear()
+            _rate_limit_events_today.clear()
+        _rate_limit_hits_today += 1
+        hits = _rate_limit_hits_today
+        if slot_key not in _rate_limit_slots_today:
+            _rate_limit_slots_today.append(slot_key)
+        if len(_rate_limit_events_today) < _RATE_LIMIT_EVENT_CAP:
+            _rate_limit_events_today.append('{}: {}'.format(slot_key, compact_detail))
+    return hits
+
+
+def report_eod_rate_limits():
+    with _RATE_LIMIT_LOCK:
+        hits = _rate_limit_hits_today
+        slots = tuple(_rate_limit_slots_today)
+        events = tuple(_rate_limit_events_today)
+    if hits > 0:
+        print(
+            '[RATE LIMIT EOD] Rate limits hit today: {} time(s) across slot(s): {} | Events: {}'.format(
+                hits, ', '.join(slots), ' ; '.join(events[:10])
+            )
+        )
+    else:
+        print('Rate limits hit today: 0')
+
+
 def short_error(exc):
     text = str(exc).replace('\n', ' ').strip()
     lower_text = text.lower()
+    if is_rate_limit_error(exc):
+        return 'rate limit (429): {}'.format(text[:140]) if text else 'rate limit (429)'
     if any(word in lower_text for word in ('token', 'session', 'permission', 'forbidden', 'unauthorized', 'api_key', 'access')):
         return 'auth/session issue'
     if any(word in lower_text for word in ('timed out', 'timeout', 'connection', 'network', 'dns', 'max retries', 'temporarily unavailable')):
@@ -188,7 +264,7 @@ def prepare_trading_day():
     }
 
 
-def fetch_quotes(kite, symbols):
+def fetch_quotes(kite, symbols, slot_label_text=''):
     quotes = {}
     request_symbols = [SPOT_SYMBOL] + symbols
     for start_index in range(0, len(request_symbols), QUOTE_BATCH_SIZE):
@@ -198,6 +274,18 @@ def fetch_quotes(kite, symbols):
         try:
             quotes.update(kite.quote(batch))
         except Exception as exc:
+            if is_rate_limit_error(exc):
+                hit_num = record_rate_limit_hit(
+                    slot_label_text,
+                    'batch [{}:{}]: {}'.format(start_index, start_index + len(batch), exc),
+                )
+                print(
+                    '[RATE LIMIT] Kite API rate limit hit (#{} today, slot={}) during quote batch [{}:{}]: {}'.format(
+                        hit_num, slot_label_text or 'live', start_index, start_index + len(batch), exc
+                    ),
+                    flush=True,
+                )
+                raise RuntimeError('rate limit (429): {}'.format(str(exc)[:140]))
             raise RuntimeError(short_error(exc))
     return quotes
 
@@ -256,7 +344,7 @@ def collect_slot(state, slot_time):
 
     for attempt in range(1, QUOTE_MAX_ATTEMPTS + 1):
         try:
-            quotes = fetch_quotes(kite, symbols_to_fetch)
+            quotes = fetch_quotes(kite, symbols_to_fetch, slot_label_text=timestamp)
             spot_price = get_spot_price(quotes)
             break
         except RuntimeError as exc:
@@ -336,6 +424,7 @@ if __name__ == '__main__':
             last_wait_target = None
             day_end_printed_for = None
             missing_slots = []
+            reset_rate_limit_tracker_if_needed(today)
 
         if now.weekday() >= 5 or now >= close_end:
             if state is not None and next_slot_to_process is not None and next_slot_to_process <= close_slot and last_processed_slot != next_slot_to_process:
@@ -347,6 +436,7 @@ if __name__ == '__main__':
             if now.weekday() < 5 and day_end_printed_for != today:
                 print('Day_end')
                 print('Missing slots: {}'.format(', '.join(missing_slots) if missing_slots else 'None'))
+                report_eod_rate_limits()
                 print('==========================')
                 day_end_printed_for = today
             target = next_trading_prep(now)
@@ -369,7 +459,11 @@ if __name__ == '__main__':
                     state = prepare_trading_day()
                     prepared_date = today
                 except Exception as exc:
-                    print('Setup failed: {}'.format(short_error(exc)))
+                    if is_rate_limit_error(exc):
+                        hit_num = record_rate_limit_hit(now.strftime('%Y-%m-%d %H:%M'), 'setup: {}'.format(exc))
+                        print('[RATE LIMIT] Setup hit (#{} today): {}'.format(hit_num, exc), flush=True)
+                    else:
+                        print('Setup failed: {}'.format(short_error(exc)))
                     sleep_until(min(open_time, datetime.now() + timedelta(seconds=30)))
                     continue
             if next_slot_to_process is None:
@@ -397,7 +491,11 @@ if __name__ == '__main__':
                 prepared_date = today
                 next_slot_to_process = initial_collection_slot(datetime.now())
             except Exception as exc:
-                print('Slot {} skipped: {}'.format(slot_label(next_slot_to_process), short_error(exc)))
+                if is_rate_limit_error(exc):
+                    hit_num = record_rate_limit_hit(slot_label(next_slot_to_process), 'setup: {}'.format(exc))
+                    print('[RATE LIMIT] Slot {} skipped (#{} today): {}'.format(slot_label(next_slot_to_process), hit_num, exc), flush=True)
+                else:
+                    print('Slot {} skipped: {}'.format(slot_label(next_slot_to_process), short_error(exc)))
                 missing_slots.append(slot_label(next_slot_to_process))
                 last_processed_slot = next_slot_to_process
                 next_slot_to_process = next_collection_slot(next_slot_to_process)
