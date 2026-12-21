@@ -192,8 +192,8 @@ def get_next_trading_day_info(now_dt=None):
             next_dt += timedelta(days=1)
     return next_dt, get_day_config_for_day_index(next_dt.weekday())
 
-def print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG PREVIEW"):
-    """Prints the complete day configuration and highlights parameters turned ON/OFF for the next trading day."""
+def print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG"):
+    """Prints Live Mode status, constant config values, and only True flags for the next trading day."""
     next_dt, cfg = get_next_trading_day_info()
     idx_cfg = INDEX_DETAILS[cfg['target_index']]
     merged = {**cfg, **idx_cfg}
@@ -220,61 +220,41 @@ def print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG PREVIEW"
     stop_pct = merged.get('stop_percent', 50)
     atr_mult = merged.get('atr_entry_multiplier', 1)
 
-    gap_mode_label = 'ATR ABSOLUTE' if atr_mode else ('PERCENTAGE' if percent_mode else 'ABSOLUTE POINTS')
     mode_label = 'LIVE TRADING (REAL MONEY)' if live_mode else 'PAPER TRADING (SIMULATION)'
 
-    on_items = []
-    off_items = []
-
-    if live_mode:
-        on_items.append("live_mode              : 1 (LIVE TRADING - REAL ORDERS)")
-    else:
-        off_items.append("live_mode              : 0 (Paper Mode)")
-
-    bool_specs = [
-        ("find_atm", find_atm, "Best ATM Finder", ""),
-        ("buy_strikes_flag", buy_flag, "OTM Buy Legs", ""),
-        ("total_profit_change", pft_chg, f"Post-Leg Target: {POST_LEG_CLOSE_PROFIT_TARGET}", ""),
-        ("vix_stop_mode_on", vix_stop, "Overrides Max Loss/Lot dynamically", ""),
-        ("hedgeless_mode", hedgeless, "No hedge legs", ""),
-        ("index_based_entry", idx_entry, f"ATR Mult: {atr_mult} | 1m Period: {INDEX_ENTRY_ATR_PERIOD}", ""),
-        ("total_premium_skip", tot_skip, f"Skip Band: {LOWER_THRESHOLD}-{UPPER_THRESHOLD}", ""),
-        ("atr_mode_on", atr_mode, f"Window: {merged.get('atr_ema_window', 20)} | Stop Mult: {merged.get('atr_stop_per_lot', 30)} | Gap %: {merged.get('atr_entry_gap', 10)}", f"Window: {merged.get('atr_ema_window', 20)} | Stop Mult: {merged.get('atr_stop_per_lot', 30)} | Gap %: {merged.get('atr_entry_gap', 10)}"),
+    true_flags = []
+    flag_specs = [
+        ("find_atm", find_atm, ""),
+        ("buy_strikes_flag", buy_flag, ""),
+        ("total_profit_change", pft_chg, f"post_leg_target: {POST_LEG_CLOSE_PROFIT_TARGET}"),
+        ("atr_mode_on", atr_mode, f"atr_ema_window: {merged.get('atr_ema_window', 20)} | atr_stop_per_lot: {merged.get('atr_stop_per_lot', 30)} | atr_entry_gap: {merged.get('atr_entry_gap', 10)}"),
+        ("vix_stop_mode_on", vix_stop, ""),
+        ("hedgeless_mode", hedgeless, ""),
+        ("index_based_entry", idx_entry, f"atr_entry_multiplier: {atr_mult} | atr_period: {INDEX_ENTRY_ATR_PERIOD}"),
+        ("total_premium_skip", tot_skip, f"skip_band: {LOWER_THRESHOLD}-{UPPER_THRESHOLD}"),
     ]
 
-    for key, state, on_desc, off_desc in bool_specs:
+    for key, state, detail in flag_specs:
         if state:
-            suffix = f" ({on_desc})" if on_desc else ""
-            on_items.append(f"{key:<23}: True{suffix}")
-        else:
-            suffix = f" ({off_desc})" if off_desc else ""
-            off_items.append(f"{key:<23}: False{suffix}")
-
-    if skip_bypass > 0:
-        on_items.append(f"skip_hour_loss_bypass  : {skip_bypass}x Global Max Loss")
-    else:
-        off_items.append("skip_hour_loss_bypass  : 0 (Disabled)")
+            suffix = f" ({detail})" if detail else ""
+            true_flags.append(f"{key:<20} : True{suffix}")
 
     print(f"\n{'='*60}", flush=True)
-    print(f"[{get_now_str()}] {header_title}", flush=True)
+    print(f"[{get_now_str()}] {header_title} ({date_str} | {day_name})", flush=True)
     print(f"{'='*60}", flush=True)
-    print(f"Next Session Date  : {date_str} ({day_name})", flush=True)
-    print(f"Target Index       : {merged['target_index']} ({merged['index_name']} | Exchange: {merged['opt_exchange']})", flush=True)
-    print(f"Live Mode          : {live_mode} -> {mode_label}", flush=True)
-    print(f"Timing             : Start: {merged['start']} | Exit: {merged['exit']} | Token Swap: {TOKEN_SWAP_TIME}", flush=True)
-    print(f"Monitoring Cadence : {MONITORING_INTERVAL_SECONDS}s", flush=True)
-    print(f"Position Sizing    : {lots} Lots (Qty: {qty} | Lot Size: {lot_size})", flush=True)
-    print(f"Strike & Entry     : Strike Gap: {merged['strike_gap']} | Entry Gap: {merged['entry_gap']} | Percent Mode: {percent_mode} ({gap_mode_label})", flush=True)
-    print(f"Stop Loss %        : {stop_pct}% | Skip Risk Checks Till Hour: {skip_hour} (Active after {skip_hour:02d}:59)", flush=True)
-    print(f"Targets & Limits   : Target/Lot: {tgt_lot} (Global: {tgt_lot * lots}) | Max Loss/Lot: {loss_lot} (Global: {loss_lot * lots})", flush=True)
-    print(f"Post-Leg Profit Tgt: {POST_LEG_CLOSE_PROFIT_TARGET} | Premium Skip Band: {LOWER_THRESHOLD} - {UPPER_THRESHOLD}", flush=True)
-    print(f"{'-'*60}", flush=True)
-    print("Parameters Turned ON:", flush=True)
-    for item in on_items:
-        print(f"  [ON]  {item}", flush=True)
-    print("Parameters Turned OFF:", flush=True)
-    for item in off_items:
-        print(f"  [OFF] {item}", flush=True)
+    print(f"Live Mode     : {live_mode} -> {mode_label}", flush=True)
+    print(f"Index & Size  : {merged['target_index']} ({merged['opt_exchange']}) | Lots: {lots} (Qty: {qty} | Lot Size: {lot_size})", flush=True)
+    print(f"Timing        : Start: {merged['start']} | Exit: {merged['exit']} | Token Swap: {TOKEN_SWAP_TIME} | Cadence: {MONITORING_INTERVAL_SECONDS}s", flush=True)
+    print(f"Strikes & Gap : strike_gap: {merged['strike_gap']} | entry_gap: {merged['entry_gap']} | percent_mode: {percent_mode} | stop_percent: {stop_pct}%", flush=True)
+    print(f"Risk & Limits : skip_till_hour: {skip_hour} | skip_loss_bypass: {skip_bypass}x", flush=True)
+    print(f"                target_profit_per_lot: {tgt_lot} (Global: {tgt_lot * lots})", flush=True)
+    print(f"                max_loss_per_lot: {loss_lot} (Global: {loss_lot * lots})", flush=True)
+    print("True Flags    :", flush=True)
+    if true_flags:
+        for item in true_flags:
+            print(f"  [ON] {item}", flush=True)
+    else:
+        print("  (None)", flush=True)
     print(f"{'='*60}\n", flush=True)
 
 def get_now_str():
@@ -1990,7 +1970,7 @@ def run_trading_process():
             ])
         append_csv_row(DAILY_PNL_CSV_PATH, pnl_row)
         print("Daily Process Finished Successfully.", flush=True)
-        print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG PREVIEW")
+        print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG")
 
     except Exception as e:
         if tick_client:
@@ -2022,10 +2002,11 @@ if __name__ == "__main__":
         next_trading_dt, upcoming_day_config = get_next_trading_day_info(now_ist)
         upcoming_live_mode = 'LIVE TRADING (REAL MONEY)' if upcoming_day_config.get('live_mode', 0) else 'PAPER TRADING (SIMULATION)'
         print(f"Supervisor Active. Waiting for {TOKEN_SWAP_TIME} to start...", flush=True)
-        print(f"Next Trading Day Mode ({next_trading_dt.strftime('%Y-%m-%d')} | {next_trading_dt.strftime('%A')}): {upcoming_live_mode}", flush=True)
         swap_h, swap_m = map(int, TOKEN_SWAP_TIME.split(':'))
         if (now_ist.hour, now_ist.minute) >= (15, 30) or (now_ist.hour, now_ist.minute) < (swap_h, swap_m) or now_ist.weekday() in [5, 6]:
-            print_next_day_config_summary(header_title="ACTIVE CONFIG FOR NEXT SESSION (After-Hours / Pre-Open Restart)")
+            print_next_day_config_summary(header_title="ACTIVE CONFIG FOR NEXT SESSION")
+        else:
+            print(f"Next Trading Day Mode ({next_trading_dt.strftime('%Y-%m-%d')} | {next_trading_dt.strftime('%A')}): {upcoming_live_mode}", flush=True)
         
         try:
             while True:

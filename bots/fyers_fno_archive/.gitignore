@@ -1,0 +1,31 @@
+# Secrets
+.env
+
+# Runtime data & state
+data/
+
+# Python virtualenvs & build artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Test & tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Safeguards against committing state or Parquet files
+*.db
+*.db-wal
+*.db-shm
+*.parquet
+*.parquet.tmp
+*.log

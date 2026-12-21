@@ -1,0 +1,1011 @@
+"""Step 6: Universe seeding, symbol masters, Bhavcopy seeds, expiry & contract discovery."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+import logging
+import math
+import os
+import re
+import time
+import uuid
+import zipfile
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+import httpx
+
+from src.config import (
+    BSE_SEED_INDICES,
+    MCX_SEED_COMMODITIES,
+    NSE_SEED_INDICES,
+    SYMBOL_MASTER_URLS,
+    AppConfig,
+    PriorityTier,
+    exchange_floor_date,
+)
+from src.http_client import FyersDataClient
+from src.models import (
+    AssetClass,
+    ContractRecord,
+    ContractStatus,
+    ErrorClass,
+    Exchange,
+    InstrumentType,
+    OptionRight,
+    UnderlyingRecord,
+)
+from src.rate_limiter import PipelinePausedError, ThreeTierRateLimiter
+from src.state_db import StateDB
+
+logger = logging.getLogger(__name__)
+
+try:
+    from zoneinfo import ZoneInfo
+
+    _IST: Any = ZoneInfo("Asia/Kolkata")
+except Exception:  # pragma: no cover - fallback when OS/PyPI tzdata is unavailable
+    _IST = timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata")
+_EXPIRY_CHUNK_DAYS = 365
+_EXPIRY_OVERLAP_DAYS = 1
+_INCREMENTAL_LOOKBACK_DAYS = 14
+
+_EXPIRY_TOKEN_RE = re.compile(r"^(?:\d{2}(?:[A-Z]{3}|[1-9OND]\d{2}))")
+_STRIKE_NUM_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_CONTRACT_ROOT_FALLBACK_RE = re.compile(
+    r"^(.+?)\d{2}(?:(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)|(?:[1-9OND](?:0[1-9]|[12]\d|3[01])))(?:FUT|[\d.]+(?:CE|PE))$",
+    re.IGNORECASE,
+)
+
+_NSE_INDEX_API_SYMBOLS: dict[str, str] = {
+    "NIFTY": "NSE:NIFTY50-INDEX",
+    "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+    "FINNIFTY": "NSE:FINNIFTY-INDEX",
+    "MIDCPNIFTY": "NSE:MIDCPNIFTY-INDEX",
+    "NIFTYNXT50": "NSE:NIFTYNXT50-INDEX",
+}
+
+_BSE_INDEX_API_SYMBOLS: dict[str, str] = {
+    "SENSEX": "BSE:SENSEX-INDEX",
+    "BANKEX": "BSE:BANKEX-INDEX",
+    "SENSEX50": "BSE:SENSEX50-INDEX",
+}
+
+_INDEX_INST_STRINGS = frozenset({"FUTIDX", "OPTIDX", "IDX", "INDEX", "IDF", "IDO"})
+_STOCK_INST_STRINGS = frozenset({"FUTSTK", "OPTSTK", "EQ", "STK", "STF", "STO"})
+_FO_BHAVCOPY_INSTRUMENTS = frozenset(
+    {"FUTIDX", "OPTIDX", "FUTSTK", "OPTSTK", "FUTIVX", "IDF", "IDO", "STF", "STO", "IVF", "IVO", "FUTCOM", "OPTFUT"}
+)
+_BHAVCOPY_SYMBOL_COLUMNS = ("tckrsymb", "symbol", "underlying", "undrlyg", "root_name")
+_BHAVCOPY_INSTRUMENT_COLUMNS = ("fininstrmtp", "instrument")
+_BHAVCOPY_SERIES_COLUMNS = ("sctysrs", "series")
+
+
+def _atomic_write_bytes_with_retry(target: Path, data: bytes, max_attempts: int = 5) -> None:
+    """Write bytes to a sibling .tmp file, fsync, and atomically swap onto target."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        last_err: Optional[OSError] = None
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp_path, target)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _check_runtime_guards(limiter: ThreeTierRateLimiter) -> None:
+    """Propagate PAUSE file and low-disk circuit breaker immediately."""
+    reason = limiter.pause_file_reason()
+    if reason is not None:
+        raise PipelinePausedError(f"Pipeline paused: {reason}")
+    limiter.check_disk_space()
+
+
+def parse_contract_metadata(
+    contract_symbol: str,
+    root_name: str,
+    expiry_date: str,
+    instrument_type: InstrumentType,
+) -> tuple[OptionRight, float, bool]:
+    """Parse (right, strike, parse_warning) from an exact FYERS contract symbol.
+
+    Strips ``{EXCHANGE}:{ROOT}`` and the expiry token (``YY[A-Z]{3}`` or
+    ``YY[1-9OND]\\d{2}``) to isolate the strike cleanly without colliding with
+    trailing digits in roots such as ``NIFTYNXT50`` or ``SENSEX50``. Never
+    raises or drops an exotic contract: returns ``(OptionRight.UNK, -1.0, True)``.
+    """
+    _ = expiry_date  # Accepted in signature per contract; pattern handles rollover years too.
+    sym = contract_symbol.strip().upper()
+    root_clean = root_name.strip().upper()
+    if not sym or not root_clean:
+        logger.warning(
+            "Empty contract symbol or root (%r, %r); storing UNK/-1.0 with parse_warning=1.",
+            contract_symbol,
+            root_name,
+        )
+        return OptionRight.UNK, -1.0, True
+
+    body = sym.split(":", 1)[1] if ":" in sym else sym
+    if not body.startswith(root_clean):
+        logger.warning(
+            "Failed to parse contract symbol %r (root=%r, type=%s); storing UNK/-1.0 with parse_warning=1.",
+            contract_symbol,
+            root_name,
+            instrument_type.value,
+        )
+        return OptionRight.UNK, -1.0, True
+
+    after_root = body[len(root_clean) :]
+    exp_match = _EXPIRY_TOKEN_RE.match(after_root)
+    if exp_match is None:
+        logger.warning(
+            "Failed to parse expiry token in contract %r (root=%r, type=%s); storing UNK/-1.0 with parse_warning=1.",
+            contract_symbol,
+            root_name,
+            instrument_type.value,
+        )
+        return OptionRight.UNK, -1.0, True
+
+    remainder = after_root[exp_match.end() :]
+
+    if instrument_type == InstrumentType.FUT:
+        if remainder == "FUT":
+            return OptionRight.XX, 0.0, False
+        logger.warning(
+            "Unexpected futures contract suffix in %r (root=%r); storing UNK/-1.0 with parse_warning=1.",
+            contract_symbol,
+            root_name,
+        )
+        return OptionRight.UNK, -1.0, True
+
+    if remainder.endswith(("CE", "PE")) and len(remainder) > 2:
+        right_str = remainder[-2:]
+        strike_raw = remainder[:-2]
+        if _STRIKE_NUM_RE.match(strike_raw):
+            strike_val = float(strike_raw)
+            if math.isfinite(strike_val) and strike_val > 0.0:
+                return OptionRight(right_str), strike_val, False
+
+    logger.warning(
+        "Failed to parse option strike/right in %r (root=%r, type=%s); storing UNK/-1.0 with parse_warning=1.",
+        contract_symbol,
+        root_name,
+        instrument_type.value,
+    )
+    return OptionRight.UNK, -1.0, True
+
+
+def _normalize_master_payload(raw: Any, raw_text: Optional[str] = None) -> dict[str, Any]:
+    """Normalize JSON dict, JSON record list, or CSV text into a {ticker: record} mapping."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        mapped: dict[str, Any] = {}
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                continue
+            key = str(
+                item.get("symTicker")
+                or item.get("exSymbol")
+                or item.get("ticker")
+                or item.get("symbol")
+                or idx
+            ).strip()
+            if key:
+                mapped[key] = item
+        return mapped
+    if raw_text is not None:
+        lines = [line for line in raw_text.splitlines() if line.strip()]
+        if lines:
+            reader = csv.DictReader(lines)
+            if reader.fieldnames:
+                mapped = {}
+                for idx, row in enumerate(reader):
+                    clean_row = {str(k).strip(): (v.strip() if isinstance(v, str) else v) for k, v in row.items() if k}
+                    key = str(
+                        clean_row.get("symTicker")
+                        or clean_row.get("exSymbol")
+                        or clean_row.get("ticker")
+                        or clean_row.get("symbol")
+                        or clean_row.get("SYMBOL")
+                        or idx
+                    ).strip()
+                    if key:
+                        mapped[key] = clean_row
+                if mapped:
+                    return mapped
+    raise ValueError("Unsupported symbol master payload format (expected JSON object, JSON list, or CSV)")
+
+
+async def download_symbol_masters(
+    client: httpx.AsyncClient,
+    cache_dir: Path,
+    force: bool = False,
+    *,
+    now_fn: Optional[Callable[[], datetime]] = None,
+) -> dict[str, dict[str, Any]]:
+    """Download and daily-cache all 5 FYERS symbol masters (NSE_FO/CM, BSE_FO/CM, MCX_COM)."""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    today_ist = (now_fn() if now_fn is not None else datetime.now(_IST)).astimezone(_IST).date()
+
+    masters: dict[str, dict[str, Any]] = {}
+    for master_name, url in SYMBOL_MASTER_URLS.items():
+        cache_path = cache_dir / f"{master_name}_sym_master.json"
+        if not force and cache_path.exists():
+            mtime_ist = datetime.fromtimestamp(cache_path.stat().st_mtime, tz=_IST).date()
+            if mtime_ist == today_ist:
+                try:
+                    cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                    masters[master_name] = _normalize_master_payload(cached)
+                    continue
+                except (OSError, ValueError):
+                    logger.warning("Corrupt cached symbol master at %s; re-downloading.", cache_path)
+
+        response = await client.get(url)
+        response.raise_for_status()
+
+        parsed: dict[str, Any]
+        try:
+            decoded = response.json()
+            parsed = _normalize_master_payload(decoded)
+        except ValueError:
+            parsed = _normalize_master_payload(None, response.text)
+
+        serialized = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _atomic_write_bytes_with_retry(cache_path, serialized)
+        masters[master_name] = parsed
+
+    return masters
+
+
+def _clean_bhavcopy_symbol(raw_value: str) -> str:
+    """Normalize a raw symbol token from a Bhavcopy or CSV seed file."""
+    val = raw_value.strip().upper()
+    if ":" in val:
+        val = val.split(":", 1)[1].strip()
+    if val.endswith("-EQ"):
+        val = val[:-3].strip()
+    return val
+
+
+def _extract_symbols_from_csv_stream(stream: io.TextIOBase) -> set[str]:
+    """Extract normalized symbols from one legacy, UDiFF, or plain seed CSV stream."""
+    reader = csv.DictReader(stream)
+    if not reader.fieldnames:
+        return set()
+
+    col_map = {name.strip().lower(): name for name in reader.fieldnames if name and name.strip()}
+    sym_col = next((col_map[c] for c in _BHAVCOPY_SYMBOL_COLUMNS if c in col_map), None)
+    if sym_col is None:
+        return set()
+
+    inst_col = next((col_map[c] for c in _BHAVCOPY_INSTRUMENT_COLUMNS if c in col_map), None)
+    series_col = next((col_map[c] for c in _BHAVCOPY_SERIES_COLUMNS if c in col_map), None)
+
+    extracted: set[str] = set()
+    for row in reader:
+        raw_sym = (row.get(sym_col) or "").strip()
+        if not raw_sym:
+            continue
+
+        inst_val = (row.get(inst_col) or "").strip().upper() if inst_col else ""
+        series_val = (row.get(series_col) or "").strip().upper() if series_col else ""
+
+        if inst_val:
+            if inst_val not in _FO_BHAVCOPY_INSTRUMENTS and not inst_val.startswith(("FUT", "OPT")):
+                if series_val and series_val != "EQ":
+                    continue
+                if not series_val:
+                    continue
+        elif series_val and series_val != "EQ":
+            continue
+
+        cleaned = _clean_bhavcopy_symbol(raw_sym)
+        if cleaned:
+            extracted.add(cleaned)
+    return extracted
+
+
+def extract_bhavcopy_symbols(bhavcopy_dir: Path) -> set[str]:
+    """Parse legacy ``.csv`` and post-July-2024 UDiFF ``.csv.zip`` Bhavcopy files."""
+    bhavcopy_dir = Path(bhavcopy_dir)
+    if not bhavcopy_dir.exists() or not bhavcopy_dir.is_dir():
+        return set()
+
+    symbols: set[str] = set()
+    for entry in sorted(bhavcopy_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_file() or entry.name.startswith("."):
+            continue
+        lower_name = entry.name.lower()
+        if lower_name.endswith(".csv"):
+            with open(entry, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+                symbols.update(_extract_symbols_from_csv_stream(fh))
+        elif lower_name.endswith(".zip"):
+            try:
+                with zipfile.ZipFile(entry, "r") as zf:
+                    for member in sorted(zf.namelist()):
+                        member_lower = member.lower()
+                        if member.endswith("/") or "__macosx/" in member_lower or not member_lower.endswith(".csv"):
+                            continue
+                        with zf.open(member, "r") as raw_member:
+                            text_stream = io.TextIOWrapper(raw_member, encoding="utf-8-sig", errors="replace", newline="")
+                            symbols.update(_extract_symbols_from_csv_stream(text_stream))
+            except zipfile.BadZipFile:
+                logger.warning("Skipping corrupt Bhavcopy zip archive: %s", entry)
+    return symbols
+
+
+def _extract_root_from_fo_record(
+    key: str,
+    rec: dict[str, Any],
+    known_roots: Sequence[str],
+) -> str:
+    """Extract the underlying root name from an F&O symbol master record."""
+    for field in ("underSym", "under_sym", "underlying", "underlyingSymbol", "exSymName"):
+        val = rec.get(field)
+        if isinstance(val, str) and val.strip():
+            candidate = val.strip().upper()
+            if ":" in candidate:
+                candidate = candidate.split(":", 1)[1]
+            if candidate.endswith("-EQ"):
+                candidate = candidate[:-3]
+            elif candidate.endswith("-INDEX"):
+                candidate = candidate[:-6]
+            if candidate:
+                return candidate
+
+    ticker = str(rec.get("symTicker") or rec.get("exSymbol") or key).strip().upper()
+    body = ticker.split(":", 1)[1] if ":" in ticker else ticker
+
+    for known in sorted(known_roots, key=len, reverse=True):
+        if body.startswith(known) and len(body) > len(known):
+            rem = body[len(known) :]
+            if _EXPIRY_TOKEN_RE.match(rem):
+                return known
+
+    match = _CONTRACT_ROOT_FALLBACK_RE.match(body)
+    if match:
+        return match.group(1).strip().upper()
+    return ""
+
+
+def _build_cm_index_lookup(cm_master: dict[str, Any]) -> dict[str, str]:
+    """Build {root_upper: exchange:...-INDEX} lookup from a CM symbol master."""
+    lookup: dict[str, str] = {}
+    for key, raw_rec in cm_master.items():
+        if not isinstance(raw_rec, dict):
+            continue
+        ticker = str(raw_rec.get("symTicker") or raw_rec.get("exSymbol") or key).strip().upper()
+        series = str(raw_rec.get("exSeries") or raw_rec.get("series") or "").strip().upper()
+        if not ticker.endswith("-INDEX") and series != "INDEX":
+            continue
+        body = ticker.split(":", 1)[1] if ":" in ticker else ticker
+        short = body[:-6] if body.endswith("-INDEX") else body
+        if short:
+            lookup.setdefault(short, ticker)
+        for field in ("exSymbol", "symbol", "exSymName"):
+            alt = str(raw_rec.get(field) or "").strip().upper()
+            if ":" in alt:
+                alt = alt.split(":", 1)[1]
+            if alt.endswith("-INDEX"):
+                alt = alt[:-6]
+            if alt:
+                lookup.setdefault(alt, ticker)
+    return lookup
+
+
+def _build_nse_cm_eq_roots(nse_cm_master: dict[str, Any]) -> list[str]:
+    """Return all exSeries == 'EQ' stock roots from NSE_CM_sym_master."""
+    roots: list[str] = []
+    seen: set[str] = set()
+    for key, raw_rec in nse_cm_master.items():
+        if not isinstance(raw_rec, dict):
+            continue
+        series = str(raw_rec.get("exSeries") or raw_rec.get("series") or "").strip().upper()
+        if series != "EQ":
+            continue
+        ticker = str(raw_rec.get("symTicker") or key).strip().upper()
+        root = ""
+        if ticker:
+            body = ticker.split(":", 1)[1] if ":" in ticker else ticker
+            if body.endswith("-EQ"):
+                root = body[:-3].strip()
+        if not root:
+            alt = str(raw_rec.get("exSymbol") or raw_rec.get("symbol") or "").strip().upper()
+            if ":" in alt:
+                alt = alt.split(":", 1)[1]
+            if alt.endswith("-EQ"):
+                alt = alt[:-3].strip()
+            root = alt
+        if root and root not in seen:
+            seen.add(root)
+            roots.append(root)
+    return roots
+
+
+def _classify_nse_fo_record(
+    root: str,
+    rec: dict[str, Any],
+    nse_cm_eq_set: set[str],
+    nse_cm_index_map: dict[str, str],
+) -> AssetClass:
+    """Classify an NSE_FO contract's underlying root as INDEX or STOCK."""
+    if root in NSE_SEED_INDICES or root in _NSE_INDEX_API_SYMBOLS:
+        return AssetClass.INDEX
+
+    for field in ("exSeries", "instrument", "instType", "finInstrmTp", "FinInstrmTp", "assetClass"):
+        val = rec.get(field)
+        if isinstance(val, str):
+            upper = val.strip().upper()
+            if upper in _INDEX_INST_STRINGS:
+                return AssetClass.INDEX
+            if upper in _STOCK_INST_STRINGS:
+                return AssetClass.STOCK
+
+    ex_inst_type = rec.get("exInstType")
+    if isinstance(ex_inst_type, (int, float)):
+        inst_code = int(ex_inst_type)
+        if inst_code == 11:
+            return AssetClass.INDEX
+        if inst_code == 12:
+            return AssetClass.STOCK
+
+    if root in nse_cm_eq_set:
+        return AssetClass.STOCK
+    if root in nse_cm_index_map:
+        return AssetClass.INDEX
+    if isinstance(ex_inst_type, (int, float)) and int(ex_inst_type) == 13:
+        return AssetClass.INDEX
+    return AssetClass.STOCK
+
+
+def extract_seed_underlyings(
+    masters: dict[str, dict[str, Any]],
+    bhavcopy_dir: Path,
+) -> list[UnderlyingRecord]:
+    """Assemble priority-ordered, deduplicated underlyings across Tiers 1–5."""
+    nse_fo = masters.get("NSE_FO") or {}
+    nse_cm = masters.get("NSE_CM") or {}
+    bse_fo = masters.get("BSE_FO") or {}
+    bse_cm = masters.get("BSE_CM") or {}
+    mcx_com = masters.get("MCX_COM") or {}
+
+    nse_cm_eq_roots = _build_nse_cm_eq_roots(nse_cm)
+    nse_cm_eq_set = set(nse_cm_eq_roots)
+    nse_cm_index_map = _build_cm_index_lookup(nse_cm)
+    bse_cm_index_map = _build_cm_index_lookup(bse_cm)
+
+    nse_known_roots = list(set(NSE_SEED_INDICES) | nse_cm_eq_set)
+    bse_known_roots = list(BSE_SEED_INDICES)
+    mcx_known_roots = list(MCX_SEED_COMMODITIES)
+
+    records_by_api_symbol: dict[str, UnderlyingRecord] = {}
+    nse_claimed_roots: set[str] = set()
+
+    def _add_record(record: UnderlyingRecord) -> None:
+        existing = records_by_api_symbol.get(record.api_symbol)
+        if existing is None or record.priority_tier < existing.priority_tier:
+            records_by_api_symbol[record.api_symbol] = record
+        if record.exchange == Exchange.NSE:
+            nse_claimed_roots.add(record.root_name)
+
+    # Tier 1: NSE Indices (fixed priority seeds + any discovered NSE_FO index)
+    for idx_root in NSE_SEED_INDICES:
+        api_sym = _NSE_INDEX_API_SYMBOLS.get(idx_root) or nse_cm_index_map.get(idx_root) or f"NSE:{idx_root}-INDEX"
+        _add_record(
+            UnderlyingRecord(
+                exchange=Exchange.NSE,
+                asset_class=AssetClass.INDEX,
+                root_name=idx_root,
+                api_symbol=api_sym,
+                priority_tier=int(PriorityTier.NSE_INDEX),
+                source="FO_MASTER",
+            )
+        )
+
+    nse_active_stocks: list[str] = []
+    seen_nse_active: set[str] = set()
+    for key, raw_rec in nse_fo.items():
+        if not isinstance(raw_rec, dict):
+            continue
+        root = _extract_root_from_fo_record(str(key), raw_rec, nse_known_roots)
+        if not root:
+            continue
+        cls = _classify_nse_fo_record(root, raw_rec, nse_cm_eq_set, nse_cm_index_map)
+        if cls == AssetClass.INDEX:
+            if root not in nse_claimed_roots:
+                api_sym = _NSE_INDEX_API_SYMBOLS.get(root) or nse_cm_index_map.get(root) or f"NSE:{root}-INDEX"
+                _add_record(
+                    UnderlyingRecord(
+                        exchange=Exchange.NSE,
+                        asset_class=AssetClass.INDEX,
+                        root_name=root,
+                        api_symbol=api_sym,
+                        priority_tier=int(PriorityTier.NSE_INDEX),
+                        source="FO_MASTER",
+                    )
+                )
+        elif root not in seen_nse_active:
+            seen_nse_active.add(root)
+            nse_active_stocks.append(root)
+
+    # Tier 2: BSE Indices (fixed priority seeds + any discovered BSE_FO index)
+    bse_claimed_indices: set[str] = set()
+    for bse_root in BSE_SEED_INDICES:
+        api_sym = _BSE_INDEX_API_SYMBOLS.get(bse_root) or bse_cm_index_map.get(bse_root) or f"BSE:{bse_root}-INDEX"
+        _add_record(
+            UnderlyingRecord(
+                exchange=Exchange.BSE,
+                asset_class=AssetClass.INDEX,
+                root_name=bse_root,
+                api_symbol=api_sym,
+                priority_tier=int(PriorityTier.BSE_INDEX),
+                source="FO_MASTER",
+            )
+        )
+        bse_claimed_indices.add(bse_root)
+
+    for key, raw_rec in bse_fo.items():
+        if not isinstance(raw_rec, dict):
+            continue
+        root = _extract_root_from_fo_record(str(key), raw_rec, bse_known_roots)
+        if not root or root in bse_claimed_indices:
+            continue
+        is_index = root in bse_cm_index_map
+        for field in ("exSeries", "instrument", "instType", "finInstrmTp", "FinInstrmTp", "assetClass"):
+            val = raw_rec.get(field)
+            if isinstance(val, str) and val.strip().upper() in _INDEX_INST_STRINGS:
+                is_index = True
+                break
+        if isinstance(raw_rec.get("exInstType"), (int, float)) and int(raw_rec["exInstType"]) == 11:
+            is_index = True
+        if is_index:
+            api_sym = _BSE_INDEX_API_SYMBOLS.get(root) or bse_cm_index_map.get(root) or f"BSE:{root}-INDEX"
+            _add_record(
+                UnderlyingRecord(
+                    exchange=Exchange.BSE,
+                    asset_class=AssetClass.INDEX,
+                    root_name=root,
+                    api_symbol=api_sym,
+                    priority_tier=int(PriorityTier.BSE_INDEX),
+                    source="FO_MASTER",
+                )
+            )
+            bse_claimed_indices.add(root)
+
+    # Tier 3: MCX Commodities (seeds + all roots discovered in MCX_COM_sym_master)
+    mcx_roots: list[str] = list(MCX_SEED_COMMODITIES)
+    seen_mcx: set[str] = set(MCX_SEED_COMMODITIES)
+    for key, raw_rec in mcx_com.items():
+        if not isinstance(raw_rec, dict):
+            continue
+        root = _extract_root_from_fo_record(str(key), raw_rec, mcx_known_roots)
+        if root and root not in seen_mcx:
+            seen_mcx.add(root)
+            mcx_roots.append(root)
+
+    for mcx_root in mcx_roots:
+        _add_record(
+            UnderlyingRecord(
+                exchange=Exchange.MCX,
+                asset_class=AssetClass.COMMODITY,
+                root_name=mcx_root,
+                api_symbol=f"MCX:{mcx_root}",
+                priority_tier=int(PriorityTier.MCX_COMMODITY),
+                source="FO_MASTER",
+            )
+        )
+
+    # Tier 4: Active NSE F&O Stocks
+    for stock_root in nse_active_stocks:
+        if stock_root in nse_claimed_roots:
+            continue
+        _add_record(
+            UnderlyingRecord(
+                exchange=Exchange.NSE,
+                asset_class=AssetClass.STOCK,
+                root_name=stock_root,
+                api_symbol=f"NSE:{stock_root}-EQ",
+                priority_tier=int(PriorityTier.NSE_STOCK_ACTIVE),
+                source="FO_MASTER",
+            )
+        )
+
+    # Tier 5a: NSE Cash Market exSeries == "EQ" probe candidates
+    for cm_root in nse_cm_eq_roots:
+        if cm_root in nse_claimed_roots:
+            continue
+        _add_record(
+            UnderlyingRecord(
+                exchange=Exchange.NSE,
+                asset_class=AssetClass.STOCK,
+                root_name=cm_root,
+                api_symbol=f"NSE:{cm_root}-EQ",
+                priority_tier=int(PriorityTier.NSE_STOCK_HISTORICAL),
+                source="CM_PROBE",
+            )
+        )
+
+    # Tier 5b: Optional legacy/UDiFF Bhavcopy historical/renamed/delisted F&O seeds
+    for bhav_root in sorted(extract_bhavcopy_symbols(bhavcopy_dir)):
+        if bhav_root in nse_claimed_roots:
+            continue
+        _add_record(
+            UnderlyingRecord(
+                exchange=Exchange.NSE,
+                asset_class=AssetClass.STOCK,
+                root_name=bhav_root,
+                api_symbol=f"NSE:{bhav_root}-EQ",
+                priority_tier=int(PriorityTier.NSE_STOCK_HISTORICAL),
+                source="BHAVCOPY",
+            )
+        )
+
+    return sorted(records_by_api_symbol.values(), key=lambda r: (r.priority_tier, r.exchange.value, r.root_name))
+
+
+def _generate_expiry_scan_windows(start_date: date, end_date: date) -> list[tuple[date, date]]:
+    """Generate inclusive <=365-day scan windows with 1-day overlap."""
+    if start_date > end_date:
+        return []
+    windows: list[tuple[date, date]] = []
+    step_span = timedelta(days=_EXPIRY_CHUNK_DAYS - 1)
+    overlap = timedelta(days=_EXPIRY_OVERLAP_DAYS)
+    cur_start = start_date
+    while True:
+        cur_end = min(cur_start + step_span, end_date)
+        windows.append((cur_start, cur_end))
+        if cur_end >= end_date:
+            break
+        cur_start = cur_end - overlap + timedelta(days=1)
+        if cur_start <= windows[-1][0]:
+            cur_start = cur_end
+    return windows
+
+
+def _parse_valid_expiry_date(
+    raw_date: str,
+    floor_date: date,
+    max_expired_date: date,
+) -> Optional[str]:
+    """Parse YYYY-MM-DD and keep strictly within [floor_date, max_expired_date]."""
+    text = raw_date.strip()
+    if len(text) < 10:
+        return None
+    candidate = text[:10]
+    try:
+        parsed = date.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed < floor_date or parsed > max_expired_date:
+        return None
+    return parsed.isoformat()
+
+
+async def discover_expiries_for_underlying(
+    client: FyersDataClient,
+    db: StateDB,
+    underlying: UnderlyingRecord,
+    up_to_date: date,
+    *,
+    from_date: Optional[date] = None,
+) -> int:
+    """Query FYERS expiry-dates in 365-day overlapping chunks and upsert strictly expired dates."""
+    if underlying.underlying_id is None:
+        raise ValueError(f"Underlying {underlying.api_symbol!r} must be persisted in StateDB before scanning expiries.")
+
+    limiter = client._limiter
+    _check_runtime_guards(limiter)
+
+    today_ist = limiter.now_ist().date()
+    max_expired_date = min(up_to_date, today_ist - timedelta(days=1))
+    floor_date = exchange_floor_date(underlying.exchange)
+    scan_start = max(floor_date, from_date) if from_date is not None else floor_date
+
+    windows = _generate_expiry_scan_windows(scan_start, max_expired_date)
+    if not windows:
+        return 0
+
+    valid_futures: set[str] = set()
+    valid_options: set[str] = set()
+    had_incomplete_error = False
+
+    for w_start, w_end in windows:
+        _check_runtime_guards(limiter)
+        status, fut_dates, opt_dates, msg = await client.get_expiry_dates(
+            underlying.api_symbol,
+            w_start.isoformat(),
+            w_end.isoformat(),
+        )
+        if status == ErrorClass.SUCCESS:
+            for item in fut_dates:
+                valid = _parse_valid_expiry_date(item, floor_date, max_expired_date)
+                if valid is not None:
+                    valid_futures.add(valid)
+            for item in opt_dates:
+                valid = _parse_valid_expiry_date(item, floor_date, max_expired_date)
+                if valid is not None:
+                    valid_options.add(valid)
+        elif status == ErrorClass.NO_DATA:
+            continue
+        elif status == ErrorClass.PERMANENT_INVALID:
+            logger.warning(
+                "Permanent invalid response during expiry discovery for %s [%s..%s]: %s",
+                underlying.api_symbol,
+                w_start.isoformat(),
+                w_end.isoformat(),
+                msg,
+            )
+            continue
+        else:
+            had_incomplete_error = True
+            logger.warning(
+                "Incomplete expiry scan (%s) for %s [%s..%s]: %s",
+                status.value,
+                underlying.api_symbol,
+                w_start.isoformat(),
+                w_end.isoformat(),
+                msg,
+            )
+
+    upserted = db.upsert_expiries(
+        underlying.underlying_id,
+        sorted(valid_futures),
+        sorted(valid_options),
+    )
+
+    if not had_incomplete_error:
+        has_fo = bool(valid_futures or valid_options or underlying.has_fo_history)
+        db.update_underlying_scan(underlying.underlying_id, has_fo=has_fo, last_scan=max_expired_date.isoformat())
+
+    return upserted
+
+
+async def enumerate_contracts_for_pending_expiries(
+    client: FyersDataClient,
+    db: StateDB,
+    tier: Optional[int] = None,
+    concurrency: int = 8,
+) -> dict[str, int]:
+    """Fetch 100% of futures and option contracts for pending expiries needing contract enumeration."""
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency}")
+
+    limiter = client._limiter
+    _check_runtime_guards(limiter)
+
+    pending_expiries = db.get_expiries_needing_contracts(tier=tier)
+    stats = {
+        "expiries_processed": 0,
+        "expiries_empty": 0,
+        "expiries_failed": 0,
+        "contracts_inserted": 0,
+    }
+    if not pending_expiries:
+        return stats
+
+    underlying_cache: dict[int, UnderlyingRecord] = {}
+    for exp in pending_expiries:
+        if exp.underlying_id not in underlying_cache:
+            u = db.get_underlying_by_id(exp.underlying_id)
+            if u is None:
+                raise ValueError(f"Missing underlying_id={exp.underlying_id} for expiry_id={exp.expiry_id}")
+            underlying_cache[exp.underlying_id] = u
+
+    sem = asyncio.Semaphore(concurrency)
+    mcx_cap = max(1, min(concurrency, client._config.mcx_max_concurrency))
+    mcx_sem = asyncio.Semaphore(mcx_cap)
+
+    async def _enumerate_one(exp: Any) -> tuple[str, int]:
+        if exp.expiry_id is None:
+            raise ValueError("Pending ExpiryRecord must have non-None expiry_id")
+        u = underlying_cache[exp.underlying_id]
+
+        async def _call_and_persist() -> tuple[str, int]:
+            _check_runtime_guards(limiter)
+            status, fut_syms, opt_syms, msg = await client.get_expired_contracts(u.api_symbol, exp.expiry_date)
+            if status == ErrorClass.NO_DATA:
+                db.mark_expiry_contracts_fetched(exp.expiry_id, [])
+                db.mark_expiry_empty(exp.expiry_id)
+                return "empty", 0
+            if status != ErrorClass.SUCCESS:
+                logger.warning(
+                    "Failed contract enumeration (%s) for %s %s: %s",
+                    status.value,
+                    u.api_symbol,
+                    exp.expiry_date,
+                    msg,
+                )
+                return "failed", 0
+
+            records: list[ContractRecord] = []
+            seen_symbols: set[str] = set()
+
+            for sym in fut_syms:
+                if sym in seen_symbols:
+                    continue
+                seen_symbols.add(sym)
+                right, strike, parse_warning = parse_contract_metadata(
+                    sym, u.root_name, exp.expiry_date, InstrumentType.FUT
+                )
+                records.append(
+                    ContractRecord(
+                        expiry_id=exp.expiry_id,
+                        contract_symbol=sym,
+                        instrument_type=InstrumentType.FUT,
+                        right=right,
+                        strike=strike,
+                        parse_warning=parse_warning,
+                        supports_greeks=False,
+                        status=ContractStatus.PENDING,
+                    )
+                )
+
+            opt_supports_greeks = u.exchange in (Exchange.NSE, Exchange.BSE)
+            for sym in opt_syms:
+                if sym in seen_symbols:
+                    continue
+                seen_symbols.add(sym)
+                right, strike, parse_warning = parse_contract_metadata(
+                    sym, u.root_name, exp.expiry_date, InstrumentType.OPT
+                )
+                records.append(
+                    ContractRecord(
+                        expiry_id=exp.expiry_id,
+                        contract_symbol=sym,
+                        instrument_type=InstrumentType.OPT,
+                        right=right,
+                        strike=strike,
+                        parse_warning=parse_warning,
+                        supports_greeks=opt_supports_greeks,
+                        status=ContractStatus.PENDING,
+                    )
+                )
+
+            if not records:
+                db.mark_expiry_contracts_fetched(exp.expiry_id, [])
+                db.mark_expiry_empty(exp.expiry_id)
+                return "empty", 0
+
+            inserted = db.mark_expiry_contracts_fetched(exp.expiry_id, records)
+            return "ok", inserted
+
+        async with sem:
+            if u.exchange == Exchange.MCX:
+                async with mcx_sem:
+                    return await _call_and_persist()
+            return await _call_and_persist()
+
+    tasks = [asyncio.create_task(_enumerate_one(exp)) for exp in pending_expiries]
+    try:
+        outcomes = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    for outcome, inserted_cnt in outcomes:
+        if outcome == "empty":
+            stats["expiries_empty"] += 1
+        elif outcome == "failed":
+            stats["expiries_failed"] += 1
+        else:
+            stats["expiries_processed"] += 1
+            stats["contracts_inserted"] += inserted_cnt
+
+    return stats
+
+
+async def run_discovery_pipeline(
+    client: FyersDataClient,
+    db: StateDB,
+    config: AppConfig,
+    tiers: Optional[Sequence[int]] = None,
+    include_cm_probe: bool = True,
+    incremental: bool = False,
+) -> dict[str, int]:
+    """Run full/incremental discovery across requested priority tiers."""
+    limiter = client._limiter
+    _check_runtime_guards(limiter)
+
+    valid_tier_values = {int(t) for t in PriorityTier}
+    if tiers is None:
+        target_tiers = sorted(valid_tier_values)
+    else:
+        target_tiers = sorted({int(t) for t in tiers})
+        invalid = [t for t in target_tiers if t not in valid_tier_values]
+        if invalid:
+            raise ValueError(f"Invalid priority tier(s): {invalid}; valid range is 1..5")
+
+    masters = await download_symbol_masters(client.http_client, config.sym_masters_dir, force=False)
+    seeded = extract_seed_underlyings(masters, config.bhavcopy_seeds_dir)
+
+    target_tier_set = set(target_tiers)
+    filtered_seeds = [
+        u
+        for u in seeded
+        if u.priority_tier in target_tier_set and (include_cm_probe or u.source != "CM_PROBE")
+    ]
+    underlyings_upserted = db.upsert_underlyings(filtered_seeds)
+
+    today_ist = limiter.now_ist().date()
+    yesterday_ist = today_ist - timedelta(days=1)
+
+    underlyings_scanned = 0
+    expiries_upserted = 0
+    for tier_val in target_tiers:
+        tier_underlyings = db.get_underlyings_for_expiry_scan(tier=tier_val, include_no_fo=False)
+        for u in tier_underlyings:
+            if not include_cm_probe and u.source == "CM_PROBE" and u.has_fo_history is None:
+                continue
+            from_date: Optional[date] = None
+            if incremental and u.last_expiry_scan:
+                try:
+                    last_scan = date.fromisoformat(u.last_expiry_scan)
+                    from_date = max(
+                        exchange_floor_date(u.exchange),
+                        last_scan - timedelta(days=_INCREMENTAL_LOOKBACK_DAYS),
+                    )
+                except ValueError:
+                    from_date = None
+
+            upserted = await discover_expiries_for_underlying(
+                client,
+                db,
+                u,
+                yesterday_ist,
+                from_date=from_date,
+            )
+            underlyings_scanned += 1
+            expiries_upserted += upserted
+
+    expiries_processed = 0
+    expiries_empty = 0
+    expiries_failed = 0
+    contracts_inserted = 0
+
+    for tier_val in target_tiers:
+        tier_conc = (
+            config.mcx_max_concurrency
+            if tier_val == int(PriorityTier.MCX_COMMODITY)
+            else config.max_concurrency
+        )
+        c_stats = await enumerate_contracts_for_pending_expiries(
+            client,
+            db,
+            tier=tier_val,
+            concurrency=tier_conc,
+        )
+        expiries_processed += c_stats["expiries_processed"]
+        expiries_empty += c_stats["expiries_empty"]
+        expiries_failed += c_stats["expiries_failed"]
+        contracts_inserted += c_stats["contracts_inserted"]
+
+    return {
+        "underlyings_upserted": underlyings_upserted,
+        "underlyings_scanned": underlyings_scanned,
+        "expiries_upserted": expiries_upserted,
+        "expiries_processed": expiries_processed,
+        "expiries_empty": expiries_empty,
+        "expiries_failed": expiries_failed,
+        "contracts_inserted": contracts_inserted,
+    }

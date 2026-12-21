@@ -1,0 +1,1111 @@
+"""Offline unit and integration tests for Step 8 (src/downloader.py)."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+from datetime import date, datetime, timedelta, timezone
+import logging
+from pathlib import Path
+import shutil
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pyarrow.parquet as pq
+import pytest
+import respx
+
+from src.auth import URL_SEND_LOGIN_OTP, AuthFatalError, AuthManager
+from src.config import AppConfig, exchange_floor_date
+from src.downloader import (
+    canary_wakeup_probe,
+    fetch_single_contract,
+    generate_backward_chunks,
+    get_finalization_executor,
+    process_expiry,
+    run_download_loop,
+)
+import src.downloader as downloader_mod
+from src.http_client import URL_EXPIRED_CANDLES, URL_EXPIRY_DATES, FyersDataClient
+from src.models import (
+    AssetClass,
+    ContractRecord,
+    ContractStatus,
+    Exchange,
+    ExpiryStatus,
+    InstrumentType,
+    OptionRight,
+    UnderlyingRecord,
+)
+from src.parquet_writer import (
+    build_expiry_parquet_path,
+    expiry_staging_dir,
+    shard_path_for_contract,
+    verify_parquet_streaming,
+    write_contract_staging_shard,
+)
+from src.rate_limiter import (
+    DailyQuotaExhaustedError,
+    DiskSpaceLowError,
+    PipelinePausedError,
+    ThreeTierRateLimiter,
+)
+from src.state_db import StateDB
+
+_IST = timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata")
+_TEST_TOTP_KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+
+
+class _FakeClock:
+    def __init__(self, start_ist: datetime, monotonic_start: float = 1000.0) -> None:
+        self._now_ts = start_ist.timestamp()
+        self._mono = monotonic_start
+        self.sleeps: list[float] = []
+
+    def wall_time(self) -> float:
+        return self._now_ts
+
+    def monotonic(self) -> float:
+        return self._mono
+
+    async def sleep(self, seconds: float) -> None:
+        dt = max(0.0, float(seconds))
+        self.sleeps.append(dt)
+        self._mono += dt
+        self._now_ts += dt
+        await asyncio.sleep(0)
+
+
+def _make_config(
+    tmp_path: Path,
+    *,
+    max_concurrency: int = 10,
+    mcx_max_concurrency: int = 6,
+    mcx_chunk_days: int = 45,
+    min_free_disk_gb: float = 15.0,
+    rate_limit_per_day: int = 100_000,
+    market_pause_enabled: bool = False,
+) -> AppConfig:
+    data_root = tmp_path / "data"
+    (data_root / "state").mkdir(parents=True, exist_ok=True)
+    return AppConfig(
+        fyers_client_id="XY12345",
+        fyers_app_id="APP1234567-100",
+        fyers_secret_key="SUPERSECRET999",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="1234",
+        fyers_totp_key=_TEST_TOTP_KEY,
+        data_root=data_root,
+        max_concurrency=max_concurrency,
+        mcx_max_concurrency=mcx_max_concurrency,
+        mcx_chunk_days=mcx_chunk_days,
+        rate_limit_per_sec=8,
+        rate_limit_per_min=460,
+        rate_limit_per_day=rate_limit_per_day,
+        cooldown_on_429_sec=65,
+        min_free_disk_gb=min_free_disk_gb,
+        market_pause_enabled=market_pause_enabled,
+        parquet_zstd_level=9,
+        parquet_row_group_size=131_072,
+        use_http2=False,
+    )
+
+
+def _fake_disk_ok(_: Any) -> Any:
+    return shutil._ntuple_diskusage(100 * 1024**3, 40 * 1024**3, 60 * 1024**3)
+
+
+def _fake_disk_low(_: Any) -> Any:
+    return shutil._ntuple_diskusage(100 * 1024**3, 90 * 1024**3, 10 * 1024**3)
+
+
+def _make_runtime(
+    tmp_path: Path,
+    *,
+    start_ist: datetime | None = None,
+    max_concurrency: int = 10,
+    mcx_max_concurrency: int = 6,
+    mcx_chunk_days: int = 45,
+    rate_limit_per_day: int = 100_000,
+    market_pause_enabled: bool = False,
+    disk_usage_fn: Any = _fake_disk_ok,
+    token: str = "valid-test-token",
+    max_retries: int = 1,
+) -> tuple[AppConfig, StateDB, _FakeClock, AuthManager, ThreeTierRateLimiter, FyersDataClient]:
+    config = _make_config(
+        tmp_path,
+        max_concurrency=max_concurrency,
+        mcx_max_concurrency=mcx_max_concurrency,
+        mcx_chunk_days=mcx_chunk_days,
+        rate_limit_per_day=rate_limit_per_day,
+        market_pause_enabled=market_pause_enabled,
+    )
+    db = StateDB(config.db_path)
+    db.init_schema()
+    clock = _FakeClock(start_ist or datetime(2024, 4, 2, 20, 0, 0, tzinfo=_IST))
+    auth = AuthManager(config, config.token_cache_path, now_fn=clock.wall_time, sleep_fn=clock.sleep)
+    if token:
+        auth.set_manual_token(token)
+    limiter = ThreeTierRateLimiter(
+        config,
+        db,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.wall_time,
+        sleep_fn=clock.sleep,
+        disk_usage_fn=disk_usage_fn,
+        flush_interval=1,
+    )
+    client = FyersDataClient(
+        config,
+        auth,
+        limiter,
+        sleep_fn=clock.sleep,
+        jitter_fn=lambda a, b: 0.0,
+        max_retries=max_retries,
+    )
+    return config, db, clock, auth, limiter, client
+
+
+def _seed_expiry_with_contracts(
+    db: StateDB,
+    *,
+    underlying: UnderlyingRecord,
+    expiry_date: str,
+    contracts: list[tuple[str, InstrumentType, OptionRight, float, bool]],
+    has_futures: bool = False,
+    has_options: bool = True,
+) -> tuple[UnderlyingRecord, Any]:
+    db.upsert_underlyings([underlying])
+    persisted_u = [u for u in db.get_underlyings_for_expiry_scan() if u.api_symbol == underlying.api_symbol][0]
+    assert persisted_u.underlying_id is not None
+
+    db.upsert_expiries(
+        persisted_u.underlying_id,
+        futures_dates=[expiry_date] if has_futures else [],
+        options_dates=[expiry_date] if has_options else [],
+    )
+    exp = [e for e in db.get_expiries_needing_contracts() if e.expiry_date == expiry_date and e.underlying_id == persisted_u.underlying_id][0]
+    assert exp.expiry_id is not None
+
+    records = [
+        ContractRecord(
+            expiry_id=exp.expiry_id,
+            contract_symbol=sym,
+            instrument_type=inst,
+            right=right,
+            strike=strike,
+            parse_warning=False,
+            supports_greeks=greeks,
+            status=ContractStatus.PENDING,
+        )
+        for sym, inst, right, strike, greeks in contracts
+    ]
+    db.mark_expiry_contracts_fetched(exp.expiry_id, records)
+    persisted_exp = db.get_expiry_by_id(exp.expiry_id)
+    assert persisted_exp is not None
+    return persisted_u, persisted_exp
+
+
+def _ist_epoch(y: int, m: int, d: int, hh: int = 9, mm: int = 15) -> int:
+    return int(datetime(y, m, d, hh, mm, tzinfo=_IST).timestamp())
+
+
+def test_generate_backward_chunks_floors_and_overlap() -> None:
+    nse_floor = exchange_floor_date(Exchange.NSE)
+    bse_floor = exchange_floor_date(Exchange.BSE)
+    mcx_floor = exchange_floor_date(Exchange.MCX)
+    assert nse_floor == date(2018, 10, 10)
+    assert bse_floor == date(2023, 8, 7)
+    assert mcx_floor == date(2018, 10, 11)
+
+    chunks = generate_backward_chunks(date(2019, 2, 1), nse_floor, chunk_days=99, overlap_days=1)
+    assert len(chunks) == 2
+    assert chunks[0][1] == date(2019, 2, 1)
+    assert (chunks[0][1] - chunks[0][0]).days + 1 == 99
+    assert chunks[1][0] == nse_floor
+    # Adjacent boundary shares exact 1-day overlap.
+    assert chunks[1][1] == chunks[0][0]
+    assert all(c_start >= nse_floor for c_start, _ in chunks)
+
+    mcx_chunks = generate_backward_chunks(date(2019, 1, 15), mcx_floor, chunk_days=45, overlap_days=1)
+    assert len(mcx_chunks) >= 2
+    assert mcx_chunks[-1][0] == mcx_floor
+    assert all((c_end - c_start).days + 1 <= 45 for c_start, c_end in mcx_chunks)
+
+    assert generate_backward_chunks(date(2018, 10, 9), nse_floor) == []
+    assert generate_backward_chunks(nse_floor, nse_floor) == [(nse_floor, nse_floor)]
+
+    with pytest.raises(ValueError, match="overlap_days"):
+        generate_backward_chunks(date(2024, 3, 28), nse_floor, chunk_days=10, overlap_days=10)
+
+
+@pytest.mark.asyncio
+async def test_full_expiry_download_and_single_thread_executor_finalization(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, db, _, _, _, client = _make_runtime(tmp_path)
+    try:
+        underlying = UnderlyingRecord(
+            exchange=Exchange.NSE,
+            asset_class=AssetClass.INDEX,
+            root_name="NIFTY",
+            api_symbol="NSE:NIFTY50-INDEX",
+            priority_tier=1,
+            source="SEED",
+        )
+        u, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=underlying,
+            expiry_date="2024-03-28",
+            has_futures=True,
+            has_options=True,
+            contracts=[
+                ("NSE:NIFTY24MARFUT", InstrumentType.FUT, OptionRight.XX, 0.0, False),
+                ("NSE:NIFTY24MAR22000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True),
+                ("NSE:NIFTY24MAR22000PE", InstrumentType.OPT, OptionRight.PE, 22000.0, True),
+            ],
+        )
+
+        recorded_queries: list[dict[str, str]] = []
+        executor_calls: list[int | None] = []
+        orig_run_in_executor = asyncio.AbstractEventLoop.run_in_executor
+
+        def spy_run_in_executor(self_loop: Any, executor: Any, func: Any, *args: Any) -> Any:
+            executor_calls.append(getattr(executor, "_max_workers", None))
+            return orig_run_in_executor(self_loop, executor, func, *args)
+
+        monkeypatch.setattr(asyncio.AbstractEventLoop, "run_in_executor", spy_run_in_executor)
+
+        ts_boundary = _ist_epoch(2023, 12, 21, 15, 0)
+        ts_late = _ist_epoch(2024, 3, 28, 15, 29)
+        ts_early = _ist_epoch(2023, 11, 10, 10, 0)
+
+        with respx.mock(assert_all_called=False) as mock:
+
+            def handle_candles(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                recorded_queries.append(qs)
+                sym = qs["symbol"]
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+
+                if sym.endswith("FUT"):
+                    assert "include_greeks" not in qs
+                else:
+                    if qs.get("resolution") == "1":
+                        assert qs.get("include_greeks") == "1"
+
+                if qs.get("resolution") == "1D":
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+                if r_from >= date(2023, 12, 21):
+                    # Latest chunk includes boundary bar also present in next chunk -> dedup test.
+                    if sym.endswith("FUT"):
+                        candles = [
+                            [ts_boundary, 21500.0, 21510.0, 21490.0, 21505.0, 100, 5000],
+                            [ts_late, 22300.0, 22310.0, 22290.0, 22305.0, 200, 6000],
+                        ]
+                        cols = ["timestamp", "open", "high", "low", "close", "volume", "oi"]
+                    else:
+                        candles = [
+                            [ts_boundary, 120.0, 122.0, 119.0, 121.0, 50, 1000, 14.5, 0.5, 0.01, -4.0, 9.0],
+                            [ts_late, 300.0, 305.0, 299.0, 304.0, 75, 1200, 15.0, 0.9, 0.005, -2.0, 3.0],
+                        ]
+                        cols = ["timestamp", "open", "high", "low", "close", "volume", "oi", "iv", "delta", "gamma", "theta", "vega"]
+                    return httpx.Response(200, json={"s": "ok", "columns": cols, "candles": candles})
+
+                if r_to >= date(2023, 11, 10) >= r_from:
+                    if sym.endswith("FUT"):
+                        candles = [
+                            [ts_early, 21100.0, 21110.0, 21090.0, 21105.0, 80, 4000],
+                            [ts_boundary, 21500.0, 21510.0, 21490.0, 21505.0, 100, 5000],
+                        ]
+                        cols = ["timestamp", "open", "high", "low", "close", "volume", "oi"]
+                    else:
+                        candles = [
+                            [ts_early, 90.0, 92.0, 89.0, 91.0, 40, 800, 13.0, 0.4, 0.01, -3.5, 8.0],
+                            [ts_boundary, 120.0, 122.0, 119.0, 121.0, 50, 1000, 14.5, 0.5, 0.01, -4.0, 9.0],
+                        ]
+                        cols = ["timestamp", "open", "high", "low", "close", "volume", "oi", "iv", "delta", "gamma", "theta", "vega"]
+                    return httpx.Response(200, json={"s": "ok", "columns": cols, "candles": candles})
+
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle_candles)
+
+            async with client:
+                stats = await run_download_loop(
+                    client,
+                    db,
+                    config,
+                    tiers=[1],
+                    max_expiries=1,
+                    ignore_market_hours=True,
+                )
+
+        assert stats["expiries_finalized"] == 1
+        assert stats["contracts_done"] == 3
+        assert get_finalization_executor()._max_workers == 1
+        assert executor_calls == [1]
+
+        assert exp.expiry_id is not None
+        final_exp = db.get_expiry_by_id(exp.expiry_id)
+        assert final_exp is not None
+        assert final_exp.status == ExpiryStatus.FINALIZED
+        assert final_exp.total_rows == 9  # 3 deduplicated timestamps * 3 contracts
+
+        target_parquet = build_expiry_parquet_path(config.data_root, u, "2024-03-28")
+        assert target_parquet.is_file()
+        assert not expiry_staging_dir(config.staging_dir, exp.expiry_id).exists()
+
+        info = verify_parquet_streaming(
+            target_parquet,
+            expected_rows=9,
+            expected_contracts=[
+                "NSE:NIFTY24MARFUT",
+                "NSE:NIFTY24MAR22000CE",
+                "NSE:NIFTY24MAR22000PE",
+            ],
+        )
+        assert info["sha256"] == final_exp.sha256
+        assert info["format_version"] == "2.6"
+
+        tbl = pq.read_table(target_parquet)
+        assert tbl.num_rows == 9
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_mcx_chunk_days_concurrency_cap_and_no_greeks(tmp_path: Path) -> None:
+    config, db, _, _, _, client = _make_runtime(
+        tmp_path,
+        max_concurrency=10,
+        mcx_max_concurrency=6,
+        mcx_chunk_days=45,
+    )
+    try:
+        contracts_spec: list[tuple[str, InstrumentType, OptionRight, float, bool]] = [
+            ("MCX:CRUDEOIL24MARFUT", InstrumentType.FUT, OptionRight.XX, 0.0, True),  # Deliberate True ignored
+        ]
+        for idx in range(11):
+            contracts_spec.append(
+                (f"MCX:CRUDEOIL24MAR{6000 + idx * 100}CE", InstrumentType.OPT, OptionRight.CE, float(6000 + idx * 100), True)
+            )
+
+        underlying = UnderlyingRecord(
+            exchange=Exchange.MCX,
+            asset_class=AssetClass.COMMODITY,
+            root_name="CRUDEOIL",
+            api_symbol="MCX:CRUDEOIL-COM",
+            priority_tier=3,
+            source="SEED",
+        )
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=underlying,
+            expiry_date="2018-12-20",  # Close to MCX floor 2018-10-11 (71 days -> two <=45d chunks)
+            has_futures=True,
+            has_options=True,
+            contracts=contracts_spec,
+        )
+
+        in_flight = 0
+        peak_in_flight = 0
+        observed_spans: list[int] = []
+        observed_starts: list[date] = []
+
+        with respx.mock(assert_all_called=False) as mock:
+
+            async def handle_mcx(request: httpx.Request) -> httpx.Response:
+                nonlocal in_flight, peak_in_flight
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                assert "include_greeks" not in qs
+
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+                observed_starts.append(r_from)
+                observed_spans.append((r_to - r_from).days + 1)
+
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                try:
+                    await asyncio.sleep(0.01)
+                finally:
+                    in_flight -= 1
+
+                ts = int(datetime(r_from.year, r_from.month, r_from.day, 18, 0, tzinfo=_IST).timestamp())
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                        "candles": [[ts, 5200.0, 5210.0, 5190.0, 5205.0, 120, 3000]],
+                    },
+                )
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle_mcx)
+
+            async with client:
+                stats = await run_download_loop(
+                    client,
+                    db,
+                    config,
+                    tiers=[3],
+                    max_expiries=1,
+                    ignore_market_hours=True,
+                )
+
+        assert stats["expiries_finalized"] == 1
+        assert stats["contracts_done"] == 12
+        assert 2 <= peak_in_flight <= 6
+        assert all(span <= 45 for span in observed_spans)
+        assert all(d >= date(2018, 10, 11) for d in observed_starts)
+        assert exp.expiry_id is not None
+        assert db.get_expiry_by_id(exp.expiry_id).status == ExpiryStatus.FINALIZED  # type: ignore[union-attr]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_illiquid_strike_1d_gap_fallback_and_unlisted_cutoff(tmp_path: Path) -> None:
+    config, db, _, _, _, client = _make_runtime(tmp_path)
+    try:
+        underlying = UnderlyingRecord(
+            exchange=Exchange.NSE,
+            asset_class=AssetClass.INDEX,
+            root_name="NIFTY",
+            api_symbol="NSE:NIFTY50-INDEX",
+            priority_tier=1,
+            source="SEED",
+        )
+        expiry_dt = date(2024, 3, 28)
+        nse_floor = exchange_floor_date(Exchange.NSE)
+
+        monthly_gap = ContractRecord(
+            expiry_id=1,
+            contract_symbol="NSE:NIFTY24MAR22000CE",
+            instrument_type=InstrumentType.OPT,
+            right=OptionRight.CE,
+            strike=22000.0,
+            supports_greeks=True,
+        )
+        monthly_unlisted = ContractRecord(
+            expiry_id=1,
+            contract_symbol="NSE:NIFTY24MAR22500CE",
+            instrument_type=InstrumentType.OPT,
+            right=OptionRight.CE,
+            strike=22500.0,
+            supports_greeks=True,
+        )
+        monthly_chunk0_empty = ContractRecord(
+            expiry_id=1,
+            contract_symbol="NSE:NIFTY24MAR21000PE",
+            instrument_type=InstrumentType.OPT,
+            right=OptionRight.PE,
+            strike=21000.0,
+            supports_greeks=True,
+        )
+        weekly_empty = ContractRecord(
+            expiry_id=1,
+            contract_symbol="NSE:NIFTY2432823000PE",
+            instrument_type=InstrumentType.OPT,
+            right=OptionRight.PE,
+            strike=23000.0,
+            supports_greeks=True,
+        )
+
+        calls: dict[str, list[tuple[str, str, str]]] = {}
+
+        with respx.mock(assert_all_called=False) as mock:
+
+            def handle_gap(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                sym = qs["symbol"]
+                res_param = qs["resolution"]
+                calls.setdefault(sym, []).append((res_param, qs["range_from"], qs["range_to"]))
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+
+                if sym == monthly_gap.contract_symbol:
+                    if res_param == "1" and r_from >= date(2023, 12, 21):
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                                "candles": [[_ist_epoch(2024, 3, 28, 15, 0), 150.0, 152.0, 149.0, 151.0, 20, 500]],
+                            },
+                        )
+                    if res_param == "1" and r_from >= date(2023, 9, 14):
+                        # Multi-week empty middle chunk.
+                        return httpx.Response(200, json={"s": "no_data", "candles": []})
+                    if res_param == "1D":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+                                "candles": [
+                                    [_ist_epoch(2023, 7, 10, 9, 15), 80.0, 82.0, 79.0, 81.0, 10],
+                                    [_ist_epoch(2023, 8, 18, 9, 15), 95.0, 96.0, 94.0, 95.5, 12],
+                                ],
+                            },
+                        )
+                    if res_param == "1" and r_from <= date(2023, 8, 18) and r_to >= date(2023, 7, 10):
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                                "candles": [[_ist_epoch(2023, 7, 25, 11, 0), 84.0, 85.0, 83.0, 84.5, 15, 300]],
+                            },
+                        )
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+                if sym == monthly_unlisted.contract_symbol:
+                    if res_param == "1" and r_from >= date(2023, 12, 21):
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                                "candles": [[_ist_epoch(2024, 3, 28, 15, 0), 40.0, 41.0, 39.0, 40.5, 10, 200]],
+                            },
+                        )
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+                if sym == monthly_chunk0_empty.contract_symbol:
+                    if res_param == "1D":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+                                "candles": [[_ist_epoch(2023, 10, 5, 9, 15), 50.0, 51.0, 49.0, 50.5, 5]],
+                            },
+                        )
+                    if res_param == "1" and r_to <= date(2023, 10, 5):
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                                "candles": [[_ist_epoch(2023, 10, 5, 10, 30), 50.0, 51.0, 49.0, 50.5, 5, 100]],
+                            },
+                        )
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle_gap)
+
+            async with client:
+                st_gap, rows_gap, n_gap, _ = await fetch_single_contract(
+                    client, monthly_gap, underlying, expiry_dt, nse_floor, config
+                )
+                st_unlisted, rows_unlisted, n_unlisted, _ = await fetch_single_contract(
+                    client, monthly_unlisted, underlying, expiry_dt, nse_floor, config
+                )
+                st_c0, rows_c0, n_c0, _ = await fetch_single_contract(
+                    client, monthly_chunk0_empty, underlying, expiry_dt, nse_floor, config
+                )
+                st_weekly, rows_weekly, n_weekly, _ = await fetch_single_contract(
+                    client, weekly_empty, underlying, expiry_dt, nse_floor, config
+                )
+
+        assert st_gap == ContractStatus.DONE
+        assert len(rows_gap) == 2
+        assert rows_gap[0][0] == _ist_epoch(2023, 7, 25, 11, 0)
+        assert rows_gap[1][0] == _ist_epoch(2024, 3, 28, 15, 0)
+        assert any(r == "1D" for r, _, _ in calls[monthly_gap.contract_symbol])
+        assert n_gap == 4  # Chunk0(1m), Chunk1(1m empty), Probe(1D), SpanChunk(1m)
+
+        # Unlisted pre-launch span: Chunk0(1m) + Chunk1(1m empty) + 1D probe(no_data) -> ZERO extra 1m calls!
+        assert st_unlisted == ContractStatus.DONE
+        assert len(rows_unlisted) == 1
+        assert n_unlisted == 3
+        assert [r for r, _, _ in calls[monthly_unlisted.contract_symbol]] == ["1", "1", "1D"]
+
+        # Empty Chunk 0 on monthly option still recovers earlier active window via 1D probe.
+        assert st_c0 == ContractStatus.DONE
+        assert len(rows_c0) == 1
+        assert n_c0 == 3
+        assert [r for r, _, _ in calls[monthly_chunk0_empty.contract_symbol]] == ["1", "1D", "1"]
+
+        # Empty Chunk 0 on weekly option marks NO_DATA directly without unnecessary 1D call.
+        assert st_weekly == ContractStatus.NO_DATA
+        assert rows_weekly == []
+        assert n_weekly == 1
+        assert [r for r, _, _ in calls[weekly_empty.contract_symbol]] == ["1"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_no_data_invalid_param_and_failed_do_not_block_siblings(tmp_path: Path) -> None:
+    # Part 1: Expiry with DONE + NO_DATA + INVALID_PARAM finalizes cleanly and populates missing_log.csv
+    config, db, _, _, _, client = _make_runtime(tmp_path)
+    try:
+        underlying = UnderlyingRecord(
+            exchange=Exchange.NSE,
+            asset_class=AssetClass.INDEX,
+            root_name="NIFTY",
+            api_symbol="NSE:NIFTY50-INDEX",
+            priority_tier=1,
+            source="SEED",
+        )
+        _, exp1 = _seed_expiry_with_contracts(
+            db,
+            underlying=underlying,
+            expiry_date="2024-03-21",
+            contracts=[
+                ("NSE:NIFTY2432122000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True),
+                ("NSE:NIFTY2432129000CE", InstrumentType.OPT, OptionRight.CE, 29000.0, True),
+                ("NSE:NIFTY24321BADCE", InstrumentType.OPT, OptionRight.UNK, -1.0, True),
+            ],
+        )
+
+        # Part 2: Expiry with sibling transient/corrupt FAILED leaves sibling shard intact & blocks finalize.
+        _, exp2 = _seed_expiry_with_contracts(
+            db,
+            underlying=underlying,
+            expiry_date="2024-03-14",
+            contracts=[
+                ("NSE:NIFTY2431422000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True),
+                ("NSE:NIFTY24314NANPE", InstrumentType.OPT, OptionRight.PE, 22000.0, True),
+                ("NSE:NIFTY24314503PE", InstrumentType.OPT, OptionRight.PE, 22100.0, True),
+            ],
+        )
+
+        with respx.mock(assert_all_called=False) as mock:
+
+            def handle(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                sym = qs["symbol"]
+                r_from = date.fromisoformat(qs["range_from"])
+
+                if sym == "NSE:NIFTY2432122000CE" and r_from >= date(2023, 12, 14):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[_ist_epoch(2024, 3, 21, 14, 0), 100.0, 102.0, 99.0, 101.0, 50, 1000]],
+                        },
+                    )
+                if sym == "NSE:NIFTY24321BADCE":
+                    return httpx.Response(422, json={"s": "error", "code": -300, "message": "Invalid symbol"})
+                if sym == "NSE:NIFTY2431422000CE" and r_from >= date(2023, 12, 7):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[_ist_epoch(2024, 3, 14, 14, 0), 110.0, 112.0, 109.0, 111.0, 60, 1200]],
+                        },
+                    )
+                if sym == "NSE:NIFTY24314NANPE":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[_ist_epoch(2024, 3, 14, 14, 0), "nan", 112.0, 109.0, 111.0, 60, 1200]],
+                        },
+                    )
+                if sym == "NSE:NIFTY24314503PE":
+                    return httpx.Response(503, json={"s": "error", "code": -503, "message": "Upstream down"})
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle)
+
+            async with client:
+                stats = await run_download_loop(
+                    client, db, config, tiers=[1], ignore_market_hours=True
+                )
+
+        assert stats["expiries_finalized"] == 1
+        assert stats["expiries_failed"] == 1
+        assert stats["contracts_done"] == 2
+        assert stats["contracts_no_data"] == 1
+        assert stats["contracts_invalid_param"] == 1
+        assert stats["contracts_failed"] == 2
+
+        assert exp1.expiry_id is not None and db.get_expiry_by_id(exp1.expiry_id).status == ExpiryStatus.FINALIZED  # type: ignore[union-attr]
+        assert exp2.expiry_id is not None and db.get_expiry_by_id(exp2.expiry_id).status == ExpiryStatus.FAILED  # type: ignore[union-attr]
+
+        # Sibling DONE contract in exp2 still has its intact staging shard!
+        exp2_done = db.get_contracts_for_expiry(exp2.expiry_id, [ContractStatus.DONE])
+        assert len(exp2_done) == 1
+        assert shard_path_for_contract(expiry_staging_dir(config.staging_dir, exp2.expiry_id), exp2_done[0]).is_file()
+
+        assert config.missing_log_path.is_file()
+        with config.missing_log_path.open("r", encoding="utf-8") as fh:
+            logged = list(csv.DictReader(fh))
+        logged_statuses = {row["contract_symbol"]: row["status"] for row in logged}
+        assert logged_statuses == {
+            "NSE:NIFTY2432129000CE": "NO_DATA",
+            "NSE:NIFTY24321BADCE": "INVALID_PARAM",
+            "NSE:NIFTY24314NANPE": "FAILED",
+            "NSE:NIFTY24314503PE": "FAILED",
+        }
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_missing_staging_shard_partial_reset_and_self_heal(tmp_path: Path) -> None:
+    config, db, _, _, _, client = _make_runtime(tmp_path)
+    try:
+        underlying = UnderlyingRecord(
+            exchange=Exchange.NSE,
+            asset_class=AssetClass.INDEX,
+            root_name="NIFTY",
+            api_symbol="NSE:NIFTY50-INDEX",
+            priority_tier=1,
+            source="SEED",
+        )
+        u, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=underlying,
+            expiry_date="2024-03-28",
+            contracts=[
+                ("NSE:NIFTY2432822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True),
+                ("NSE:NIFTY2432822000PE", InstrumentType.OPT, OptionRight.PE, 22000.0, True),
+            ],
+        )
+        assert exp.expiry_id is not None
+        all_contracts = db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.PENDING])
+        c1, c2 = sorted(all_contracts, key=lambda c: c.contract_symbol)
+
+        ts1 = _ist_epoch(2024, 3, 28, 10, 0)
+        ts2 = _ist_epoch(2024, 3, 28, 10, 1)
+        sdir = expiry_staging_dir(config.staging_dir, exp.expiry_id)
+        _, rc1, min1, max1 = write_contract_staging_shard(
+            sdir, c1, [(ts1, 100.0, 101.0, 99.0, 100.5, 10, 500, 14.0, 0.5, 0.01, -3.0, 8.0)]
+        )
+        # Mark BOTH DONE in SQLite, but ONLY c1 has a shard on disk (c2 shard missing!).
+        db.update_contract_status(c1.contract_id, ContractStatus.DONE, row_count=rc1, min_ts=min1, max_ts=max1, chunks_fetched=1)  # type: ignore[arg-type]
+        db.update_contract_status(c2.contract_id, ContractStatus.DONE, row_count=1, min_ts=ts2, max_ts=ts2, chunks_fetched=1)  # type: ignore[arg-type]
+
+        requested_symbols: list[str] = []
+
+        with respx.mock(assert_all_called=False) as mock:
+
+            def handle(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                requested_symbols.append(qs["symbol"])
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi", "iv", "delta", "gamma", "theta", "vega"],
+                        "candles": [[ts2, 80.0, 81.0, 79.0, 80.5, 20, 600, 15.0, -0.5, 0.01, -3.0, 8.0]],
+                    },
+                )
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle)
+
+            async with client:
+                stats = await run_download_loop(
+                    client, db, config, tiers=[1], max_expiries=1, ignore_market_hours=True
+                )
+
+        assert stats["expiries_reset"] == 1
+        assert stats["expiries_finalized"] == 1
+        assert stats["contracts_done"] == 2
+        # Only broken contract c2 was re-fetched! Healthy contract c1 reused its staging shard!
+        assert requested_symbols == [c2.contract_symbol]
+
+        final_exp = db.get_expiry_by_id(exp.expiry_id)
+        assert final_exp is not None and final_exp.status == ExpiryStatus.FINALIZED
+        assert final_exp.total_rows == 2
+        assert build_expiry_parquet_path(config.data_root, u, "2024-03-28").is_file()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_graceful_shutdown_stop_event_leaves_zero_in_progress(tmp_path: Path) -> None:
+    config, db, _, _, _, client = _make_runtime(tmp_path, max_concurrency=1)
+    try:
+        underlying = UnderlyingRecord(
+            exchange=Exchange.NSE,
+            asset_class=AssetClass.INDEX,
+            root_name="NIFTY",
+            api_symbol="NSE:NIFTY50-INDEX",
+            priority_tier=1,
+            source="SEED",
+        )
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=underlying,
+            expiry_date="2024-03-28",
+            contracts=[
+                ("NSE:NIFTY2432822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True),
+                ("NSE:NIFTY2432822000PE", InstrumentType.OPT, OptionRight.PE, 22000.0, True),
+                ("NSE:NIFTY2432822100CE", InstrumentType.OPT, OptionRight.CE, 22100.0, True),
+            ],
+        )
+
+        stop_event = asyncio.Event()
+        seen_contracts: list[str] = []
+
+        with respx.mock(assert_all_called=False) as mock:
+
+            def handle(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                seen_contracts.append(qs["symbol"])
+                stop_event.set()
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                        "candles": [[_ist_epoch(2024, 3, 28, 12, 0), 100.0, 101.0, 99.0, 100.0, 10, 100]],
+                    },
+                )
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle)
+
+            async with client:
+                stats = await run_download_loop(
+                    client,
+                    db,
+                    config,
+                    tiers=[1],
+                    ignore_market_hours=True,
+                    stop_event=stop_event,
+                )
+
+        assert stats["expiries_finalized"] == 0
+        assert len(seen_contracts) == 1
+        assert exp.expiry_id is not None
+        assert db.get_expiry_by_id(exp.expiry_id).status == ExpiryStatus.PENDING  # type: ignore[union-attr]
+        assert db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.IN_PROGRESS]) == []
+        pending_left = db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.PENDING])
+        assert len(pending_left) == 3  # Interrupted mid-contract stopped cleanly and left PENDING.
+        assert db.get_daily_requests("2024-04-02") == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_guards_blackout_pause_disk_quota_and_auth_fatal(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 1. Market-hours blackout (Tue 11:00 IST, market_pause_enabled=True) stops before any API call.
+    blackout_dt = datetime(2024, 4, 2, 11, 0, 0, tzinfo=_IST)
+    cfg1, db1, _, _, _, cli1 = _make_runtime(
+        tmp_path / "case_blackout", start_ist=blackout_dt, market_pause_enabled=True
+    )
+    try:
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _seed_expiry_with_contracts(
+            db1, underlying=u, expiry_date="2024-03-28",
+            contracts=[("NSE:NIFTY2432822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True)],
+        )
+        with respx.mock(assert_all_called=False) as mock:
+            route = mock.get(URL_EXPIRED_CANDLES).mock(return_value=httpx.Response(500))
+            async with cli1:
+                stats1 = await run_download_loop(cli1, db1, cfg1, ignore_market_hours=False)
+            assert route.call_count == 0
+            assert stats1["stopped_blackout"] == 1
+    finally:
+        db1.close()
+
+    # 2. Manual PAUSE file raises PipelinePausedError cleanly.
+    cfg2, db2, _, _, lim2, cli2 = _make_runtime(tmp_path / "case_pause")
+    try:
+        lim2.write_pause_file("Budget Day special session")
+        async with cli2:
+            with pytest.raises(PipelinePausedError, match="Budget Day special session"):
+                await run_download_loop(cli2, db2, cfg2, ignore_market_hours=True)
+    finally:
+        db2.close()
+
+    # 3. Low free disk space writes PAUSE, logs CRITICAL, and raises DiskSpaceLowError.
+    cfg3, db3, _, _, lim3, cli3 = _make_runtime(
+        tmp_path / "case_disk", disk_usage_fn=_fake_disk_low
+    )
+    try:
+        with caplog.at_level(logging.CRITICAL):
+            async with cli3:
+                with pytest.raises(DiskSpaceLowError, match="Low free disk space"):
+                    await run_download_loop(cli3, db3, cfg3, ignore_market_hours=True)
+        assert lim3.pause_file_reason() is not None
+        assert "Low free disk space" in lim3.pause_file_reason()  # type: ignore[operator]
+    finally:
+        db3.close()
+
+    # 4. DailyQuotaExhaustedError propagates cleanly.
+    cfg4, db4, _, _, _, cli4 = _make_runtime(tmp_path / "case_quota", rate_limit_per_day=1)
+    try:
+        u4 = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _seed_expiry_with_contracts(
+            db4, underlying=u4, expiry_date="2024-03-28",
+            contracts=[("NSE:NIFTY2432822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True)],
+        )
+        db4.increment_daily_requests("2024-04-02", delta=1)
+        # Re-seed limiter with persisted quota already exhausted.
+        cli4._limiter._daily_count = 1
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(URL_EXPIRED_CANDLES).mock(return_value=httpx.Response(200, json={"s": "no_data"}))
+            async with cli4:
+                with pytest.raises(DailyQuotaExhaustedError, match="Daily API request quota exhausted"):
+                    await run_download_loop(cli4, db4, cfg4, ignore_market_hours=True)
+    finally:
+        db4.close()
+
+    # 5. AuthFatalError writes PAUSE, clears IN_PROGRESS contracts, and propagates without retrying TOTP.
+    cfg5, db5, _, _, lim5, cli5 = _make_runtime(tmp_path / "case_auth")
+    try:
+        u5 = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp5 = _seed_expiry_with_contracts(
+            db5, underlying=u5, expiry_date="2024-03-28",
+            contracts=[("NSE:NIFTY2432822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True)],
+        )
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(URL_EXPIRED_CANDLES).mock(return_value=httpx.Response(401, json={"s": "error", "code": -16}))
+            otp_route = mock.post(URL_SEND_LOGIN_OTP).mock(
+                return_value=httpx.Response(400, json={"s": "error", "code": -99, "message": "Invalid OTP"})
+            )
+            async with cli5:
+                with pytest.raises(AuthFatalError):
+                    await run_download_loop(cli5, db5, cfg5, ignore_market_hours=True)
+            assert otp_route.call_count == 1  # Strict 1-attempt anti-lockout cap!
+
+        assert lim5.pause_file_reason() is not None
+        assert "FATAL AUTH ERROR" in lim5.pause_file_reason()  # type: ignore[operator]
+        assert exp5.expiry_id is not None
+        assert db5.get_contracts_for_expiry(exp5.expiry_id, [ContractStatus.IN_PROGRESS]) == []
+        assert len(db5.get_contracts_for_expiry(exp5.expiry_id, [ContractStatus.PENDING])) == 1
+        assert db5.get_expiry_by_id(exp5.expiry_id).status == ExpiryStatus.PENDING  # type: ignore[union-attr]
+    finally:
+        db5.close()
+
+
+@pytest.mark.asyncio
+async def test_canary_wakeup_probe_and_idle_guard_loops(tmp_path: Path) -> None:
+    # Part 1: Direct canary_wakeup_probe returns False on -429 and True on success.
+    _, db_p, _, _, lim_p, cli_p = _make_runtime(
+        tmp_path / "canary_direct",
+        rate_limit_per_day=10,
+        max_retries=0,
+    )
+    try:
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(URL_EXPIRY_DATES).mock(
+                side_effect=[
+                    httpx.Response(429, json={"s": "error", "code": -429, "message": "Still cooling"}),
+                    httpx.Response(200, json={"s": "no_data", "data": {"expiry_dates": {"futures": [], "options": []}}}),
+                ]
+            )
+            async with cli_p:
+                assert await canary_wakeup_probe(cli_p) is False
+                lim_p._cooldown_until = None
+                assert await canary_wakeup_probe(cli_p) is True
+    finally:
+        db_p.close()
+
+    # Part 2: DailyQuotaExhaustedError with idle_on_guards=True sleeps to IST midnight + canary backoff.
+    cfg_daemon, db, clock, _, lim_d, cli_d = _make_runtime(
+        tmp_path / "canary_daemon",
+        start_ist=datetime(2024, 4, 2, 23, 50, 0, tzinfo=_IST),
+        rate_limit_per_day=5,
+        max_retries=0,
+    )
+    try:
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp = _seed_expiry_with_contracts(
+            db, underlying=u, expiry_date="2024-03-28",
+            contracts=[("NSE:NIFTY2432822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True)],
+        )
+        # Pre-saturate 2024-04-02 quota so first acquire raises DailyQuotaExhaustedError,
+        # then rollover to 2024-04-03 resets daily_count to 0 out of 5.
+        db.increment_daily_requests("2024-04-02", delta=5)
+        lim_d._daily_count = 5
+
+        canary_calls = 0
+        with respx.mock(assert_all_called=False) as mock:
+
+            def handle_canary(request: httpx.Request) -> httpx.Response:
+                nonlocal canary_calls
+                canary_calls += 1
+                if canary_calls == 1:
+                    return httpx.Response(429, json={"s": "error", "code": -429, "message": "Still cooling"})
+                return httpx.Response(200, json={"s": "no_data", "data": {"expiry_dates": {"futures": [], "options": []}}})
+
+            mock.get(URL_EXPIRY_DATES).mock(side_effect=handle_canary)
+            mock.get(URL_EXPIRED_CANDLES).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                        "candles": [[_ist_epoch(2024, 3, 28, 12, 0), 100.0, 101.0, 99.0, 100.5, 10, 500]],
+                    },
+                )
+            )
+
+            async with cli_d:
+                stats = await run_download_loop(
+                    cli_d,
+                    db,
+                    cfg_daemon,
+                    tiers=[1],
+                    max_expiries=1,
+                    ignore_market_hours=True,
+                    idle_on_guards=True,
+                    sleep_fn=clock.sleep,
+                )
+
+        assert canary_calls == 2  # Hit -429 (slept 1800s), then succeeded!
+        assert stats["expiries_finalized"] == 1
+        assert exp.expiry_id is not None and db.get_expiry_by_id(exp.expiry_id).status == ExpiryStatus.FINALIZED  # type: ignore[union-attr]
+        assert sum(clock.sleeps) >= 1800.0 + 600.0  # 10m to 00:05 IST + 30m after -429
+    finally:
+        db.close()
+
+    # Part 3: AuthFatalError with idle_on_guards=True writes PAUSE and idles in 60s steps until unpaused.
+    cfg_a, db_a, clock_a, _, lim_a, cli_a = _make_runtime(tmp_path / "idle_auth")
+    try:
+        u_a = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _seed_expiry_with_contracts(
+            db_a, underlying=u_a, expiry_date="2024-03-28",
+            contracts=[("NSE:NIFTY2432822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True)],
+        )
+        stop_a = asyncio.Event()
+        idle_ticks = 0
+
+        async def idle_sleep_and_stop(sec: float) -> None:
+            nonlocal idle_ticks
+            await clock_a.sleep(sec)
+            idle_ticks += 1
+            if idle_ticks >= 3:
+                stop_a.set()
+
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get(URL_EXPIRED_CANDLES).mock(return_value=httpx.Response(401, json={"s": "error", "code": -16}))
+            mock.post(URL_SEND_LOGIN_OTP).mock(return_value=httpx.Response(400, json={"s": "error", "code": -99}))
+            async with cli_a:
+                stats_a = await run_download_loop(
+                    cli_a,
+                    db_a,
+                    cfg_a,
+                    tiers=[1],
+                    ignore_market_hours=True,
+                    stop_event=stop_a,
+                    idle_on_guards=True,
+                    sleep_fn=idle_sleep_and_stop,
+                )
+
+        assert lim_a.pause_file_reason() is not None
+        assert idle_ticks >= 3
+        assert stats_a["expiries_finalized"] == 0
+    finally:
+        db_a.close()
