@@ -262,17 +262,29 @@ class AuthManager:
         *,
         json_body: dict[str, Any],
         headers: Optional[dict[str, str]] = None,
-    ) -> dict[str, Any]:
+        follow_redirects: Optional[bool] = None,
+        allow_empty_redirect_body: bool = False,
+    ) -> tuple[dict[str, Any], httpx.Response]:
         """Execute a single POST request with zero retries, raising AuthFatalError on failure."""
+        post_kwargs: dict[str, Any] = {"json": json_body, "headers": headers}
+        if follow_redirects is not None:
+            post_kwargs["follow_redirects"] = follow_redirects
         try:
-            response = await client.post(url, json=json_body, headers=headers)
+            response = await client.post(url, **post_kwargs)
         except httpx.HTTPError as exc:
             sanitized = _redact_secrets(str(exc), secrets)
             raise AuthFatalError(
                 f"FYERS {step_name} network failure ({type(exc).__name__}: {sanitized})."
             ) from exc
 
-        return _parse_json_dict(response, step_name, secrets)
+        if (
+            allow_empty_redirect_body
+            and response.status_code == 308
+            and not response.content.strip()
+        ):
+            return {}, response
+
+        return _parse_json_dict(response, step_name, secrets), response
 
     async def _execute_totp_login(self, client: httpx.AsyncClient) -> tuple[str, str]:
         """Perform the 5-step headless TOTP login exactly once with zero retries."""
@@ -284,7 +296,7 @@ class AuthManager:
         logger.info("Starting single-shot headless FYERS TOTP authentication flow.")
 
         # Request 1: send_login_otp_v2 ("app_id": "2" string is mandatory per FYERS contract)
-        step1_data = await self._post_json(
+        step1_data, _ = await self._post_json(
             client,
             URL_SEND_LOGIN_OTP,
             "send_login_otp_v2",
@@ -311,7 +323,7 @@ class AuthManager:
         secrets.append(otp)
 
         # Request 2: verify_otp
-        step2_data = await self._post_json(
+        step2_data, _ = await self._post_json(
             client,
             URL_VERIFY_OTP,
             "verify_otp",
@@ -326,7 +338,7 @@ class AuthManager:
         # Request 3: verify_pin_v2
         encoded_pin = base64.b64encode(self._config.fyers_pin.encode("utf-8")).decode("ascii")
         secrets.append(encoded_pin)
-        step3_data = await self._post_json(
+        step3_data, _ = await self._post_json(
             client,
             URL_VERIFY_PIN,
             "verify_pin_v2",
@@ -345,13 +357,15 @@ class AuthManager:
         )
         secrets.append(session_token)
 
-        # Request 4: token (redirect URL carrying auth_code)
-        step4_data = await self._post_json(
+        # Request 4: token (HTTP 200 or 308 redirect URL carrying auth_code; never auto-follow redirects)
+        step4_data, step4_resp = await self._post_json(
             client,
             URL_TOKEN,
             "token",
             secrets,
             headers={"Authorization": f"Bearer {session_token}"},
+            follow_redirects=False,
+            allow_empty_redirect_body=True,
             json_body={
                 "fyers_id": self._config.fyers_client_id,
                 "app_id": app_id,
@@ -365,12 +379,33 @@ class AuthManager:
                 "create_cookie": True,
             },
         )
-        redirect_url = _require_non_empty_str(step4_data.get("Url"), "Url", "token")
+        nested_data = step4_data.get("data") if isinstance(step4_data.get("data"), dict) else {}
+        raw_redirect = (
+            step4_data.get("Url")
+            or step4_data.get("url")
+            or nested_data.get("Url")
+            or nested_data.get("url")
+            or step4_resp.headers.get("Location")
+        )
+        redirect_url = raw_redirect.strip() if isinstance(raw_redirect, str) else ""
+        top_keys = [_redact_secrets(str(k), secrets) for k in sorted(step4_data.keys(), key=str)]
+        if not redirect_url:
+            raw_msg = step4_data.get("message") or step4_data.get("errmsg") or ""
+            safe_msg = _redact_secrets(str(raw_msg).strip(), secrets) if raw_msg else ""
+            code_val = step4_data.get("code")
+            raise AuthFatalError(
+                f"FYERS token response missing redirect Url/Location "
+                f"(http={step4_resp.status_code}, code={code_val}, keys={top_keys}, message={safe_msg!r})."
+            )
+
         query_params = parse_qs(urlsplit(redirect_url).query)
         auth_codes = query_params.get("auth_code") or []
-        auth_code = _require_non_empty_str(
-            auth_codes[0] if auth_codes else "", "auth_code", "token"
-        )
+        auth_code = auth_codes[0].strip() if auth_codes and isinstance(auth_codes[0], str) else ""
+        if not auth_code:
+            raise AuthFatalError(
+                f"FYERS token redirect URL missing 'auth_code' query param "
+                f"(http={step4_resp.status_code}, code={step4_data.get('code')}, keys={top_keys})."
+            )
         secrets.append(auth_code)
 
         # Request 5: validate-authcode -> final daily access_token
@@ -378,7 +413,7 @@ class AuthManager:
             f"{self._config.fyers_app_id}:{self._config.fyers_secret_key}".encode("utf-8")
         ).hexdigest()
         secrets.append(app_id_hash)
-        step5_data = await self._post_json(
+        step5_data, _ = await self._post_json(
             client,
             URL_VALIDATE_AUTHCODE,
             "validate-authcode",

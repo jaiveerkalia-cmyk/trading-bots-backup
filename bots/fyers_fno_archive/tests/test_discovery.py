@@ -31,7 +31,9 @@ from src.discovery import (
     enumerate_contracts_for_pending_expiries,
     extract_bhavcopy_symbols,
     extract_seed_underlyings,
+    normalize_symbol_master,
     parse_contract_metadata,
+    resolve_mcx_front_month_futures,
     run_discovery_pipeline,
 )
 from src.http_client import (
@@ -337,7 +339,9 @@ def test_extract_bhavcopy_symbols_legacy_udiff_and_tiers(tmp_path: Path) -> None
     assert by_sym["NSE:INDIAVIX-INDEX"].priority_tier == int(PriorityTier.NSE_INDEX)
     assert by_sym["BSE:SENSEX-INDEX"].priority_tier == int(PriorityTier.BSE_INDEX)
     assert by_sym["MCX:CRUDEOIL"].priority_tier == int(PriorityTier.MCX_COMMODITY)
-    assert by_sym["MCX:ALUMINIUM"].priority_tier == int(PriorityTier.MCX_COMMODITY)
+    assert by_sym["MCX:CRUDEOIL"].root_name == "CRUDEOIL"
+    assert by_sym["MCX:ALUMINIUM24JUNFUT"].priority_tier == int(PriorityTier.MCX_COMMODITY)
+    assert by_sym["MCX:ALUMINIUM24JUNFUT"].root_name == "ALUMINIUM"
     assert by_sym["NSE:RELIANCE-EQ"].priority_tier == int(PriorityTier.NSE_STOCK_ACTIVE)
     assert by_sym["NSE:RELIANCE-EQ"].source == "FO_MASTER"
     assert by_sym["NSE:ETERNAL-EQ"].priority_tier == int(PriorityTier.NSE_STOCK_ACTIVE)
@@ -727,3 +731,249 @@ async def test_discovery_propagates_pause_disk_quota_and_auth_fatal(tmp_path: Pa
                     await enumerate_contracts_for_pending_expiries(client, db4, concurrency=2)
     finally:
         db4.close()
+
+
+def test_mcx_front_month_futures_resolution_and_csv_fallback(tmp_path: Path) -> None:
+    now_epoch = 1_797_920_000  # 2026-12-22 IST
+    mcx_master = {
+        "MCX:CRUDEOIL26NOVFUT": {
+            "symTicker": "MCX:CRUDEOIL26NOVFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch - 86400 * 30),  # expired
+        },
+        "MCX:CRUDEOIL26DECFUT": {
+            "symTicker": "MCX:CRUDEOIL26DECFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 0,  # inactive
+            "expiryDate": str(now_epoch + 86400 * 5),
+        },
+        "MCX:CRUDEOIL26DEC9000CE": {
+            "symTicker": "MCX:CRUDEOIL26DEC9000CE",
+            "underSym": "CRUDEOIL",
+            "exInstType": 31,
+            "optType": "CE",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch + 86400 * 3),  # earlier option must be ignored
+        },
+        "MCX:CRUDEOIL26DEC9000PE": {
+            "symTicker": "MCX:CRUDEOIL26DEC9000PE",
+            "underSym": "CRUDEOIL",
+            "exInstType": 31,
+            "optType": "PE",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch + 86400 * 3),
+        },
+        "MCX:CRUDEOIL27FEBFUT": {
+            "symTicker": "MCX:CRUDEOIL27FEBFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch + 86400 * 59),
+        },
+        "MCX:CRUDEOIL27JANFUT": {
+            "symTicker": "MCX:CRUDEOIL27JANFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch + 86400 * 28),
+        },
+        "MCX:CRUDEOILM27FEBFUT": {
+            "symTicker": "MCX:CRUDEOILM27FEBFUT",
+            "underSym": "CRUDEOILM",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch + 86400 * 59),
+        },
+        "MCX:COPPER24MAYFUT": {
+            "symTicker": "MCX:COPPER24MAYFUT",
+            "underSym": "COPPER",
+            "exInstType": 30,
+            "optType": "XX",
+            "expiryDate": "1716900000",  # past-only fixture
+        },
+        "MCX:COPPER24JUNFUT": {
+            "symTicker": "MCX:COPPER24JUNFUT",
+            "underSym": "COPPER",
+            "exInstType": 30,
+            "optType": "XX",
+            "expiryDate": "1719500000",  # latest past expiry
+        },
+        "MCX:SILVER25MARFUT": {
+            "symTicker": "MCX:SILVER25MARFUT",
+            "underSym": "SILVER",
+            "exSeries": "FUTCOM",  # missing expiryDate -> deterministic sorted fallback
+        },
+        "MCX:SILVER25FEBFUT": {
+            "symTicker": "MCX:SILVER25FEBFUT",
+            "underSym": "SILVER",
+            "exSeries": "FUTCOM",
+        },
+    }
+
+    assert resolve_mcx_front_month_futures(mcx_master, "CRUDEOIL", now_utc_epoch=now_epoch) == "MCX:CRUDEOIL27JANFUT"
+
+    masters = {"NSE_FO": {}, "NSE_CM": {}, "BSE_FO": {}, "BSE_CM": {}, "MCX_COM": mcx_master}
+    seeded = extract_seed_underlyings(masters, tmp_path / "no_bhav", now_utc_epoch=now_epoch)
+    mcx_by_root = {u.root_name: u for u in seeded if u.exchange == Exchange.MCX}
+
+    assert mcx_by_root["CRUDEOIL"].api_symbol == "MCX:CRUDEOIL27JANFUT"
+    assert mcx_by_root["CRUDEOIL"].root_name == "CRUDEOIL"
+    assert mcx_by_root["CRUDEOILM"].api_symbol == "MCX:CRUDEOILM27FEBFUT"
+    assert mcx_by_root["COPPER"].api_symbol == "MCX:COPPER24JUNFUT"
+    assert mcx_by_root["SILVER"].api_symbol == "MCX:SILVER25FEBFUT"
+    assert mcx_by_root["GOLDM"].api_symbol == "MCX:GOLDM"  # zero futures records -> fallback
+
+    # Also verify headerless MCX_COM.csv parsing
+    headerless_csv = (
+        f"1120270219582828,CRUDEOIL 19 Feb 27 FUT,30,1,1.0,,0900-2355,2026-12-22,{now_epoch + 86400 * 59},"
+        "MCX:CRUDEOIL27FEBFUT,11,20,582828,CRUDEOIL,294,-1.0,XX,1120000000294\n"
+        f"1120270119580377,CRUDEOIL 19 Jan 27 FUT,30,1,1.0,,0900-2355,2026-12-22,{now_epoch + 86400 * 28},"
+        "MCX:CRUDEOIL27JANFUT,11,20,580377,CRUDEOIL,294,-1.0,XX,1120000000294\n"
+        f"1120270115588647,CRUDEOIL 15 Jan 27 9150 CE,31,1,0.1,,0900-2355,2026-12-22,{now_epoch + 86400 * 20},"
+        "MCX:CRUDEOIL27JAN9150CE,11,20,588647,CRUDEOIL,580377,9150.0,CE,1120000000580377\n"
+    )
+    parsed_csv = normalize_symbol_master(None, headerless_csv)
+    assert resolve_mcx_front_month_futures(parsed_csv, "CRUDEOIL", now_utc_epoch=now_epoch) == "MCX:CRUDEOIL27JANFUT"
+
+
+@pytest.mark.asyncio
+async def test_mcx_front_month_monthly_rollover_updates_api_symbol_in_sqlite(tmp_path: Path) -> None:
+    jan_exp_epoch = int(datetime(2027, 1, 19, 23, 55, 0, tzinfo=_IST).timestamp())
+    feb_exp_epoch = int(datetime(2027, 2, 19, 23, 55, 0, tzinfo=_IST).timestamp())
+    mar_exp_epoch = int(datetime(2027, 3, 19, 23, 55, 0, tzinfo=_IST).timestamp())
+
+    # Month 1 (Dec 22, 2026): active front month is MCX:CRUDEOIL27JANFUT
+    now_dec = datetime(2026, 12, 22, 20, 0, 0, tzinfo=_IST)
+    cfg, db, auth, limiter, clock = _make_stack(tmp_path, now_ist=now_dec)
+    try:
+        mcx_dec = {
+            "MCX:CRUDEOIL27JANFUT": {
+                "symTicker": "MCX:CRUDEOIL27JANFUT",
+                "underSym": "CRUDEOIL",
+                "exInstType": 30,
+                "optType": "XX",
+                "tradeStatus": 1,
+                "expiryDate": str(jan_exp_epoch),
+            },
+            "MCX:CRUDEOIL27FEBFUT": {
+                "symTicker": "MCX:CRUDEOIL27FEBFUT",
+                "underSym": "CRUDEOIL",
+                "exInstType": 30,
+                "optType": "XX",
+                "tradeStatus": 1,
+                "expiryDate": str(feb_exp_epoch),
+            },
+        }
+        seen_expiry_symbols: list[str] = []
+
+        def _handle_expiries(request: httpx.Request) -> httpx.Response:
+            qs = parse_qs(urlparse(str(request.url)).query)
+            sym = qs["symbol"][0]
+            seen_expiry_symbols.append(sym)
+            if sym == "MCX:CRUDEOIL27JANFUT":
+                return httpx.Response(
+                    200,
+                    json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-18"], "options": []}}},
+                )
+            if sym == "MCX:CRUDEOIL27FEBFUT":
+                return httpx.Response(
+                    200,
+                    json={"s": "ok", "data": {"expiry_dates": {"futures": ["2027-01-19"], "options": []}}},
+                )
+            return httpx.Response(200, json={"s": "no_data", "message": "No expiries"})
+
+        def _handle_contracts(request: httpx.Request) -> httpx.Response:
+            qs = parse_qs(urlparse(str(request.url)).query)
+            exp_d = qs["expiry_date"][0]
+            if exp_d == "2026-12-18":
+                return httpx.Response(
+                    200,
+                    json={"s": "ok", "data": {"contracts": {"futures": ["MCX:CRUDEOIL26DECFUT"], "options": []}}},
+                )
+            return httpx.Response(
+                200,
+                json={"s": "ok", "data": {"contracts": {"futures": ["MCX:CRUDEOIL27JANFUT"], "options": []}}},
+            )
+
+        with respx.mock(assert_all_called=False) as router:
+            _mock_all_masters(router, {"MCX_COM": mcx_dec})
+            router.get(URL_EXPIRY_DATES).mock(side_effect=_handle_expiries)
+            router.get(URL_EXPIRED_CONTRACTS).mock(side_effect=_handle_contracts)
+            async with FyersDataClient(cfg, auth, limiter) as client:
+                await run_discovery_pipeline(client, db, cfg, tiers=[3], incremental=False)
+
+        crude_rows = [u for u in db.get_underlyings_for_expiry_scan(tier=3) if u.root_name == "CRUDEOIL"]
+        assert len(crude_rows) == 1
+        uid_month1 = crude_rows[0].underlying_id
+        assert uid_month1 is not None
+        assert crude_rows[0].api_symbol == "MCX:CRUDEOIL27JANFUT"
+        assert crude_rows[0].has_fo_history is True
+        assert "MCX:CRUDEOIL27JANFUT" in seen_expiry_symbols
+
+        # Idempotent re-upsert with same ticker returns 0; lower-priority downgrade cannot overwrite
+        assert db.upsert_underlyings([crude_rows[0]]) == 0
+        downgrade = UnderlyingRecord(
+            Exchange.MCX,
+            AssetClass.COMMODITY,
+            "CRUDEOIL",
+            "MCX:CRUDEOIL-OLD",
+            int(PriorityTier.NSE_STOCK_HISTORICAL),
+            "BHAVCOPY",
+        )
+        assert db.upsert_underlyings([downgrade]) == 0
+
+        # Month 2 (Jan 25, 2027): JAN expired, active front month rolls to MCX:CRUDEOIL27FEBFUT
+        now_jan = datetime(2027, 1, 25, 20, 0, 0, tzinfo=_IST)
+        clock._now = now_jan
+        auth.set_manual_token("valid_access_token_jan")
+        mcx_jan = {
+            "MCX:CRUDEOIL27JANFUT": {
+                "symTicker": "MCX:CRUDEOIL27JANFUT",
+                "underSym": "CRUDEOIL",
+                "exInstType": 30,
+                "optType": "XX",
+                "tradeStatus": 0,
+                "expiryDate": str(jan_exp_epoch),
+            },
+            "MCX:CRUDEOIL27FEBFUT": {
+                "symTicker": "MCX:CRUDEOIL27FEBFUT",
+                "underSym": "CRUDEOIL",
+                "exInstType": 30,
+                "optType": "XX",
+                "tradeStatus": 1,
+                "expiryDate": str(feb_exp_epoch),
+            },
+            "MCX:CRUDEOIL27MARFUT": {
+                "symTicker": "MCX:CRUDEOIL27MARFUT",
+                "underSym": "CRUDEOIL",
+                "exInstType": 30,
+                "optType": "XX",
+                "tradeStatus": 1,
+                "expiryDate": str(mar_exp_epoch),
+            },
+        }
+        seen_expiry_symbols.clear()
+        with respx.mock(assert_all_called=False) as router:
+            _mock_all_masters(router, {"MCX_COM": mcx_jan})
+            router.get(URL_EXPIRY_DATES).mock(side_effect=_handle_expiries)
+            router.get(URL_EXPIRED_CONTRACTS).mock(side_effect=_handle_contracts)
+            async with FyersDataClient(cfg, auth, limiter) as client:
+                await run_discovery_pipeline(client, db, cfg, tiers=[3], incremental=True)
+
+        crude_rows_after = [u for u in db.get_underlyings_for_expiry_scan(tier=3) if u.root_name == "CRUDEOIL"]
+        assert len(crude_rows_after) == 1
+        assert crude_rows_after[0].underlying_id == uid_month1
+        assert crude_rows_after[0].api_symbol == "MCX:CRUDEOIL27FEBFUT"
+        assert crude_rows_after[0].last_expiry_scan == "2027-01-24"
+        assert "MCX:CRUDEOIL27FEBFUT" in seen_expiry_symbols
+        assert "MCX:CRUDEOIL27JANFUT" not in seen_expiry_symbols
+    finally:
+        db.close()

@@ -13,9 +13,10 @@ import re
 import time
 import uuid
 import zipfile
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import httpx
 
@@ -83,6 +84,164 @@ _FO_BHAVCOPY_INSTRUMENTS = frozenset(
 _BHAVCOPY_SYMBOL_COLUMNS = ("tckrsymb", "symbol", "underlying", "undrlyg", "root_name")
 _BHAVCOPY_INSTRUMENT_COLUMNS = ("fininstrmtp", "instrument")
 _BHAVCOPY_SERIES_COLUMNS = ("sctysrs", "series")
+_KNOWN_MASTER_CSV_HEADERS = frozenset(
+    {
+        "symticker",
+        "exsymbol",
+        "ticker",
+        "symbol",
+        "undersym",
+        "under_sym",
+        "underlying",
+        "underlyingsymbol",
+        "exseries",
+        "exinsttype",
+        "opttype",
+        "expirydate",
+        "tradestatus",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _McxFutureCandidate:
+    ticker: str
+    trade_status: Optional[int]
+    expiry_epoch: Optional[int]
+
+
+def _parse_int_optional(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except ValueError:
+        return None
+
+
+def _parse_expiry_epoch(rec: Mapping[str, Any]) -> Optional[int]:
+    for field in ("expiryDate", "expiry_date", "originalExpDate"):
+        raw = rec.get(field)
+        if raw is None or isinstance(raw, bool):
+            continue
+        parsed = _parse_int_optional(raw)
+        if parsed is not None:
+            if parsed > 10_000_000_000:
+                parsed //= 1000
+            if parsed > 0:
+                return parsed
+            continue
+        text = str(raw).strip()
+        if len(text) >= 10:
+            try:
+                parsed_dt = date.fromisoformat(text[:10])
+                end_of_day = datetime(parsed_dt.year, parsed_dt.month, parsed_dt.day, 23, 59, 59, tzinfo=_IST)
+                return int(end_of_day.timestamp())
+            except ValueError:
+                continue
+    return None
+
+
+def _parse_mcx_future_candidate(key: str, rec: Mapping[str, Any]) -> Optional[_McxFutureCandidate]:
+    """Return a futures candidate if an MCX_COM record is a futures contract (never options)."""
+    raw_ticker = str(rec.get("symTicker") or rec.get("exSymName") or key).strip().upper()
+    if not raw_ticker:
+        return None
+    ticker = raw_ticker if ":" in raw_ticker else f"MCX:{raw_ticker}"
+
+    opt_type = str(rec.get("optType") or "").strip().upper()
+    if opt_type in ("CE", "PE"):
+        return None
+
+    ex_inst = _parse_int_optional(rec.get("exInstType"))
+    if ex_inst in (31, 14):
+        return None
+
+    ex_series = str(rec.get("exSeries") or rec.get("instrument") or rec.get("instType") or "").strip().upper()
+    if ex_series in ("CE", "PE", "OPTFUT", "OPTCOM", "OPTIDX", "OPTSTK"):
+        return None
+    if ticker.endswith(("CE", "PE")):
+        return None
+
+    is_fut = (
+        ex_inst in (30, 11)
+        or opt_type == "XX"
+        or ticker.endswith("FUT")
+        or ex_series in ("FUTCOM", "FUT", "FUTIDX")
+    )
+    if not is_fut:
+        return None
+
+    return _McxFutureCandidate(
+        ticker=ticker,
+        trade_status=_parse_int_optional(rec.get("tradeStatus")),
+        expiry_epoch=_parse_expiry_epoch(rec),
+    )
+
+
+def _select_front_month_future(
+    candidates: Sequence[_McxFutureCandidate],
+    root: str,
+    now_utc_epoch: int,
+) -> str:
+    """Pick the nearest active front-month futures symTicker for an MCX root."""
+    if not candidates:
+        return f"MCX:{root}"
+
+    active_pool = [cand for cand in candidates if cand.trade_status != 0]
+    pool = active_pool if active_pool else list(candidates)
+
+    upcoming = [cand for cand in pool if cand.expiry_epoch is not None and cand.expiry_epoch >= now_utc_epoch]
+    if upcoming:
+        best = min(
+            upcoming,
+            key=lambda cand: (0 if cand.trade_status == 1 else 1, cand.expiry_epoch, cand.ticker),
+        )
+        return best.ticker
+
+    with_expiry = [cand for cand in pool if cand.expiry_epoch is not None]
+    if with_expiry:
+        best = min(
+            with_expiry,
+            key=lambda cand: (0 if cand.trade_status == 1 else 1, -(cand.expiry_epoch or 0), cand.ticker),
+        )
+        return best.ticker
+
+    best = min(pool, key=lambda cand: (0 if cand.trade_status == 1 else 1, cand.ticker))
+    return best.ticker
+
+
+def resolve_mcx_front_month_futures(
+    mcx_master: Mapping[str, Any],
+    root: str,
+    *,
+    now_utc_epoch: Optional[int] = None,
+) -> str:
+    """Resolve the active front-month futures symTicker for an MCX commodity root."""
+    root_clean = root.strip().upper()
+    if not root_clean:
+        raise ValueError("MCX root must be non-empty")
+
+    now_epoch = int(time.time()) if now_utc_epoch is None else int(now_utc_epoch)
+    known_roots = tuple(sorted({root_clean, *MCX_SEED_COMMODITIES}, key=len, reverse=True))
+    candidates: list[_McxFutureCandidate] = []
+    for key, raw_rec in mcx_master.items():
+        if not isinstance(raw_rec, Mapping):
+            continue
+        rec_root = _extract_root_from_fo_record(str(key), raw_rec, known_roots)
+        if rec_root != root_clean:
+            continue
+        cand = _parse_mcx_future_candidate(str(key), raw_rec)
+        if cand is not None:
+            candidates.append(cand)
+    return _select_front_month_future(candidates, root_clean, now_epoch)
 
 
 def _atomic_write_bytes_with_retry(target: Path, data: bytes, max_attempts: int = 5) -> None:
@@ -214,7 +373,8 @@ def _normalize_master_payload(raw: Any, raw_text: Optional[str] = None) -> dict[
         lines = [line for line in raw_text.splitlines() if line.strip()]
         if lines:
             reader = csv.DictReader(lines)
-            if reader.fieldnames:
+            lower_fields = {str(name).strip().lower() for name in (reader.fieldnames or []) if name}
+            if reader.fieldnames and (lower_fields & _KNOWN_MASTER_CSV_HEADERS):
                 mapped = {}
                 for idx, row in enumerate(reader):
                     clean_row = {str(k).strip(): (v.strip() if isinstance(v, str) else v) for k, v in row.items() if k}
@@ -230,7 +390,34 @@ def _normalize_master_payload(raw: Any, raw_text: Optional[str] = None) -> dict[
                         mapped[key] = clean_row
                 if mapped:
                     return mapped
+
+            # Fallback for headerless FYERS symbol CSV (e.g. MCX_COM.csv)
+            mapped_headerless: dict[str, Any] = {}
+            for row_vals in csv.reader(lines):
+                if len(row_vals) < 14:
+                    continue
+                ticker_val = row_vals[9].strip()
+                if ":" not in ticker_val:
+                    continue
+                rec: dict[str, Any] = {
+                    "fyToken": row_vals[0].strip(),
+                    "symbolDesc": row_vals[1].strip(),
+                    "exInstType": _parse_int_optional(row_vals[2]),
+                    "expiryDate": row_vals[8].strip(),
+                    "symTicker": ticker_val,
+                    "exSymbol": row_vals[13].strip(),
+                    "underSym": row_vals[13].strip(),
+                    "strikePrice": row_vals[15].strip() if len(row_vals) > 15 else "",
+                    "optType": row_vals[16].strip() if len(row_vals) > 16 else "",
+                    "underFyTok": row_vals[17].strip() if len(row_vals) > 17 else "",
+                }
+                mapped_headerless[ticker_val] = rec
+            if mapped_headerless:
+                return mapped_headerless
     raise ValueError("Unsupported symbol master payload format (expected JSON object, JSON list, or CSV)")
+
+
+normalize_symbol_master = _normalize_master_payload
 
 
 async def download_symbol_masters(
@@ -354,7 +541,7 @@ def extract_bhavcopy_symbols(bhavcopy_dir: Path) -> set[str]:
 
 def _extract_root_from_fo_record(
     key: str,
-    rec: dict[str, Any],
+    rec: Mapping[str, Any],
     known_roots: Sequence[str],
 ) -> str:
     """Extract the underlying root name from an F&O symbol master record."""
@@ -479,6 +666,8 @@ def _classify_nse_fo_record(
 def extract_seed_underlyings(
     masters: dict[str, dict[str, Any]],
     bhavcopy_dir: Path,
+    *,
+    now_utc_epoch: Optional[int] = None,
 ) -> list[UnderlyingRecord]:
     """Assemble priority-ordered, deduplicated underlyings across Tiers 1–5."""
     nse_fo = masters.get("NSE_FO") or {}
@@ -591,23 +780,35 @@ def extract_seed_underlyings(
             bse_claimed_indices.add(root)
 
     # Tier 3: MCX Commodities (seeds + all roots discovered in MCX_COM_sym_master)
+    now_epoch = int(time.time()) if now_utc_epoch is None else int(now_utc_epoch)
     mcx_roots: list[str] = list(MCX_SEED_COMMODITIES)
     seen_mcx: set[str] = set(MCX_SEED_COMMODITIES)
+    mcx_futures_by_root: dict[str, list[_McxFutureCandidate]] = {}
     for key, raw_rec in mcx_com.items():
-        if not isinstance(raw_rec, dict):
+        if not isinstance(raw_rec, Mapping):
             continue
         root = _extract_root_from_fo_record(str(key), raw_rec, mcx_known_roots)
-        if root and root not in seen_mcx:
+        if not root:
+            continue
+        if root not in seen_mcx:
             seen_mcx.add(root)
             mcx_roots.append(root)
+        cand = _parse_mcx_future_candidate(str(key), raw_rec)
+        if cand is not None:
+            mcx_futures_by_root.setdefault(root, []).append(cand)
 
     for mcx_root in mcx_roots:
+        front_month_symbol = _select_front_month_future(
+            mcx_futures_by_root.get(mcx_root, ()),
+            mcx_root,
+            now_epoch,
+        )
         _add_record(
             UnderlyingRecord(
                 exchange=Exchange.MCX,
                 asset_class=AssetClass.COMMODITY,
                 root_name=mcx_root,
-                api_symbol=f"MCX:{mcx_root}",
+                api_symbol=front_month_symbol,
                 priority_tier=int(PriorityTier.MCX_COMMODITY),
                 source="FO_MASTER",
             )
@@ -937,7 +1138,8 @@ async def run_discovery_pipeline(
             raise ValueError(f"Invalid priority tier(s): {invalid}; valid range is 1..5")
 
     masters = await download_symbol_masters(client.http_client, config.sym_masters_dir, force=False)
-    seeded = extract_seed_underlyings(masters, config.bhavcopy_seeds_dir)
+    now_utc_epoch = int(limiter.now_ist().timestamp())
+    seeded = extract_seed_underlyings(masters, config.bhavcopy_seeds_dir, now_utc_epoch=now_utc_epoch)
 
     target_tier_set = set(target_tiers)
     filtered_seeds = [

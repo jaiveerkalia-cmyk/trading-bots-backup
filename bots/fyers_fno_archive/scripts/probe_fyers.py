@@ -31,6 +31,12 @@ import pyotp
 from dotenv import dotenv_values
 
 try:
+    from src.discovery import normalize_symbol_master, resolve_mcx_front_month_futures
+except ImportError:  # pragma: no cover - fallback when executed directly from scripts/
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from src.discovery import normalize_symbol_master, resolve_mcx_front_month_futures
+
+try:
     from zoneinfo import ZoneInfo
 
     _IST: Any = ZoneInfo("Asia/Kolkata")
@@ -46,6 +52,7 @@ AUTH_VALIDATE_URL = "https://api-t1.fyers.in/api/v3/validate-authcode"
 EXPIRY_DATES_URL = "https://api-t1.fyers.in/data/history/fno/expired/expiry-dates"
 UNDERLYING_SYMBOLS_URL = "https://api-t1.fyers.in/data/history/fno/expired/underlying-symbols"
 HISTORICAL_DATA_URL = "https://api-t1.fyers.in/data/history/fno/expired/historical-data"
+MCX_SYM_MASTER_URL = "https://public.fyers.in/sym_details/MCX_COM_sym_master.json"
 
 MAX_DATA_REQUESTS = 14
 DEFAULT_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
@@ -209,10 +216,11 @@ async def authenticate_single_shot(
             raise AuthProbeError("Step 3 verify_pin_v2 response missing trade session access_token")
         secrets.append(str(session_token))
 
-        # Step 5: api/v3/token
+        # Step 5: api/v3/token (FYERS returns HTTP 200 or 308; never auto-follow redirects)
         r4 = await client.post(
             AUTH_TOKEN_URL,
             headers={"Authorization": f"Bearer {session_token}"},
+            follow_redirects=False,
             json={
                 "fyers_id": client_id,
                 "app_id": app_id,
@@ -226,20 +234,57 @@ async def authenticate_single_shot(
                 "create_cookie": True,
             },
         )
-        if r4.status_code != 200:
+        if r4.status_code not in (200, 308):
             _, code, msg = _extract_error_meta(r4, secrets)
             raise AuthProbeError(f"Step 4 token failed (http={r4.status_code}, code={code}): {msg}")
-        p4 = r4.json()
-        redirect_url = p4.get("Url") or p4.get("url") or (p4.get("data") or {}).get("Url")
+
+        p4: dict[str, Any]
+        if r4.status_code == 308 and not r4.content.strip():
+            p4 = {}
+        else:
+            try:
+                parsed_p4 = r4.json()
+            except ValueError as exc:
+                raise AuthProbeError(
+                    f"Step 4 token returned invalid JSON (http={r4.status_code})."
+                ) from exc
+            if not isinstance(parsed_p4, dict):
+                raise AuthProbeError(
+                    f"Step 4 token returned unexpected JSON payload type (http={r4.status_code})."
+                )
+            p4 = parsed_p4
+
+        if str(p4.get("s", "")).lower() == "error":
+            raise AuthProbeError(
+                f"Step 4 token rejected (http={r4.status_code}, code={p4.get('code')}): "
+                f"{_sanitize_text(p4.get('message'), secrets)}"
+            )
+
+        p4_data = p4.get("data") if isinstance(p4.get("data"), dict) else {}
+        raw_redirect = (
+            p4.get("Url")
+            or p4.get("url")
+            or p4_data.get("Url")
+            or p4_data.get("url")
+            or r4.headers.get("Location")
+        )
+        redirect_url = raw_redirect.strip() if isinstance(raw_redirect, str) else ""
+        top_keys = [_sanitize_text(str(k), secrets) for k in sorted(p4.keys(), key=str)]
         if not redirect_url:
             raise AuthProbeError(
-                f"Step 4 token response missing redirect Url (code={p4.get('code')}): {_sanitize_text(p4.get('message'), secrets)}"
+                f"Step 4 token response missing redirect Url/Location "
+                f"(http={r4.status_code}, code={p4.get('code')}, keys={top_keys}): "
+                f"{_sanitize_text(p4.get('message'), secrets)}"
             )
-        qs = parse_qs(urlparse(str(redirect_url)).query)
-        auth_code = (qs.get("auth_code") or qs.get("code") or [None])[0]
+        qs = parse_qs(urlparse(redirect_url).query)
+        auth_codes = qs.get("auth_code") or []
+        auth_code = auth_codes[0].strip() if auth_codes and isinstance(auth_codes[0], str) else ""
         if not auth_code:
-            raise AuthProbeError("Step 4 token redirect Url missing auth_code query param")
-        secrets.append(str(auth_code))
+            raise AuthProbeError(
+                f"Step 4 token redirect Url missing auth_code query param "
+                f"(http={r4.status_code}, code={p4.get('code')}, keys={top_keys})"
+            )
+        secrets.append(auth_code)
 
         # Step 6: validate-authcode
         app_id_hash = hashlib.sha256(f"{fyers_app_id}:{secret_key}".encode("utf-8")).hexdigest()
@@ -490,6 +535,28 @@ async def probe_symbol(
     return result
 
 
+async def resolve_mcx_probe_symbol(
+    client: httpx.AsyncClient,
+    root: str = "CRUDEOIL",
+    *,
+    now_utc_epoch: Optional[int] = None,
+) -> Optional[str]:
+    """Resolve active front-month MCX futures ticker from public MCX_COM_sym_master.json."""
+    try:
+        resp = await client.get(MCX_SYM_MASTER_URL)
+        resp.raise_for_status()
+        try:
+            master = normalize_symbol_master(resp.json())
+        except ValueError:
+            master = normalize_symbol_master(None, resp.text)
+    except (httpx.HTTPError, ValueError):
+        return None
+
+    resolved = resolve_mcx_front_month_futures(master, root, now_utc_epoch=now_utc_epoch)
+    fallback_bare = f"MCX:{root.strip().upper()}"
+    return resolved if resolved != fallback_bare else None
+
+
 def _strip_latencies(probe_dict: dict[str, Any], secrets: Sequence[str] = ()) -> dict[str, Any]:
     cleaned = dict(probe_dict)
     cleaned.pop("latencies_ms", None)
@@ -613,8 +680,14 @@ async def run_probe(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
         # 3. MCX probe (budget up to 3 requests total across primary + fallbacks)
         mcx_budget = 3
-        mcx_candidates = [args.mcx_symbol]
-        for fallback in ("MCX:CRUDEOIL-COM", "MCX:CRUDEOILM", "MCX:GOLDM"):
+        mcx_candidates: list[str] = []
+        if args.mcx_symbol:
+            mcx_candidates.append(args.mcx_symbol)
+        else:
+            resolved_mcx = await resolve_mcx_probe_symbol(client, "CRUDEOIL")
+            if resolved_mcx:
+                mcx_candidates.append(resolved_mcx)
+        for fallback in ("MCX:CRUDEOIL", "MCX:CRUDEOIL-COM", "MCX:CRUDEOILM", "MCX:GOLDM"):
             if fallback not in mcx_candidates:
                 mcx_candidates.append(fallback)
 
@@ -749,7 +822,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--report-path", default=None, help="Output JSON path (default: DATA_ROOT/state/probe_report.json)")
     parser.add_argument("--start", default=None, help="Probe range start YYYY-MM-DD (default: 365 days before end)")
     parser.add_argument("--end", default=None, help="Probe range end YYYY-MM-DD (default: yesterday IST)")
-    parser.add_argument("--mcx-symbol", default="MCX:CRUDEOIL", help="Primary MCX symbol to probe (default: MCX:CRUDEOIL)")
+    parser.add_argument(
+        "--mcx-symbol",
+        default=None,
+        help="Optional explicit MCX symbol override (default: resolve active CRUDEOIL front-month futures from MCX_COM_sym_master.json)",
+    )
     parser.add_argument("--http1", action="store_true", help="Force HTTP/1.1 instead of HTTP/2")
     parser.add_argument("--access-token", default=None, help="Optional pre-fetched daily access_token (skips TOTP)")
     return parser

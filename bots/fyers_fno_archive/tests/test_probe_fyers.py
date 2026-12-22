@@ -317,7 +317,7 @@ def test_main_full_probe_under_15_requests_and_anonymized(tmp_path: Path, monkey
                 200,
                 json={"s": "ok", "data": {"expiry_dates": {"futures": ["2024-06-27"], "options": ["2024-06-27"]}}},
             )
-        if symbol == "MCX:CRUDEOIL":
+        if symbol == "MCX:CRUDEOIL30JANFUT":
             return httpx.Response(
                 200,
                 json={"s": "ok", "data": {"expiry_dates": {"futures": ["2024-06-19"], "options": []}}},
@@ -372,8 +372,52 @@ def test_main_full_probe_under_15_requests_and_anonymized(tmp_path: Path, monkey
             },
         )
 
+    mcx_sym_master = {
+        "MCX:CRUDEOIL24MAYFUT": {
+            "symTicker": "MCX:CRUDEOIL24MAYFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": "1716143100",
+        },
+        "MCX:CRUDEOIL29DECFUT": {
+            "symTicker": "MCX:CRUDEOIL29DECFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 0,
+            "expiryDate": "1893000000",
+        },
+        "MCX:CRUDEOIL30JANFUT": {
+            "symTicker": "MCX:CRUDEOIL30JANFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": "1900000000",
+        },
+        "MCX:CRUDEOIL30FEBFUT": {
+            "symTicker": "MCX:CRUDEOIL30FEBFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": "1902600000",
+        },
+        "MCX:CRUDEOIL30JAN6500CE": {
+            "symTicker": "MCX:CRUDEOIL30JAN6500CE",
+            "underSym": "CRUDEOIL",
+            "exInstType": 31,
+            "optType": "CE",
+            "tradeStatus": 1,
+            "expiryDate": "1899900000",
+        },
+    }
+
     with respx.mock(assert_all_called=True) as router:
         _mock_totp_success(router, env_vals)
+        router.get(probe_fyers.MCX_SYM_MASTER_URL).mock(return_value=httpx.Response(200, json=mcx_sym_master))
         router.get(probe_fyers.EXPIRY_DATES_URL).mock(side_effect=handle_expiry_dates)
         router.get(probe_fyers.UNDERLYING_SYMBOLS_URL).mock(side_effect=handle_contracts)
         router.get(probe_fyers.HISTORICAL_DATA_URL).mock(side_effect=handle_candles)
@@ -393,6 +437,7 @@ def test_main_full_probe_under_15_requests_and_anonymized(tmp_path: Path, monkey
 
     assert len(data_requests_seen) == 14
     assert len(data_requests_seen) < 15
+    assert "exp:MCX:CRUDEOIL30JANFUT:2024-01-01" in data_requests_seen
 
     raw = report_path.read_text(encoding="utf-8")
     for secret in (
@@ -410,6 +455,7 @@ def test_main_full_probe_under_15_requests_and_anonymized(tmp_path: Path, monkey
     assert report["http"]["http_version"] == "HTTP/2"
     assert report["probes"]["nse_index"]["candles_probe"]["iv_column"] == "implied_volatility"
     assert report["probes"]["bse_index"]["candles_probe"]["include_greeks_sent"] is True
+    assert report["probes"]["mcx_commodity"]["symbol"] == "MCX:CRUDEOIL30JANFUT"
     assert report["probes"]["mcx_commodity"]["candles_probe"]["include_greeks_sent"] is False
     assert report["pre_floor_probe"]["expiry_probe"]["code"] == -300
     assert report["renamed_tickers"]["NSE:MCDOWELL-N-EQ"]["expiry_probe"]["s"] == "no_data"
@@ -501,6 +547,7 @@ def test_main_mcx_fallback_stays_under_15_requests(tmp_path: Path, monkeypatch: 
 
     with respx.mock(assert_all_called=True) as router:
         _mock_totp_success(router, env_vals)
+        router.get(probe_fyers.MCX_SYM_MASTER_URL).mock(return_value=httpx.Response(503, text="Upstream down"))
         router.get(probe_fyers.EXPIRY_DATES_URL).mock(side_effect=handle_expiry_dates)
         router.get(probe_fyers.UNDERLYING_SYMBOLS_URL).mock(side_effect=handle_contracts)
         router.get(probe_fyers.HISTORICAL_DATA_URL).mock(side_effect=handle_candles)
@@ -544,3 +591,213 @@ def test_main_test_auth_failure_exits_1_with_redacted_report(tmp_path: Path, mon
     report = json.loads(raw)
     assert report["auth"]["ok"] is False
     assert "***REDACTED***" in report["auth"]["error"]
+
+
+@pytest.mark.parametrize(
+    "step4_payload",
+    [
+        {
+            "code": 308,
+            "message": "",
+            "Url": "http://127.0.0.1:8080/callback?s=ok&code=200&auth_code=LIVE_308_AUTH_CODE&state=pipeline",
+        },
+        {
+            "s": "ok",
+            "code": 308,
+            "message": "",
+            "Url": "http://127.0.0.1:8080/callback?s=ok&code=200&auth_code=LIVE_308_AUTH_CODE&state=pipeline",
+        },
+        {
+            "code": 308,
+            "message": "",
+            "url": "http://127.0.0.1:8080/callback?s=ok&code=200&auth_code=LIVE_308_AUTH_CODE&state=pipeline",
+        },
+    ],
+)
+async def test_step4_token_accepts_live_http_308_without_following_redirects(
+    tmp_path: Path,
+    step4_payload: dict[str, Any],
+) -> None:
+    env_vals = _write_test_env(tmp_path / ".env")
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(probe_fyers.AUTH_SEND_OTP_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK1"})
+        )
+        router.post(probe_fyers.AUTH_VERIFY_OTP_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK2"})
+        )
+        router.post(probe_fyers.AUTH_VERIFY_PIN_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "data": {"access_token": "SESS_TOK"}})
+        )
+        router.post(probe_fyers.AUTH_TOKEN_URL).mock(
+            return_value=httpx.Response(
+                308,
+                headers={"Location": "http://127.0.0.1:8080/should-not-auto-follow"},
+                json=step4_payload,
+            )
+        )
+        validate_route = router.post(probe_fyers.AUTH_VALIDATE_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "access_token": "DAILY_308_TOK"})
+        )
+
+        # Even if client has follow_redirects=True, Step 4 MUST pass follow_redirects=False.
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            token, meta = await probe_fyers.authenticate_single_shot(client, env_vals, now_fn=lambda: 10.0)
+
+    assert token == "DAILY_308_TOK"
+    assert meta["ok"] is True
+    assert json.loads(validate_route.calls[0].request.content.decode("utf-8"))["code"] == "LIVE_308_AUTH_CODE"
+
+
+async def test_step4_token_308_location_header_fallback(tmp_path: Path) -> None:
+    env_vals = _write_test_env(tmp_path / ".env")
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(probe_fyers.AUTH_SEND_OTP_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK1"})
+        )
+        router.post(probe_fyers.AUTH_VERIFY_OTP_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK2"})
+        )
+        router.post(probe_fyers.AUTH_VERIFY_PIN_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "data": {"access_token": "SESS_TOK"}})
+        )
+        router.post(probe_fyers.AUTH_TOKEN_URL).mock(
+            return_value=httpx.Response(
+                308,
+                headers={
+                    "Location": "http://127.0.0.1:8080/callback?s=ok&code=200&auth_code=LOC_308_AUTH&state=pipeline"
+                },
+                json={"code": 308, "message": ""},
+            )
+        )
+        validate_route = router.post(probe_fyers.AUTH_VALIDATE_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "access_token": "DAILY_LOC_TOK"})
+        )
+
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            token, _ = await probe_fyers.authenticate_single_shot(client, env_vals, now_fn=lambda: 10.0)
+
+    assert token == "DAILY_LOC_TOK"
+    assert json.loads(validate_route.calls[0].request.content.decode("utf-8"))["code"] == "LOC_308_AUTH"
+
+
+@pytest.mark.parametrize("status_code", [200, 308])
+async def test_step4_token_consent_payload_without_url_or_auth_code_reports_redacted_keys(
+    tmp_path: Path,
+    status_code: int,
+) -> None:
+    env_vals = _write_test_env(tmp_path / ".env")
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(probe_fyers.AUTH_SEND_OTP_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK1"})
+        )
+        router.post(probe_fyers.AUTH_VERIFY_OTP_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK2"})
+        )
+        router.post(probe_fyers.AUTH_VERIFY_PIN_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "data": {"access_token": "SESS_TOK"}})
+        )
+        router.post(probe_fyers.AUTH_TOKEN_URL).mock(
+            return_value=httpx.Response(
+                status_code,
+                json={
+                    "code": status_code,
+                    "message": f"App consent needed for {env_vals['FYERS_CLIENT_ID']}",
+                    "consent_required": True,
+                    f"ctx_{env_vals['FYERS_PIN']}": "hidden",
+                },
+            )
+        )
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(probe_fyers.AuthProbeError) as exc_info:
+                await probe_fyers.authenticate_single_shot(client, env_vals, now_fn=lambda: 10.0)
+
+    msg = str(exc_info.value)
+    assert "consent_required" in msg
+    assert env_vals["FYERS_CLIENT_ID"] not in msg
+    assert env_vals["FYERS_PIN"] not in msg
+    assert "***REDACTED***" in msg
+
+    # Also verify ?s=ok&code=200 WITHOUT auth_code never grabs code=200.
+    with respx.mock(assert_all_called=True) as router:
+        router.post(probe_fyers.AUTH_SEND_OTP_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK1"})
+        )
+        router.post(probe_fyers.AUTH_VERIFY_OTP_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK2"})
+        )
+        router.post(probe_fyers.AUTH_VERIFY_PIN_URL).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "data": {"access_token": "SESS_TOK"}})
+        )
+        router.post(probe_fyers.AUTH_TOKEN_URL).mock(
+            return_value=httpx.Response(
+                status_code,
+                json={"code": 308, "message": "", "Url": "http://127.0.0.1:8080/callback?s=ok&code=200&state=pipeline"},
+            )
+        )
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(probe_fyers.AuthProbeError, match="auth_code") as exc_missing:
+                await probe_fyers.authenticate_single_shot(client, env_vals, now_fn=lambda: 10.0)
+
+    assert "Url" in str(exc_missing.value)
+
+
+async def test_resolve_mcx_probe_symbol_from_sym_master_and_failure_fallback() -> None:
+    now_epoch = 1_797_920_000
+    mcx_sym_master = {
+        "MCX:CRUDEOIL26NOVFUT": {
+            "symTicker": "MCX:CRUDEOIL26NOVFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch - 1000),
+        },
+        "MCX:CRUDEOIL26DECFUT": {
+            "symTicker": "MCX:CRUDEOIL26DECFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 0,
+            "expiryDate": str(now_epoch + 1000),
+        },
+        "MCX:CRUDEOIL27JAN9000CE": {
+            "symTicker": "MCX:CRUDEOIL27JAN9000CE",
+            "underSym": "CRUDEOIL",
+            "exInstType": 31,
+            "optType": "CE",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch + 2000),
+        },
+        "MCX:CRUDEOIL27FEBFUT": {
+            "symTicker": "MCX:CRUDEOIL27FEBFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch + 5_000_000),
+        },
+        "MCX:CRUDEOIL27JANFUT": {
+            "symTicker": "MCX:CRUDEOIL27JANFUT",
+            "underSym": "CRUDEOIL",
+            "exInstType": 30,
+            "optType": "XX",
+            "tradeStatus": 1,
+            "expiryDate": str(now_epoch + 2_400_000),
+        },
+    }
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(probe_fyers.MCX_SYM_MASTER_URL).mock(return_value=httpx.Response(200, json=mcx_sym_master))
+        async with httpx.AsyncClient() as client:
+            resolved = await probe_fyers.resolve_mcx_probe_symbol(client, "CRUDEOIL", now_utc_epoch=now_epoch)
+    assert resolved == "MCX:CRUDEOIL27JANFUT"
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(probe_fyers.MCX_SYM_MASTER_URL).mock(side_effect=httpx.ConnectTimeout("timeout"))
+        async with httpx.AsyncClient() as client:
+            failed = await probe_fyers.resolve_mcx_probe_symbol(client, "CRUDEOIL", now_utc_epoch=now_epoch)
+    assert failed is None

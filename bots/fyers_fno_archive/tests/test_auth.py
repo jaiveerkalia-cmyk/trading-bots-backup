@@ -471,3 +471,156 @@ async def test_zero_secret_leakage_in_logs_and_exceptions(
     ]
     for fragment in forbidden_fragments:
         assert fragment not in combined_text, f"Secret fragment leaked: {fragment}"
+
+
+@pytest.mark.parametrize(
+    ("step4_payload", "headers", "expected_auth_code"),
+    [
+        (
+            {
+                "code": 308,
+                "message": "",
+                "Url": "https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&code=200&auth_code=AC_LIVE_308&state=pipeline",
+            },
+            {"Location": "https://trade.fyers.in/do-not-auto-follow"},
+            "AC_LIVE_308",
+        ),
+        (
+            {
+                "s": "ok",
+                "code": 308,
+                "message": "",
+                "Url": "https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&code=200&auth_code=AC_LIVE_308_OK&state=pipeline",
+            },
+            {},
+            "AC_LIVE_308_OK",
+        ),
+        (
+            {
+                "code": 308,
+                "message": "",
+                "url": "https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&code=200&auth_code=AC_LOWER_URL&state=pipeline",
+            },
+            {},
+            "AC_LOWER_URL",
+        ),
+        (
+            {"code": 308, "message": ""},
+            {
+                "Location": "https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&code=200&auth_code=AC_LOC_HEADER&state=pipeline"
+            },
+            "AC_LOC_HEADER",
+        ),
+        (
+            None,
+            {
+                "Location": "https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&code=200&auth_code=AC_EMPTY_308&state=pipeline"
+            },
+            "AC_EMPTY_308",
+        ),
+    ],
+)
+async def test_step4_token_live_http_308_variants_and_no_redirect_follow(
+    tmp_path: Path,
+    step4_payload: dict[str, Any] | None,
+    headers: dict[str, str],
+    expected_auth_code: str,
+) -> None:
+    config = _make_config(tmp_path)
+    auth = AuthManager(config, tmp_path / "token_cache.json", now_fn=lambda: FIXED_TS_SAFE_WINDOW)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(URL_SEND_LOGIN_OTP).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK1_S4"})
+        )
+        mock.post(URL_VERIFY_OTP).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "request_key": "RK2_S4"})
+        )
+        mock.post(URL_VERIFY_PIN).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "data": {"access_token": "SESS_S4"}})
+        )
+        if step4_payload is None:
+            token_resp = httpx.Response(308, headers=headers)
+        else:
+            token_resp = httpx.Response(308, headers=headers, json=step4_payload)
+        mock.post(URL_TOKEN).mock(return_value=token_resp)
+        validate_route = mock.post(URL_VALIDATE_AUTHCODE).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "code": 200, "access_token": "DAILY_S4_TOK"})
+        )
+
+        # Explicitly configure follow_redirects=True to prove URL_TOKEN forces follow_redirects=False.
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            tok = await auth.refresh_access_token(client)
+
+    assert tok == "DAILY_S4_TOK"
+    validate_body = json.loads(validate_route.calls[0].request.content.decode("utf-8"))
+    assert validate_body["code"] == expected_auth_code
+
+
+@pytest.mark.parametrize("status_code", [200, 308])
+async def test_step4_token_consent_payload_without_url_lists_redacted_keys(
+    tmp_path: Path,
+    status_code: int,
+) -> None:
+    config = _make_config(tmp_path)
+    auth = AuthManager(config, tmp_path / "token_cache.json", now_fn=lambda: FIXED_TS_SAFE_WINDOW)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(URL_SEND_LOGIN_OTP).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "request_key": "RK1_CONSENT"})
+        )
+        mock.post(URL_VERIFY_OTP).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "request_key": "RK2_CONSENT"})
+        )
+        mock.post(URL_VERIFY_PIN).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "data": {"access_token": "SESS_CONSENT"}})
+        )
+        mock.post(URL_TOKEN).mock(
+            return_value=httpx.Response(
+                status_code,
+                json={
+                    "code": status_code,
+                    "message": f"Authorization pending for {config.fyers_client_id}",
+                    "consent_required": True,
+                    f"key_{config.fyers_pin}": "v",
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(AuthFatalError) as exc_info:
+                await auth.refresh_access_token(client)
+
+    err = str(exc_info.value)
+    assert "consent_required" in err
+    assert config.fyers_client_id not in err
+    assert config.fyers_pin not in err
+    assert "[REDACTED]" in err
+
+    # Also verify redirect Url carrying ?s=ok&code=200 WITHOUT auth_code fails cleanly and reports keys.
+    auth_no_ac = AuthManager(config, tmp_path / "token_cache_2.json", now_fn=lambda: FIXED_TS_SAFE_WINDOW)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(URL_SEND_LOGIN_OTP).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "request_key": "RK1_NO_AC"})
+        )
+        mock.post(URL_VERIFY_OTP).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "request_key": "RK2_NO_AC"})
+        )
+        mock.post(URL_VERIFY_PIN).mock(
+            return_value=httpx.Response(200, json={"s": "ok", "data": {"access_token": "SESS_NO_AC"}})
+        )
+        mock.post(URL_TOKEN).mock(
+            return_value=httpx.Response(
+                status_code,
+                json={
+                    "code": 308,
+                    "message": "",
+                    "Url": "https://trade.fyers.in/api-login/redirect-uri/index.html?s=ok&code=200&state=pipeline",
+                },
+            )
+        )
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(AuthFatalError, match="auth_code") as exc_no_ac:
+                await auth_no_ac.refresh_access_token(client)
+
+    assert "Url" in str(exc_no_ac.value)

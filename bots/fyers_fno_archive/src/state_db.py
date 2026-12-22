@@ -56,7 +56,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         source             TEXT NOT NULL,
         has_fo_history     INTEGER DEFAULT NULL,
         last_expiry_scan   TEXT DEFAULT NULL,
-        created_at         TEXT NOT NULL
+        created_at         TEXT NOT NULL,
+        UNIQUE(exchange, root_name)
     )
     """,
     """
@@ -110,6 +111,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_expiries_status ON expiries(status, expiry_date)",
     "CREATE INDEX IF NOT EXISTS idx_contracts_expiry_status ON contracts(expiry_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_underlyings_tier ON underlyings(priority_tier, has_fo_history)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_underlyings_exchange_root ON underlyings(exchange, root_name)",
 )
 
 
@@ -352,13 +354,16 @@ class StateDB:
                             exchange, asset_class, root_name, api_symbol,
                             priority_tier, source, has_fo_history, last_expiry_scan, created_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(api_symbol) DO UPDATE SET
-                            exchange = excluded.exchange,
+                        ON CONFLICT(exchange, root_name) DO UPDATE SET
                             asset_class = excluded.asset_class,
-                            root_name = excluded.root_name,
+                            api_symbol = excluded.api_symbol,
                             priority_tier = excluded.priority_tier,
                             source = excluded.source
                         WHERE excluded.priority_tier < underlyings.priority_tier
+                           OR (
+                               excluded.priority_tier <= underlyings.priority_tier
+                               AND excluded.api_symbol != underlyings.api_symbol
+                           )
                         """,
                         (
                             item.exchange.value,

@@ -270,13 +270,13 @@ async def test_full_expiry_download_and_single_thread_executor_finalization(
 
         recorded_queries: list[dict[str, str]] = []
         executor_calls: list[int | None] = []
-        orig_run_in_executor = asyncio.AbstractEventLoop.run_in_executor
+        orig_run_in_executor = asyncio.BaseEventLoop.run_in_executor
 
         def spy_run_in_executor(self_loop: Any, executor: Any, func: Any, *args: Any) -> Any:
             executor_calls.append(getattr(executor, "_max_workers", None))
             return orig_run_in_executor(self_loop, executor, func, *args)
 
-        monkeypatch.setattr(asyncio.AbstractEventLoop, "run_in_executor", spy_run_in_executor)
+        monkeypatch.setattr(asyncio.BaseEventLoop, "run_in_executor", spy_run_in_executor)
 
         ts_boundary = _ist_epoch(2023, 12, 21, 15, 0)
         ts_late = _ist_epoch(2024, 3, 28, 15, 29)
@@ -798,14 +798,17 @@ async def test_missing_staging_shard_partial_reset_and_self_heal(tmp_path: Path)
             def handle(request: httpx.Request) -> httpx.Response:
                 qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
                 requested_symbols.append(qs["symbol"])
-                return httpx.Response(
-                    200,
-                    json={
-                        "s": "ok",
-                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi", "iv", "delta", "gamma", "theta", "vega"],
-                        "candles": [[ts2, 80.0, 81.0, 79.0, 80.5, 20, 600, 15.0, -0.5, 0.01, -3.0, 8.0]],
-                    },
-                )
+                r_from = date.fromisoformat(qs["range_from"])
+                if qs.get("resolution") == "1" and r_from >= date(2023, 12, 21):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi", "iv", "delta", "gamma", "theta", "vega"],
+                            "candles": [[ts2, 80.0, 81.0, 79.0, 80.5, 20, 600, 15.0, -0.5, 0.01, -3.0, 8.0]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
 
             mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle)
 
@@ -818,7 +821,8 @@ async def test_missing_staging_shard_partial_reset_and_self_heal(tmp_path: Path)
         assert stats["expiries_finalized"] == 1
         assert stats["contracts_done"] == 2
         # Only broken contract c2 was re-fetched! Healthy contract c1 reused its staging shard!
-        assert requested_symbols == [c2.contract_symbol]
+        assert set(requested_symbols) == {c2.contract_symbol}
+        assert len(requested_symbols) == 3  # Chunk0(1m ok), Chunk1(1m no_data), Probe(1D no_data)
 
         final_exp = db.get_expiry_by_id(exp.expiry_id)
         assert final_exp is not None and final_exp.status == ExpiryStatus.FINALIZED
@@ -1016,7 +1020,7 @@ async def test_canary_wakeup_probe_and_idle_guard_loops(tmp_path: Path) -> None:
     cfg_daemon, db, clock, _, lim_d, cli_d = _make_runtime(
         tmp_path / "canary_daemon",
         start_ist=datetime(2024, 4, 2, 23, 50, 0, tzinfo=_IST),
-        rate_limit_per_day=5,
+        rate_limit_per_day=10,
         max_retries=0,
     )
     try:
@@ -1026,9 +1030,9 @@ async def test_canary_wakeup_probe_and_idle_guard_loops(tmp_path: Path) -> None:
             contracts=[("NSE:NIFTY2432822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True)],
         )
         # Pre-saturate 2024-04-02 quota so first acquire raises DailyQuotaExhaustedError,
-        # then rollover to 2024-04-03 resets daily_count to 0 out of 5.
-        db.increment_daily_requests("2024-04-02", delta=5)
-        lim_d._daily_count = 5
+        # then rollover to 2024-04-03 resets daily_count to 0 out of 10.
+        db.increment_daily_requests("2024-04-02", delta=10)
+        lim_d._daily_count = 10
 
         canary_calls = 0
         with respx.mock(assert_all_called=False) as mock:
@@ -1040,17 +1044,22 @@ async def test_canary_wakeup_probe_and_idle_guard_loops(tmp_path: Path) -> None:
                     return httpx.Response(429, json={"s": "error", "code": -429, "message": "Still cooling"})
                 return httpx.Response(200, json={"s": "no_data", "data": {"expiry_dates": {"futures": [], "options": []}}})
 
+            def handle_daemon_candles(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                r_from = date.fromisoformat(qs["range_from"])
+                if qs.get("resolution") == "1" and r_from >= date(2023, 12, 21):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[_ist_epoch(2024, 3, 28, 12, 0), 100.0, 101.0, 99.0, 100.5, 10, 500]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
             mock.get(URL_EXPIRY_DATES).mock(side_effect=handle_canary)
-            mock.get(URL_EXPIRED_CANDLES).mock(
-                return_value=httpx.Response(
-                    200,
-                    json={
-                        "s": "ok",
-                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
-                        "candles": [[_ist_epoch(2024, 3, 28, 12, 0), 100.0, 101.0, 99.0, 100.5, 10, 500]],
-                    },
-                )
-            )
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle_daemon_candles)
 
             async with cli_d:
                 stats = await run_download_loop(
