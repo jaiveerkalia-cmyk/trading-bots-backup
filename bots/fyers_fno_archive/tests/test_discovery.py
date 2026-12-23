@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import tracemalloc
 import zipfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -26,6 +27,7 @@ import respx
 from src.auth import AuthFatalError, AuthManager
 from src.config import AppConfig, SYMBOL_MASTER_URLS, PriorityTier
 from src.discovery import (
+    _iter_master_records_streaming,
     discover_expiries_for_underlying,
     download_symbol_masters,
     enumerate_contracts_for_pending_expiries,
@@ -975,5 +977,175 @@ async def test_mcx_front_month_monthly_rollover_updates_api_symbol_in_sqlite(tmp
         assert crude_rows_after[0].last_expiry_scan == "2027-01-24"
         assert "MCX:CRUDEOIL27FEBFUT" in seen_expiry_symbols
         assert "MCX:CRUDEOIL27JANFUT" not in seen_expiry_symbols
+    finally:
+        db.close()
+
+
+def test_streaming_json_and_csv_parser_chunk_boundaries(tmp_path: Path) -> None:
+    # 1. JSON object with BOM, escaped quotes, nested objects/arrays, Unicode, and tricky boundaries
+    obj_payload = {
+        'NSE:A"B26DECFUT': {
+            "symTicker": 'NSE:A"B26DECFUT',
+            "underSym": 'A"B',
+            "exSeries": "FUTSTK",
+            "nested": {"arr": [1, 2, {"note": 'quoted "ok" \\ end \u20b9'}]},
+        },
+        "NSE:NIFTY26DEC25000CE": {
+            "symTicker": "NSE:NIFTY26DEC25000CE",
+            "underSym": "NIFTY",
+            "exSeries": "OPTIDX",
+            "strikePrice": 25000.0,
+        },
+    }
+    obj_path = tmp_path / "obj_bom.json"
+    obj_path.write_text("\ufeff  \n" + json.dumps(obj_payload, ensure_ascii=False) + "  ", encoding="utf-8")
+
+    for chunk_chars in (9, 13, 17):
+        parsed = dict(_iter_master_records_streaming(obj_path, json_chunk_chars=chunk_chars))
+        assert parsed == obj_payload
+
+    # 2. JSON array ([{...}]) across small chunk boundaries
+    arr_payload = [
+        {"symTicker": "MCX:CRUDEOIL26DECFUT", "underSym": "CRUDEOIL", "exInstType": 30, "optType": "XX"},
+        {"symTicker": "MCX:GOLD26DECFUT", "underSym": "GOLD", "exSeries": "FUTCOM"},
+    ]
+    arr_path = tmp_path / "arr.json"
+    arr_path.write_text("  " + json.dumps(arr_payload), encoding="utf-8")
+    assert dict(_iter_master_records_streaming(arr_path, json_chunk_chars=11)) == normalize_symbol_master(arr_payload)
+
+    # 3. Empty JSON object & empty array
+    empty_obj = tmp_path / "empty_obj.json"
+    empty_obj.write_text(" { } ", encoding="utf-8")
+    assert dict(_iter_master_records_streaming(empty_obj, json_chunk_chars=8)) == {}
+
+    empty_arr = tmp_path / "empty_arr.json"
+    empty_arr.write_text(" [ ] ", encoding="utf-8")
+    assert dict(_iter_master_records_streaming(empty_arr, json_chunk_chars=8)) == {}
+
+    # 4. Headered CSV and headerless MCX CSV streamed line-by-line
+    headered_csv = "symTicker,underSym,exSeries\nBSE:SENSEX24JUN77000CE,SENSEX,OPTIDX\n"
+    h_csv_path = tmp_path / "headered.csv"
+    h_csv_path.write_text(headered_csv, encoding="utf-8")
+    assert dict(_iter_master_records_streaming(h_csv_path)) == normalize_symbol_master(None, headered_csv)
+
+    headerless_csv = (
+        "1120270119580377,CRUDEOIL 19 Jan 27 FUT,30,1,1.0,,0900-2355,2026-12-22,1799999999,"
+        "MCX:CRUDEOIL27JANFUT,11,20,580377,CRUDEOIL,294,-1.0,XX,1120000000294\n"
+    )
+    hl_csv_path = tmp_path / "headerless.csv"
+    hl_csv_path.write_text(headerless_csv, encoding="utf-8")
+    assert dict(_iter_master_records_streaming(hl_csv_path)) == normalize_symbol_master(None, headerless_csv)
+
+    # 5. Truncated/malformed JSON raises ValueError cleanly
+    bad_path = tmp_path / "truncated.json"
+    bad_path.write_text('{"NSE:NIFTY": {"symTicker": "NSE:NIFTY"', encoding="utf-8")
+    with pytest.raises(ValueError):
+        list(_iter_master_records_streaming(bad_path, json_chunk_chars=11))
+
+
+@pytest.mark.asyncio
+async def test_run_discovery_pipeline_streaming_bounded_memory_and_disk_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, db, auth, limiter, _ = _make_stack(tmp_path)
+    try:
+        # Stream a >10 MiB synthetic NSE_FO JSON via AsyncByteStream so mock transport does not buffer bytes.
+        bulky_padding = "X" * 700
+        roots = [f"STK{i:02d}" for i in range(40)]
+
+        class _SyntheticNseFoStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> Any:
+                yield b"{"
+                buf: list[str] = []
+                buf_len = 0
+                for idx in range(12_000):
+                    if idx % 41 == 0:
+                        ticker = f"NSE:NIFTY26DEC{20000 + idx}CE"
+                        under = "NIFTY"
+                        series = "OPTIDX"
+                        inst = 11
+                    else:
+                        root = roots[idx % len(roots)]
+                        ticker = f"NSE:{root}26DEC{100 + (idx % 500)}CE"
+                        under = root
+                        series = "OPTSTK"
+                        inst = 12
+                    rec_json = json.dumps(
+                        {
+                            "symTicker": ticker,
+                            "exSymbol": under,
+                            "underSym": under,
+                            "exSeries": series,
+                            "exInstType": inst,
+                            "symDetails": f"29 Dec 26 CE {bulky_padding}",
+                            "tradingSession": "0915-1530|1815-1915",
+                            "upperPrice": 99999.0,
+                            "lowerPrice": 0.05,
+                        },
+                        separators=(",", ":"),
+                    )
+                    prefix = "," if idx > 0 else ""
+                    entry = f"{prefix}{json.dumps(ticker)}:{rec_json}"
+                    buf.append(entry)
+                    buf_len += len(entry)
+                    if buf_len >= 65_536:
+                        yield "".join(buf).encode("utf-8")
+                        buf.clear()
+                        buf_len = 0
+                if buf:
+                    yield "".join(buf).encode("utf-8")
+                yield b"}"
+
+        # Fail immediately if anything attempts to create files in system/in-memory temp dir instead of data/.
+        def _forbid_tmp(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("Symbol master streaming must never touch system /tmp or tmpfs")
+
+        monkeypatch.setattr("tempfile.mkstemp", _forbid_tmp)
+        monkeypatch.setattr("tempfile.TemporaryFile", _forbid_tmp)
+
+        with respx.mock(assert_all_called=True) as router:
+            for m_key, m_url in SYMBOL_MASTER_URLS.items():
+                if m_key == "NSE_FO":
+                    router.get(m_url).mock(
+                        return_value=httpx.Response(
+                            200,
+                            stream=_SyntheticNseFoStream(),
+                            headers={"Content-Type": "application/json"},
+                        )
+                    )
+                else:
+                    router.get(m_url).mock(return_value=httpx.Response(200, json={}))
+            router.get(URL_EXPIRY_DATES).mock(
+                return_value=httpx.Response(200, json={"s": "no_data", "message": "No expiries"})
+            )
+
+            tracemalloc.start()
+            try:
+                async with FyersDataClient(cfg, auth, limiter) as client:
+                    await run_discovery_pipeline(
+                        client,
+                        db,
+                        cfg,
+                        tiers=[1, 4],
+                        include_cm_probe=False,
+                        incremental=False,
+                    )
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+        # Peak traced Python memory must remain far below the >10 MiB master size (and ~35+ MiB dict tree).
+        assert peak_bytes < 5 * 1024 * 1024, f"Unexpectedly high peak traced memory: {peak_bytes} bytes"
+
+        tier1 = db.get_underlyings_for_expiry_scan(tier=1, include_no_fo=True)
+        tier4 = db.get_underlyings_for_expiry_scan(tier=4, include_no_fo=True)
+        assert any(u.root_name == "NIFTY" for u in tier1)
+        assert {u.root_name for u in tier4} == set(roots)
+
+        # Cached master files persist in sym_masters with zero leftover .tmp files.
+        assert (cfg.sym_masters_dir / "NSE_FO_sym_master.json").stat().st_size > 10 * 1024 * 1024
+        assert not list(cfg.sym_masters_dir.glob("*.tmp"))
+        assert not list(cfg.sym_masters_dir.glob(".*.tmp"))
     finally:
         db.close()

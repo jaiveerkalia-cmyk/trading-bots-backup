@@ -31,6 +31,8 @@ from src.http_client import (
     URL_EXPIRY_DATES,
     FyersDataClient,
     ParsedCandles,
+    UpstreamShutdownError,
+    UpstreamWindowYieldError,
     classify_fyers_response,
 )
 from src.models import ErrorClass
@@ -205,7 +207,7 @@ async def test_endpoints_success_no_data_and_client_pool_config(tmp_path: Path) 
             assert pool._max_connections == 12
             assert pool._max_keepalive_connections == 10
             assert client.http_client.timeout.connect == 10.0
-            assert client.http_client.timeout.read == 25.0
+            assert client.http_client.timeout.read == 45.0
 
             status, futs, opts, msg = await client.get_expiry_dates(
                 "NSE:NIFTY50-INDEX", "2024-03-01", "2024-03-31"
@@ -717,3 +719,422 @@ def test_classify_fyers_response_direct_and_validation(tmp_path: Path) -> None:
     with db:
         with pytest.raises(ValueError, match="max_retries"):
             FyersDataClient(cfg, auth, limiter, max_retries=-1)
+
+
+@pytest.mark.asyncio
+async def test_6_concurrent_workers_expired_token_code_minus8_and_single_failure_pause(tmp_path: Path) -> None:
+    # 1. Six concurrent workers hitting FYERS code=-8 trigger strictly 1 TOTP login & all succeed
+    clock_ok = FakeClock(datetime(2026, 5, 4, 2, 15, 0, tzinfo=IST_TZ))
+    cfg_ok = _make_config(tmp_path / "ok_case", max_concurrency=6, rate_limit_per_sec=9)
+    cfg_ok, db_ok, auth_ok, limiter_ok = _build_stack(
+        tmp_path / "ok_case", clock_ok, token="STALE_0015_TOK", config=cfg_ok
+    )
+
+    def _responder_ok(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization", "").endswith(":FRESH_0215_TOK"):
+            return httpx.Response(
+                200,
+                json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-04-30"], "options": []}}},
+            )
+        return httpx.Response(400, json={"s": "error", "code": -8, "message": "Token expired"})
+
+    with db_ok, respx.mock(assert_all_called=True) as mock_ok:
+        totp_routes = _register_totp_routes(mock_ok, cfg_ok, new_token="FRESH_0215_TOK")
+        mock_ok.get(URL_EXPIRY_DATES).mock(side_effect=_responder_ok)
+
+        async with FyersDataClient(cfg_ok, auth_ok, limiter_ok, sleep_fn=clock_ok.backoff_sleep) as client_ok:
+            res_ok = await asyncio.gather(
+                *(
+                    client_ok.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-04-01", "2026-04-30")
+                    for _ in range(6)
+                )
+            )
+
+    assert all(r[0] == ErrorClass.SUCCESS and r[1] == ["2026-04-30"] for r in res_ok)
+    assert totp_routes["otp1"].call_count == 1
+    assert totp_routes["validate"].call_count == 1
+
+    # 2. Six concurrent workers hitting -8 when TOTP fails: strictly 1 login attempt, writes PAUSE, zero retries
+    clock_fail = FakeClock(datetime(2026, 5, 4, 2, 20, 0, tzinfo=IST_TZ))
+    cfg_fail = _make_config(tmp_path / "fail_case", max_concurrency=6, rate_limit_per_sec=9)
+    cfg_fail, db_fail, auth_fail, limiter_fail = _build_stack(
+        tmp_path / "fail_case", clock_fail, token="DEAD_TOK", config=cfg_fail
+    )
+
+    with db_fail, respx.mock(assert_all_called=True) as mock_fail:
+        mock_fail.get(URL_EXPIRY_DATES).mock(
+            return_value=httpx.Response(400, json={"s": "error", "code": -8, "message": "Token expired"})
+        )
+
+        async def _slow_bad_otp(_request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.01)
+            return httpx.Response(401, json={"s": "error", "code": -99, "message": "Locked TOTP"})
+
+        otp_fail_route = mock_fail.post(URL_SEND_LOGIN_OTP).mock(side_effect=_slow_bad_otp)
+
+        async with FyersDataClient(cfg_fail, auth_fail, limiter_fail, sleep_fn=clock_fail.backoff_sleep) as client_fail:
+            res_fail = await asyncio.gather(
+                *(
+                    client_fail.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-04-01", "2026-04-30")
+                    for _ in range(6)
+                ),
+                return_exceptions=True,
+            )
+
+    assert all(isinstance(exc, (AuthFatalError, PipelinePausedError)) for exc in res_fail)
+    assert otp_fail_route.call_count == 1
+    pause_reason = limiter_fail.pause_file_reason()
+    assert pause_reason is not None and "FATAL AUTH ERROR" in pause_reason
+
+
+@pytest.mark.asyncio
+async def test_http1_connection_pool_scaling_and_decoupled_concurrency_pacing(tmp_path: Path) -> None:
+    clock = FakeClock(datetime(2026, 12, 23, 0, 10, 0, tzinfo=IST_TZ))
+    cfg8 = _make_config(
+        tmp_path / "c8",
+        max_concurrency=8,
+        rate_limit_per_sec=4,
+        rate_limit_per_min=200,
+        use_http2=False,
+    )
+    cfg8, db8, auth8, lim8 = _build_stack(tmp_path / "c8", clock, config=cfg8)
+
+    with db8, respx.mock(assert_all_called=True) as mock:
+        async def _ok_resp(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-31"], "options": []}}},
+            )
+
+        route8 = mock.get(URL_EXPIRY_DATES).mock(side_effect=_ok_resp)
+        async with FyersDataClient(cfg8, auth8, lim8, sleep_fn=clock.backoff_sleep) as cli8:
+            pool8 = cli8.http_client._transport._pool  # type: ignore[attr-defined]
+            assert pool8._max_connections >= 20
+            assert pool8._max_keepalive_connections >= 20
+            res = await cli8.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31")
+            assert res[0] == ErrorClass.SUCCESS
+        assert route8.call_count == 1
+
+    # High concurrency > 16 scales pool above 20 cleanly when HTTP/2 is disabled
+    cfg20 = _make_config(
+        tmp_path / "c20",
+        max_concurrency=20,
+        rate_limit_per_sec=4,
+        rate_limit_per_min=200,
+        use_http2=False,
+    )
+    cfg20, db20, auth20, lim20 = _build_stack(tmp_path / "c20", clock, config=cfg20)
+    with db20:
+        async with FyersDataClient(cfg20, auth20, lim20, sleep_fn=clock.backoff_sleep) as cli20:
+            pool20 = cli20.http_client._transport._pool  # type: ignore[attr-defined]
+            assert pool20._max_connections == 24
+            assert pool20._max_keepalive_connections == 24
+
+    # Decoupled concurrency (MAX_CONCURRENCY=10 with RATE_LIMIT_PER_SEC=4) enforces strict >= 250ms pacing
+    import tests.test_rate_limiter as rl_test_mod
+
+    rl_clock = rl_test_mod.FakeClock(datetime(2026, 12, 23, 0, 15, 0, tzinfo=IST_TZ))
+    cfg10 = _make_config(
+        tmp_path / "c10",
+        max_concurrency=10,
+        rate_limit_per_sec=4,
+        rate_limit_per_min=200,
+        use_http2=False,
+    )
+    db10 = StateDB(cfg10.db_path)
+    db10.init_schema()
+    auth10 = AuthManager(cfg10, cfg10.token_cache_path, now_fn=rl_clock.wall_time, sleep_fn=rl_clock.sleep)
+    auth10.set_manual_token("TOK_10_4")
+    lim10 = ThreeTierRateLimiter(
+        cfg10,
+        db10,
+        monotonic_fn=rl_clock.monotonic,
+        now_fn=rl_clock.wall_time,
+        sleep_fn=rl_clock.sleep,
+    )
+    dispatch_times: list[float] = []
+
+    with db10, respx.mock(assert_all_called=True) as mock10:
+        async def _record_dispatch(_req: httpx.Request) -> httpx.Response:
+            dispatch_times.append(rl_clock.monotonic())
+            return httpx.Response(
+                200,
+                json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-31"], "options": []}}},
+            )
+
+        mock10.get(URL_EXPIRY_DATES).mock(side_effect=_record_dispatch)
+        async with FyersDataClient(cfg10, auth10, lim10, sleep_fn=rl_clock.sleep) as cli10:
+            outcomes = await asyncio.gather(
+                *(cli10.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31") for _ in range(10))
+            )
+
+    assert all(r[0] == ErrorClass.SUCCESS for r in outcomes)
+    assert len(dispatch_times) == 10
+    gaps = [dispatch_times[i] - dispatch_times[i - 1] for i in range(1, len(dispatch_times))]
+    assert all(gap >= 0.25 - 1e-9 for gap in gaps)
+
+
+@pytest.mark.asyncio
+async def test_refcounted_client_rotation_lets_healthy_siblings_finish_cleanly(tmp_path: Path) -> None:
+    import tests.test_rate_limiter as rl_test_mod
+
+    clock = rl_test_mod.FakeClock(datetime(2026, 12, 23, 0, 15, 0, tzinfo=IST_TZ))
+    cfg = _make_config(tmp_path, max_concurrency=4, rate_limit_per_sec=9, rate_limit_per_min=400, use_http2=False)
+    cfg = cfg.__class__(**{**cfg.__dict__, "http_read_timeout_sec": 18.5})
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.wall_time, sleep_fn=clock.sleep)
+    auth.set_manual_token("DAILY_TOKEN_ABC")
+    limiter = ThreeTierRateLimiter(cfg, db, monotonic_fn=clock.monotonic, now_fn=clock.wall_time, sleep_fn=clock.sleep)
+
+    created: list[_TrackedClient] = []
+    b_entered = asyncio.Event()
+    release_b = asyncio.Event()
+    rot_seen = asyncio.Event()
+
+    class _TrackedClient(httpx.AsyncClient):
+        def __init__(self, idx: int) -> None:
+            super().__init__(http2=False, timeout=httpx.Timeout(connect=10.0, read=cfg.http_read_timeout_sec, write=10.0, pool=10.0))
+            self.idx = idx
+            self.closed_flag = False
+            self.calls = 0
+
+        async def aclose(self) -> None:
+            self.closed_flag = True
+            await super().aclose()
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:  # type: ignore[override]
+            self.calls += 1
+            sym = str((kwargs.get("params") or {}).get("symbol", ""))
+            if self.idx == 0 and sym == "NSE:NIFTY50-INDEX":
+                await b_entered.wait()
+                raise httpx.RemoteProtocolError("stale keepalive dropped")
+            if self.idx == 0 and sym == "NSE:BANKNIFTY-INDEX":
+                assert not self.closed_flag
+                b_entered.set()
+                await release_b.wait()
+                assert not self.closed_flag
+                return httpx.Response(200, json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-31"], "options": []}}})
+            rot_seen.set()
+            return httpx.Response(200, json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-29"], "options": []}}})
+
+    def _factory() -> httpx.AsyncClient:
+        cli = _TrackedClient(len(created))
+        created.append(cli)
+        return cli
+
+    with db:
+        async with FyersDataClient(
+            cfg,
+            auth,
+            limiter,
+            sleep_fn=clock.sleep,
+            jitter_fn=lambda lo, hi: 0.0,
+            client_factory=_factory,
+            rotation_cooldown_sec=0.0,
+        ) as client:
+            assert client.http_client.timeout.read == 18.5
+            task_a = asyncio.create_task(client.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31"))
+            task_b = asyncio.create_task(client.get_expiry_dates("NSE:BANKNIFTY-INDEX", "2026-12-01", "2026-12-31"))
+            await rot_seen.wait()
+            res_a = await task_a
+            assert res_a[0] == ErrorClass.SUCCESS and res_a[1] == ["2026-12-29"]
+            assert len(created) == 2
+            # Old client MUST remain open while healthy sibling B is still mid-request!
+            assert created[0].closed_flag is False
+
+            release_b.set()
+            res_b = await task_b
+            assert res_b[0] == ErrorClass.SUCCESS and res_b[1] == ["2026-12-31"]
+            assert created[0].closed_flag is True
+            assert created[1].closed_flag is False
+        assert created[1].closed_flag is True
+
+
+@pytest.mark.asyncio
+async def test_non_json_html_gateway_and_transport_retries_rate_limited(tmp_path: Path) -> None:
+    import tests.test_rate_limiter as rl_test_mod
+
+    clock = rl_test_mod.FakeClock(datetime(2026, 12, 23, 0, 20, 0, tzinfo=IST_TZ))
+    cfg = _make_config(tmp_path, max_concurrency=4, rate_limit_per_sec=4, rate_limit_per_min=100, use_http2=False)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.wall_time, sleep_fn=clock.sleep)
+    auth.set_manual_token("TOK_RETRY_PACED")
+    limiter = ThreeTierRateLimiter(
+        cfg, db, monotonic_fn=clock.monotonic, now_fn=clock.wall_time, sleep_fn=clock.sleep
+    )
+
+    with db, respx.mock(assert_all_called=True) as mock:
+        route = mock.get(URL_EXPIRED_CONTRACTS).mock(
+            side_effect=[
+                httpx.Response(502, text="<html><body>502 Bad Gateway</body></html>"),
+                httpx.Response(504, text="<html><body>504 Gateway Timeout</body></html>"),
+                httpx.Response(524, text="<html><body>524 A Timeout Occurred</body></html>"),
+                httpx.Response(200, text="<html><body>Gateway Login Required</body></html>"),
+                httpx.WriteTimeout("write stalled"),
+                httpx.PoolTimeout("pool busy"),
+                httpx.ReadError("reset by peer"),
+                httpx.Response(200, json={"s": "ok", "data": {"contracts": {"futures": ["NSE:NIFTY26DECFUT"], "options": []}}}),
+            ]
+        )
+        acquire_times: list[float] = []
+        orig_acquire = limiter.acquire
+
+        async def _spy_acquire() -> None:
+            await orig_acquire()
+            acquire_times.append(clock.monotonic())
+
+        limiter.acquire = _spy_acquire  # type: ignore[method-assign]
+
+        async with FyersDataClient(
+            cfg,
+            auth,
+            limiter,
+            max_retries=8,
+            sleep_fn=clock.sleep,
+            jitter_fn=lambda lo, hi: 0.0,
+        ) as client:
+            st, futs, _, _ = await client.get_expired_contracts("NSE:NIFTY50-INDEX", "2026-12-29")
+
+    assert st == ErrorClass.SUCCESS
+    assert futs == ["NSE:NIFTY26DECFUT"]
+    assert route.call_count == 8
+    assert len(acquire_times) == 8
+    assert all((acquire_times[i] - acquire_times[i - 1]) >= 0.25 - 1e-9 for i in range(1, len(acquire_times)))
+    # Upstream breaker reset cleanly on final valid response
+    assert client._consecutive_upstream_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_upstream_outage_circuit_breaker_escalation_half_open_and_interrupts(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import tests.test_rate_limiter as rl_test_mod
+
+    # 1. Splittable >14d ReadTimeout with max_read_timeout_retries=1 returns in 2 attempts and keeps breaker CLOSED
+    clock1 = rl_test_mod.FakeClock(datetime(2026, 12, 23, 0, 30, 0, tzinfo=IST_TZ))
+    cfg1 = _make_config(tmp_path / "b1", max_concurrency=6, rate_limit_per_sec=4, rate_limit_per_min=200)
+    db1 = StateDB(cfg1.db_path)
+    db1.init_schema()
+    auth1 = AuthManager(cfg1, cfg1.token_cache_path, now_fn=clock1.wall_time, sleep_fn=clock1.sleep)
+    auth1.set_manual_token("TOK_B1")
+    lim1 = ThreeTierRateLimiter(cfg1, db1, monotonic_fn=clock1.monotonic, now_fn=clock1.wall_time, sleep_fn=clock1.sleep)
+
+    with db1, respx.mock(assert_all_called=True) as mock1:
+        r1 = mock1.get(URL_EXPIRED_CANDLES).mock(side_effect=httpx.ReadTimeout("heavy 99d timeout"))
+        async with FyersDataClient(cfg1, auth1, lim1, max_retries=5, sleep_fn=clock1.sleep, jitter_fn=lambda a, b: 0.0) as cli1:
+            res_big = await cli1.get_expired_candles(
+                "NSE:NIFTY26NOV26000CE",
+                "2026-08-17",
+                "2026-11-23",
+                include_greeks=True,
+                resolution="1",
+                max_read_timeout_retries=1,
+            )
+    assert res_big.status == ErrorClass.TRANSIENT and res_big.is_timeout is True
+    assert r1.call_count == 2
+    assert cli1._consecutive_upstream_failures == 0
+    assert cli1._breaker_state == "CLOSED"
+
+    # 2. 3 distinct upstream failures trip [UPSTREAM_WAIT] (60 -> 180 -> 300s), single-flight probe + paced ramp
+    clock2 = rl_test_mod.FakeClock(datetime(2026, 12, 23, 0, 35, 0, tzinfo=IST_TZ))
+    cfg2 = _make_config(tmp_path / "b2", max_concurrency=6, rate_limit_per_sec=4, rate_limit_per_min=200)
+    db2 = StateDB(cfg2.db_path)
+    db2.init_schema()
+    auth2 = AuthManager(cfg2, cfg2.token_cache_path, now_fn=clock2.wall_time, sleep_fn=clock2.sleep)
+    auth2.set_manual_token("TOK_B2")
+    lim2 = ThreeTierRateLimiter(cfg2, db2, monotonic_fn=clock2.monotonic, now_fn=clock2.wall_time, sleep_fn=clock2.sleep)
+
+    # Probe attempts: call 1, 2 -> ConnectError; call 3 trips 60s; call 4 (half-open #1) fails -> 180s;
+    # call 5 (half-open #2) fails -> 300s; call 6+ (half-open #3 & siblings) succeed!
+    call_counter = 0
+    success_timestamps: list[float] = []
+
+    with db2, caplog.at_level(logging.INFO), respx.mock(assert_all_called=False) as mock2:
+        def _outage_seq(_req: httpx.Request) -> httpx.Response:
+            nonlocal call_counter
+            call_counter += 1
+            if call_counter <= 5:
+                raise httpx.ConnectError(f"upstream down #{call_counter}")
+            success_timestamps.append(clock2.monotonic())
+            return httpx.Response(200, json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-31"], "options": []}}})
+
+        mock2.get(URL_EXPIRY_DATES).mock(side_effect=_outage_seq)
+        async with FyersDataClient(cfg2, auth2, lim2, max_retries=0, sleep_fn=clock2.sleep) as cli2:
+            # Exhaust 2 distinct failures first -> breaker still CLOSED (returns TRANSIENT cleanly)
+            r_1 = await cli2.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31")
+            r_2 = await cli2.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31")
+            assert r_1[0] == ErrorClass.TRANSIENT and r_2[0] == ErrorClass.TRANSIENT
+            assert cli2._consecutive_upstream_failures == 2
+
+            # Now launch 5 concurrent calls: call #3 trips 60s -> half-open probe escalates 180s -> 300s -> recovers!
+            # Siblings wait quietly and all 5 succeed once probe recovers without marking anything FAILED.
+            t_start = clock2.monotonic()
+            results5 = await asyncio.gather(
+                *(cli2.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31") for _ in range(5))
+            )
+            elapsed_virtual = clock2.monotonic() - t_start
+
+    assert all(r[0] == ErrorClass.SUCCESS for r in results5)
+    assert elapsed_virtual >= 60.0 + 180.0 + 300.0 - 1e-6
+    assert cli2._breaker_state == "CLOSED" and cli2._consecutive_upstream_failures == 0
+    # Zero PAUSE file written and zero 429 strikes recorded
+    assert lim2.pause_file_reason() is None
+    assert lim2.daily_rate_limit_hits == 0
+    # Released siblings must still pass sequentially through ThreeTierRateLimiter (>= 250ms apart)
+    assert len(success_timestamps) == 5
+    assert all((success_timestamps[i] - success_timestamps[i - 1]) >= 0.25 - 1e-9 for i in range(1, 5))
+    wait_logs = [r.message for r in caplog.records if "[UPSTREAM_WAIT]" in r.message]
+    assert any("sleep=60s" in m for m in wait_logs)
+    assert any("sleep=180s" in m for m in wait_logs)
+    assert any("sleep=300s" in m for m in wait_logs)
+
+    # 3. Critical interrupt safety during [UPSTREAM_WAIT]: stop_event, PAUSE, market blackout, auth window
+    for mode in ("shutdown", "pause", "blackout", "auth_window"):
+        start_dt = {
+            "shutdown": datetime(2026, 12, 23, 0, 40, 0, tzinfo=IST_TZ),
+            "pause": datetime(2026, 12, 23, 0, 40, 0, tzinfo=IST_TZ),
+            "blackout": datetime(2026, 12, 23, 8, 50, 1, tzinfo=IST_TZ),
+            "auth_window": datetime(2026, 12, 23, 6, 29, 0, tzinfo=IST_TZ),
+        }[mode]
+        clk_m = rl_test_mod.FakeClock(start_dt)
+        cfg_m = _make_config(tmp_path / f"int_{mode}", max_concurrency=4, rate_limit_per_sec=4, rate_limit_per_min=200)
+        db_m = StateDB(cfg_m.db_path)
+        db_m.init_schema()
+        auth_m = AuthManager(cfg_m, cfg_m.token_cache_path, now_fn=clk_m.wall_time, sleep_fn=clk_m.sleep)
+        auth_m.set_manual_token("TOK_M")
+        lim_m = ThreeTierRateLimiter(cfg_m, db_m, monotonic_fn=clk_m.monotonic, now_fn=clk_m.wall_time, sleep_fn=clk_m.sleep)
+        stop_ev = asyncio.Event()
+
+        with db_m:
+            cli_m = FyersDataClient(
+                cfg_m,
+                auth_m,
+                lim_m,
+                stop_event=stop_ev,
+                ignore_market_hours=False,
+                sleep_fn=clk_m.sleep,
+            )
+            # Pre-put breaker OPEN for 300s
+            cli_m._breaker_state = "OPEN"
+            cli_m._breaker_cooldown_until = clk_m.monotonic() + 300.0
+            cli_m._consecutive_upstream_failures = 3
+
+            async def _trigger_interrupt() -> None:
+                if mode == "shutdown":
+                    stop_ev.set()
+                elif mode == "pause":
+                    lim_m.write_pause_file("Manual PAUSE during outage")
+
+            await _trigger_interrupt()
+            expected_exc = {
+                "shutdown": UpstreamShutdownError,
+                "pause": PipelinePausedError,
+                "blackout": UpstreamWindowYieldError,
+                "auth_window": UpstreamWindowYieldError,
+            }[mode]
+            with pytest.raises(expected_exc):
+                await cli_m.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31")
+            await cli_m.aclose()

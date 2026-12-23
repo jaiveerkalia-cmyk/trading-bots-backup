@@ -624,3 +624,103 @@ async def test_step4_token_consent_payload_without_url_lists_redacted_keys(
                 await auth_no_ac.refresh_access_token(client)
 
     assert "Url" in str(exc_no_ac.value)
+
+
+async def test_concurrent_single_flight_auth_failure_and_manual_recovery(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    cache_path = tmp_path / "token_cache.json"
+    today_ist = _ist_date_for(FIXED_TS_SAFE_WINDOW)
+    cache_path.write_text(
+        json.dumps({"access_token": "EXPIRED_TOK", "ist_date": today_ist}),
+        encoding="utf-8",
+    )
+    auth = AuthManager(config, cache_path, now_fn=lambda: FIXED_TS_SAFE_WINDOW)
+
+    with respx.mock(assert_all_called=True) as mock:
+        async def _slow_otp(_request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.02)
+            return httpx.Response(401, json={"s": "error", "code": -99, "message": "Invalid TOTP"})
+
+        otp_route = mock.post(URL_SEND_LOGIN_OTP).mock(side_effect=_slow_otp)
+        async with httpx.AsyncClient() as client:
+            outcomes = await asyncio.gather(
+                *(
+                    auth.refresh_access_token(client, failed_token="EXPIRED_TOK")
+                    for _ in range(6)
+                ),
+                return_exceptions=True,
+            )
+
+    assert all(isinstance(exc, AuthFatalError) for exc in outcomes)
+    # Strictly 1 auth login attempt across all 6 concurrent waiting workers.
+    assert otp_route.call_count == 1
+
+    # Calling refresh_access_token again while halted stays blocked until manual recovery / clear.
+    with respx.mock() as mock2:
+        async with httpx.AsyncClient() as client2:
+            with pytest.raises(AuthFatalError):
+                await auth.refresh_access_token(client2, failed_token="EXPIRED_TOK")
+        assert len(mock2.calls) == 0
+
+    # Sidecar set-token updates cache file -> running AuthManager detects mtime/token change & recovers.
+    import time as _t
+
+    _t.sleep(0.02)
+    cache_path.write_text(
+        json.dumps({"access_token": "RECOVERED_MANUAL_TOK", "ist_date": today_ist, "source": "manual"}),
+        encoding="utf-8",
+    )
+    auth.mark_proactive_refresh_done(today_ist)
+    with respx.mock() as mock3:
+        async with httpx.AsyncClient() as client3:
+            tok = await auth.refresh_access_token(client3, failed_token="EXPIRED_TOK")
+    assert tok == "RECOVERED_MANUAL_TOK"
+    assert len(mock3.calls) == 0
+    persisted = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert persisted["proactive_refresh_ist_date"] == today_ist
+
+
+async def test_post_midnight_totp_login_does_not_skip_0628_proactive_refresh(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    cache_path = tmp_path / "state" / "token_cache.json"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+
+    # Stale cache from 2026-12-22 (even if 2026-12-22 had proactive refresh done)
+    cache_path.write_text(
+        json.dumps(
+            {
+                "access_token": "YESTERDAY_22_TOK",
+                "ist_date": "2026-12-22",
+                "proactive_refresh_ist_date": "2026-12-22",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    clock = {"now": datetime(2026, 12, 23, 0, 1, 0, tzinfo=ist_tz).timestamp()}
+    auth = AuthManager(config, cache_path, now_fn=lambda: clock["now"])
+    assert auth.current_access_token is None
+
+    # 1. Login at 00:01 IST on 2026-12-23
+    with respx.mock(assert_all_called=True) as mock1:
+        _mock_success_flow(mock1, access_token="MIDNIGHT_0001_TOK")
+        async with httpx.AsyncClient() as client:
+            tok_midnight = await auth.refresh_access_token(client)
+
+    assert tok_midnight == "MIDNIGHT_0001_TOK"
+    # Critical check: post-midnight login MUST NOT prematurely set proactive_refresh_ist_date to 2026-12-23!
+    assert auth.proactive_refresh_ist_date != "2026-12-23"
+    persisted = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert persisted.get("proactive_refresh_ist_date") != "2026-12-23"
+
+    # 2. At 06:33 IST on 2026-12-23, passing failed_token forces fresh TOTP login for post-06:00 session
+    clock["now"] = datetime(2026, 12, 23, 6, 33, 5, tzinfo=ist_tz).timestamp()
+    with respx.mock(assert_all_called=True) as mock2:
+        _mock_success_flow(mock2, access_token="MORNING_0633_TOK")
+        async with httpx.AsyncClient() as client:
+            tok_morning = await auth.refresh_access_token(client, failed_token=tok_midnight)
+
+    assert tok_morning == "MORNING_0633_TOK"
+    auth.mark_proactive_refresh_done("2026-12-23")
+    assert auth.proactive_refresh_ist_date == "2026-12-23"

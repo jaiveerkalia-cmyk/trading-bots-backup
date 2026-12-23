@@ -15,8 +15,11 @@ from src.config import (
     AppConfig,
     PriorityTier,
     exchange_floor_date,
+    format_memory_usage,
+    get_container_memory_mb,
     load_config,
 )
+import src.config as config_mod
 from src.models import (
     AssetClass,
     ContractRecord,
@@ -54,6 +57,9 @@ ENV_KEYS_TO_CLEAR = (
     "PARQUET_ZSTD_LEVEL",
     "PARQUET_ROW_GROUP_SIZE",
     "USE_HTTP2",
+    "MAX_TIER",
+    "PROGRESS_LOG_INTERVAL_SEC",
+    "HTTP_READ_TIMEOUT_SEC",
 )
 
 
@@ -157,6 +163,7 @@ def test_load_config_defaults_blackout_and_no_auto_mkdir(tmp_path: Path, monkeyp
     assert cfg.parquet_zstd_level == 9
     assert cfg.parquet_row_group_size == 131_072
     assert cfg.use_http2 is True
+    assert cfg.http_read_timeout_sec == 45.0
 
     # ensure_dirs defaults to False so loading config never writes to SSHFS/disk automatically
     assert not cfg.data_root.exists()
@@ -197,6 +204,7 @@ def test_load_env_example_without_creating_dirs(monkeypatch: pytest.MonkeyPatch)
     assert cfg.app_type == "100"
     assert cfg.min_free_disk_gb == 15.0
     assert cfg.mcx_chunk_days == 45
+    assert cfg.http_read_timeout_sec == 45.0
 
 
 @pytest.mark.parametrize(
@@ -242,6 +250,8 @@ def test_invalid_app_id_rejected(
         ("RATE_LIMIT_PER_DAY", "495000", "495001"),
         ("RATE_LIMIT_PER_DAY", "1", "-5"),
         ("MIN_FREE_DISK_GB", "5.0", "4.99"),
+        ("HTTP_READ_TIMEOUT_SEC", "10.0", "9.99"),
+        ("HTTP_READ_TIMEOUT_SEC", "60", "0"),
     ],
 )
 def test_rate_limit_and_disk_safety_bounds(
@@ -276,3 +286,107 @@ def test_invalid_time_missing_file_and_env_override(tmp_path: Path, monkeypatch:
     cfg = load_config(valid_env)
     assert cfg.rate_limit_per_sec == 7
     assert cfg.use_http2 is False
+    assert cfg.max_tier == 5
+    assert cfg.progress_log_interval_sec == 60
+
+
+def test_max_tier_progress_interval_and_cgroup_memory_reader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_env(monkeypatch)
+    custom_env = _write_env_file(
+        tmp_path / "custom.env",
+        {"MAX_TIER": "1", "PROGRESS_LOG_INTERVAL_SEC": "0"},
+    )
+    cfg = load_config(custom_env)
+    assert cfg.max_tier == 1
+    assert cfg.progress_log_interval_sec == 0
+
+    for bad_key, bad_val in (("MAX_TIER", "0"), ("MAX_TIER", "6"), ("PROGRESS_LOG_INTERVAL_SEC", "-1")):
+        bad_env = _write_env_file(tmp_path / f"bad_{bad_key}_{bad_val}.env", {bad_key: bad_val})
+        with pytest.raises(ValueError):
+            load_config(bad_env)
+
+    # Simulate cgroup v2 current/max
+    cur_file = tmp_path / "memory.current"
+    max_file = tmp_path / "memory.max"
+    cur_file.write_text(str(150 * 1024 * 1024), encoding="utf-8")
+    max_file.write_text(str(300 * 1024 * 1024), encoding="utf-8")
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_CURRENT", cur_file)
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_MAX", max_file)
+
+    cur_mib, max_mib = get_container_memory_mb()
+    assert cur_mib == pytest.approx(150.0)
+    assert max_mib == pytest.approx(300.0)
+    assert format_memory_usage() == "150.0/300MiB"
+
+    # Simulate cgroup v1 fallback with unlimited Sentinel
+    v1_cur = tmp_path / "memory.usage_in_bytes"
+    v1_max = tmp_path / "memory.limit_in_bytes"
+    v1_cur.write_text(str(96 * 1024 * 1024), encoding="utf-8")
+    v1_max.write_text(str(1 << 60), encoding="utf-8")
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_CURRENT", tmp_path / "missing_v2_cur")
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_MAX", tmp_path / "missing_v2_max")
+    monkeypatch.setattr(config_mod, "_CGROUP_V1_USAGE", v1_cur)
+    monkeypatch.setattr(config_mod, "_CGROUP_V1_LIMIT", v1_max)
+
+    cur_v1, max_v1 = get_container_memory_mb()
+    assert cur_v1 == pytest.approx(96.0)
+    assert max_v1 is None
+    assert format_memory_usage() == "96.0MiB"
+
+
+def test_cgroup_working_set_memory_excludes_reclaimable_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. cgroup v2: working_set = max(0, memory.current - inactive_file)
+    v2_dir = tmp_path / "cg_v2"
+    v2_dir.mkdir()
+    mib = 1024 * 1024
+    v2_cur = v2_dir / "memory.current"
+    v2_max = v2_dir / "memory.max"
+    v2_stat = v2_dir / "memory.stat"
+    v2_cur.write_text(str(int(round(274.4 * mib))), encoding="utf-8")
+    v2_max.write_text(str(300 * mib), encoding="utf-8")
+    v2_stat.write_text(
+        f"anon {int(round(62.0 * mib))}\nfile {212 * mib}\ninactive_file {212 * mib}\nactive_file 0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_CURRENT", v2_cur)
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_MAX", v2_max)
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_STAT", v2_stat)
+
+    work_mib, limit_mib, cache_mib = config_mod.get_container_memory_breakdown_mb()
+    assert work_mib == pytest.approx(62.4, abs=0.05)
+    assert limit_mib == pytest.approx(300.0)
+    assert cache_mib == pytest.approx(212.0)
+    assert get_container_memory_mb() == pytest.approx((62.4, 300.0), abs=0.05)
+    assert format_memory_usage() == "62.4/300MiB(cache=212MiB)"
+
+    # Clamp cleanly to 0 if stat inactive_file temporarily exceeds memory.current
+    v2_cur.write_text(str(100 * mib), encoding="utf-8")
+    v2_stat.write_text(f"inactive_file {150 * mib}\n", encoding="utf-8")
+    assert get_container_memory_mb()[0] == 0.0
+    assert format_memory_usage() == "0.0/300MiB(cache=150MiB)"
+
+    # 2. cgroup v1 fallback: memory.usage_in_bytes - total_inactive_file
+    v1_dir = tmp_path / "cg_v1"
+    v1_dir.mkdir()
+    v1_cur = v1_dir / "memory.usage_in_bytes"
+    v1_max = v1_dir / "memory.limit_in_bytes"
+    v1_stat = v1_dir / "memory.stat"
+    v1_cur.write_text(str(180 * mib), encoding="utf-8")
+    v1_max.write_text(str(300 * mib), encoding="utf-8")
+    v1_stat.write_text(f"inactive_file {10 * mib}\ntotal_inactive_file {120 * mib}\n", encoding="utf-8")
+
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_CURRENT", tmp_path / "absent_v2_cur")
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_MAX", tmp_path / "absent_v2_max")
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_STAT", tmp_path / "absent_v2_stat")
+    monkeypatch.setattr(config_mod, "_CGROUP_V1_USAGE", v1_cur)
+    monkeypatch.setattr(config_mod, "_CGROUP_V1_LIMIT", v1_max)
+    monkeypatch.setattr(config_mod, "_CGROUP_V1_STAT", v1_stat)
+
+    assert get_container_memory_mb() == pytest.approx((60.0, 300.0))
+    assert format_memory_usage() == "60.0/300MiB(cache=120MiB)"

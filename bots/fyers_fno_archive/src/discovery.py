@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import gc
 import io
 import json
 import logging
@@ -16,7 +17,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 import httpx
 
@@ -28,6 +29,7 @@ from src.config import (
     AppConfig,
     PriorityTier,
     exchange_floor_date,
+    format_memory_usage,
 )
 from src.http_client import FyersDataClient
 from src.models import (
@@ -244,6 +246,25 @@ def resolve_mcx_front_month_futures(
     return _select_front_month_future(candidates, root_clean, now_epoch)
 
 
+_STREAM_CHUNK_BYTES = 65_536
+_STREAM_JSON_CHUNK_CHARS = 65_536
+_MAX_STREAM_JSON_ENTRY_CHARS = 16 * 1024 * 1024
+
+
+def _atomic_replace_file_with_retry(src_path: Path, target: Path, max_attempts: int = 5) -> None:
+    """Atomically swap an already-flushed temp file onto ``target`` with short retry."""
+    last_err: Optional[OSError] = None
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src_path, target)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.05 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+
+
 def _atomic_write_bytes_with_retry(target: Path, data: bytes, max_attempts: int = 5) -> None:
     """Write bytes to a sibling .tmp file, fsync, and atomically swap onto target."""
     target = Path(target)
@@ -254,26 +275,35 @@ def _atomic_write_bytes_with_retry(target: Path, data: bytes, max_attempts: int 
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        last_err: Optional[OSError] = None
-        for attempt in range(max_attempts):
-            try:
-                os.replace(tmp_path, target)
-                return
-            except PermissionError as exc:
-                last_err = exc
-                time.sleep(0.05 * (attempt + 1))
-        if last_err is not None:
-            raise last_err
+        _atomic_replace_file_with_retry(tmp_path, target, max_attempts=max_attempts)
     finally:
         tmp_path.unlink(missing_ok=True)
 
 
-def _check_runtime_guards(limiter: ThreeTierRateLimiter) -> None:
-    """Propagate PAUSE file and low-disk circuit breaker immediately."""
+def _check_runtime_guards(
+    limiter: ThreeTierRateLimiter,
+    *,
+    ignore_market_hours: bool = True,
+    check_window: bool = False,
+) -> None:
+    """Propagate PAUSE file, low-disk circuit breaker, and optional blackout/auth window."""
     reason = limiter.pause_file_reason()
     if reason is not None:
         raise PipelinePausedError(f"Pipeline paused: {reason}")
     limiter.check_disk_space()
+    if check_window and not ignore_market_hours:
+        if limiter.is_market_blackout_now():
+            raise DiscoveryWindowPausedError("blackout")
+        if limiter.is_auth_window_now():
+            raise DiscoveryWindowPausedError("auth_window")
+
+
+class DiscoveryWindowPausedError(RuntimeError):
+    """Raised during discovery when IST enters market-hours blackout or auth refresh window."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = str(kind)
+        super().__init__(f"Discovery yielded cleanly for IST {self.kind} window")
 
 
 def parse_contract_metadata(
@@ -350,6 +380,222 @@ def parse_contract_metadata(
     return OptionRight.UNK, -1.0, True
 
 
+def _iter_csv_records_streaming(
+    path: Path,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Stream headered or headerless FYERS symbol master CSV files line-by-line."""
+    with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        first_line = ""
+        for raw_line in fh:
+            if raw_line.strip():
+                first_line = raw_line
+                break
+        if not first_line:
+            raise ValueError(f"Empty symbol master CSV file: {path}")
+
+        header_fields = next(csv.reader([first_line]), [])
+        lower_fields = {str(name).strip().lower() for name in header_fields if name}
+        fh.seek(0)
+        non_empty_lines = (line for line in fh if line.strip())
+
+        if header_fields and (lower_fields & _KNOWN_MASTER_CSV_HEADERS):
+            reader = csv.DictReader(non_empty_lines)
+            for idx, row in enumerate(reader):
+                clean_row = {
+                    str(k).strip(): (v.strip() if isinstance(v, str) else v)
+                    for k, v in row.items()
+                    if k
+                }
+                key = str(
+                    clean_row.get("symTicker")
+                    or clean_row.get("exSymbol")
+                    or clean_row.get("ticker")
+                    or clean_row.get("symbol")
+                    or clean_row.get("SYMBOL")
+                    or idx
+                ).strip()
+                if key:
+                    yield key, clean_row
+            return
+
+        yielded = False
+        for row_vals in csv.reader(non_empty_lines):
+            if len(row_vals) < 14:
+                continue
+            ticker_val = row_vals[9].strip()
+            if ":" not in ticker_val:
+                continue
+            yielded = True
+            yield ticker_val, {
+                "fyToken": row_vals[0].strip(),
+                "symbolDesc": row_vals[1].strip(),
+                "exInstType": _parse_int_optional(row_vals[2]),
+                "expiryDate": row_vals[8].strip(),
+                "symTicker": ticker_val,
+                "exSymbol": row_vals[13].strip(),
+                "underSym": row_vals[13].strip(),
+                "strikePrice": row_vals[15].strip() if len(row_vals) > 15 else "",
+                "optType": row_vals[16].strip() if len(row_vals) > 16 else "",
+                "underFyTok": row_vals[17].strip() if len(row_vals) > 17 else "",
+            }
+        if not yielded:
+            raise ValueError("Unsupported symbol master payload format (expected JSON object, JSON list, or CSV)")
+
+
+def _iter_json_records_streaming(
+    path: Path,
+    *,
+    chunk_chars: int = _STREAM_JSON_CHUNK_CHARS,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Stream top-level JSON objects ({k: {...}}) or arrays ([{...}]) with bounded memory."""
+    step = max(8, int(chunk_chars))
+    decoder = json.JSONDecoder()
+
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+        buf = ""
+        eof = False
+
+        def _refill(keep_from: int) -> bool:
+            nonlocal buf, eof
+            tail = buf[keep_from:] if keep_from < len(buf) else ""
+            if eof:
+                buf = tail
+                return False
+            chunk = fh.read(step)
+            if not chunk:
+                eof = True
+                buf = tail
+                return False
+            buf = tail + chunk
+            return True
+
+        def _skip_ws(pos: int) -> int:
+            while True:
+                n = len(buf)
+                while pos < n and buf[pos].isspace():
+                    pos += 1
+                if pos < n:
+                    return pos
+                if not _refill(pos):
+                    return 0
+                pos = 0
+
+        def _decode_next(pos: int) -> tuple[Any, int]:
+            while True:
+                pos = _skip_ws(pos)
+                if pos >= len(buf):
+                    raise ValueError(f"Unexpected end of JSON symbol master in {path}")
+                try:
+                    val, end_pos = decoder.raw_decode(buf, pos)
+                    if not eof and end_pos >= len(buf) and not isinstance(val, (dict, list, str)):
+                        _refill(pos)
+                        pos = 0
+                        continue
+                    return val, end_pos
+                except json.JSONDecodeError as exc:
+                    if eof:
+                        raise ValueError(f"Malformed JSON in symbol master {path}: {exc}") from exc
+                    if (len(buf) - pos) > _MAX_STREAM_JSON_ENTRY_CHARS:
+                        raise ValueError(
+                            f"Single JSON entry in {path} exceeded {_MAX_STREAM_JSON_ENTRY_CHARS} chars"
+                        ) from exc
+                    if not _refill(pos):
+                        raise ValueError(f"Truncated JSON in symbol master {path}: {exc}") from exc
+                    pos = 0
+
+        pos = _skip_ws(0)
+        if pos >= len(buf):
+            raise ValueError(f"Empty JSON symbol master file: {path}")
+
+        root_char = buf[pos]
+        if root_char == "{":
+            pos += 1
+            while True:
+                pos = _skip_ws(pos)
+                if pos >= len(buf):
+                    raise ValueError(f"Unterminated JSON object in {path}")
+                if buf[pos] == "}":
+                    return
+                key, pos = _decode_next(pos)
+                if not isinstance(key, str):
+                    raise ValueError(f"Expected string key in JSON object {path}, got {type(key).__name__}")
+                pos = _skip_ws(pos)
+                if pos >= len(buf) or buf[pos] != ":":
+                    raise ValueError(f"Expected ':' after key in JSON object {path}")
+                pos += 1
+                val, pos = _decode_next(pos)
+                if isinstance(val, dict):
+                    yield key, val
+                pos = _skip_ws(pos)
+                if pos >= len(buf):
+                    raise ValueError(f"Unterminated JSON object in {path}")
+                sep = buf[pos]
+                if sep == ",":
+                    pos += 1
+                    continue
+                if sep == "}":
+                    return
+                raise ValueError(f"Expected ',' or '}}' in JSON object {path}, got {sep!r}")
+
+        if root_char == "[":
+            pos += 1
+            idx = 0
+            while True:
+                pos = _skip_ws(pos)
+                if pos >= len(buf):
+                    raise ValueError(f"Unterminated JSON array in {path}")
+                if buf[pos] == "]":
+                    return
+                item, pos = _decode_next(pos)
+                if isinstance(item, dict):
+                    key = str(
+                        item.get("symTicker")
+                        or item.get("exSymbol")
+                        or item.get("ticker")
+                        or item.get("symbol")
+                        or idx
+                    ).strip()
+                    if key:
+                        yield key, item
+                idx += 1
+                pos = _skip_ws(pos)
+                if pos >= len(buf):
+                    raise ValueError(f"Unterminated JSON array in {path}")
+                sep = buf[pos]
+                if sep == ",":
+                    pos += 1
+                    continue
+                if sep == "]":
+                    return
+                raise ValueError(f"Expected ',' or ']' in JSON array {path}, got {sep!r}")
+
+        raise ValueError(f"Unsupported JSON root token {root_char!r} in {path}")
+
+
+def _iter_master_records_streaming(
+    path: Path,
+    *,
+    json_chunk_chars: int = _STREAM_JSON_CHUNK_CHARS,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Stream normalized ``(key, record_dict)`` entries from a cached JSON or CSV file."""
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+        first_non_ws = ""
+        while True:
+            ch = fh.read(1)
+            if not ch:
+                break
+            if not ch.isspace():
+                first_non_ws = ch
+                break
+
+    if not first_non_ws:
+        raise ValueError(f"Empty symbol master file: {path}")
+    if first_non_ws in ("{", "["):
+        yield from _iter_json_records_streaming(path, chunk_chars=json_chunk_chars)
+        return
+    yield from _iter_csv_records_streaming(path)
+
+
 def _normalize_master_payload(raw: Any, raw_text: Optional[str] = None) -> dict[str, Any]:
     """Normalize JSON dict, JSON record list, or CSV text into a {ticker: record} mapping."""
     if isinstance(raw, dict):
@@ -420,6 +666,57 @@ def _normalize_master_payload(raw: Any, raw_text: Optional[str] = None) -> dict[
 normalize_symbol_master = _normalize_master_payload
 
 
+async def _stream_master_to_disk(
+    client: httpx.AsyncClient,
+    url: str,
+    cache_path: Path,
+) -> Path:
+    """Stream symbol master response bytes directly to disk in ``cache_path.parent``."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_name(f".{cache_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        async with client.stream("GET", url) as response:
+            response.raise_for_status()
+            with open(tmp_path, "wb") as fh:
+                async for chunk in response.aiter_bytes(_STREAM_CHUNK_BYTES):
+                    if chunk:
+                        fh.write(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+        _atomic_replace_file_with_retry(tmp_path, cache_path)
+        return cache_path
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+async def ensure_symbol_master_files(
+    client: httpx.AsyncClient,
+    cache_dir: Path,
+    force: bool = False,
+    *,
+    now_fn: Optional[Callable[[], datetime]] = None,
+    guard_fn: Optional[Callable[[], None]] = None,
+) -> dict[str, Path]:
+    """Stream and daily-cache all 5 FYERS symbol master files on disk without buffering RAM."""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    today_ist = (now_fn() if now_fn is not None else datetime.now(_IST)).astimezone(_IST).date()
+
+    paths: dict[str, Path] = {}
+    for master_name, url in SYMBOL_MASTER_URLS.items():
+        cache_path = cache_dir / f"{master_name}_sym_master.json"
+        if not force and cache_path.exists() and cache_path.stat().st_size > 0:
+            mtime_ist = datetime.fromtimestamp(cache_path.stat().st_mtime, tz=_IST).date()
+            if mtime_ist == today_ist:
+                paths[master_name] = cache_path
+                continue
+        if guard_fn is not None:
+            guard_fn()
+        await _stream_master_to_disk(client, url, cache_path)
+        paths[master_name] = cache_path
+    return paths
+
+
 async def download_symbol_masters(
     client: httpx.AsyncClient,
     cache_dir: Path,
@@ -428,37 +725,15 @@ async def download_symbol_masters(
     now_fn: Optional[Callable[[], datetime]] = None,
 ) -> dict[str, dict[str, Any]]:
     """Download and daily-cache all 5 FYERS symbol masters (NSE_FO/CM, BSE_FO/CM, MCX_COM)."""
-    cache_dir = Path(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    today_ist = (now_fn() if now_fn is not None else datetime.now(_IST)).astimezone(_IST).date()
-
+    paths = await ensure_symbol_master_files(client, cache_dir, force=force, now_fn=now_fn)
     masters: dict[str, dict[str, Any]] = {}
-    for master_name, url in SYMBOL_MASTER_URLS.items():
-        cache_path = cache_dir / f"{master_name}_sym_master.json"
-        if not force and cache_path.exists():
-            mtime_ist = datetime.fromtimestamp(cache_path.stat().st_mtime, tz=_IST).date()
-            if mtime_ist == today_ist:
-                try:
-                    cached = json.loads(cache_path.read_text(encoding="utf-8"))
-                    masters[master_name] = _normalize_master_payload(cached)
-                    continue
-                except (OSError, ValueError):
-                    logger.warning("Corrupt cached symbol master at %s; re-downloading.", cache_path)
-
-        response = await client.get(url)
-        response.raise_for_status()
-
-        parsed: dict[str, Any]
+    for master_name, cache_path in paths.items():
         try:
-            decoded = response.json()
-            parsed = _normalize_master_payload(decoded)
-        except ValueError:
-            parsed = _normalize_master_payload(None, response.text)
-
-        serialized = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        _atomic_write_bytes_with_retry(cache_path, serialized)
-        masters[master_name] = parsed
-
+            masters[master_name] = dict(_iter_master_records_streaming(cache_path))
+        except (OSError, ValueError):
+            logger.warning("Corrupt cached symbol master at %s; re-downloading.", cache_path)
+            await _stream_master_to_disk(client, SYMBOL_MASTER_URLS[master_name], cache_path)
+            masters[master_name] = dict(_iter_master_records_streaming(cache_path))
     return masters
 
 
@@ -573,63 +848,72 @@ def _extract_root_from_fo_record(
     return ""
 
 
-def _build_cm_index_lookup(cm_master: dict[str, Any]) -> dict[str, str]:
-    """Build {root_upper: exchange:...-INDEX} lookup from a CM symbol master."""
-    lookup: dict[str, str] = {}
-    for key, raw_rec in cm_master.items():
-        if not isinstance(raw_rec, dict):
+def _scan_cm_index_records(
+    records: Iterable[tuple[str, Mapping[str, Any]]],
+    *,
+    collect_eq_roots: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """Stream CM symbol master entries once to extract index lookup and optional EQ roots."""
+    eq_roots: list[str] = []
+    seen_eq: set[str] = set()
+    index_lookup: dict[str, str] = {}
+
+    for key, raw_rec in records:
+        if not isinstance(raw_rec, Mapping):
             continue
         ticker = str(raw_rec.get("symTicker") or raw_rec.get("exSymbol") or key).strip().upper()
         series = str(raw_rec.get("exSeries") or raw_rec.get("series") or "").strip().upper()
-        if not ticker.endswith("-INDEX") and series != "INDEX":
-            continue
-        body = ticker.split(":", 1)[1] if ":" in ticker else ticker
-        short = body[:-6] if body.endswith("-INDEX") else body
-        if short:
-            lookup.setdefault(short, ticker)
-        for field in ("exSymbol", "symbol", "exSymName"):
-            alt = str(raw_rec.get(field) or "").strip().upper()
-            if ":" in alt:
-                alt = alt.split(":", 1)[1]
-            if alt.endswith("-INDEX"):
-                alt = alt[:-6]
-            if alt:
-                lookup.setdefault(alt, ticker)
+
+        if ticker.endswith("-INDEX") or series == "INDEX":
+            body = ticker.split(":", 1)[1] if ":" in ticker else ticker
+            short = body[:-6] if body.endswith("-INDEX") else body
+            if short:
+                index_lookup.setdefault(short, ticker)
+            for field in ("exSymbol", "symbol", "exSymName"):
+                alt = str(raw_rec.get(field) or "").strip().upper()
+                if ":" in alt:
+                    alt = alt.split(":", 1)[1]
+                if alt.endswith("-INDEX"):
+                    alt = alt[:-6]
+                if alt:
+                    index_lookup.setdefault(alt, ticker)
+
+        if collect_eq_roots and series == "EQ":
+            eq_ticker = str(raw_rec.get("symTicker") or key).strip().upper()
+            root = ""
+            if eq_ticker:
+                body = eq_ticker.split(":", 1)[1] if ":" in eq_ticker else eq_ticker
+                if body.endswith("-EQ"):
+                    root = body[:-3].strip()
+            if not root:
+                alt = str(raw_rec.get("exSymbol") or raw_rec.get("symbol") or "").strip().upper()
+                if ":" in alt:
+                    alt = alt.split(":", 1)[1]
+                if alt.endswith("-EQ"):
+                    alt = alt[:-3].strip()
+                root = alt
+            if root and root not in seen_eq:
+                seen_eq.add(root)
+                eq_roots.append(root)
+
+    return eq_roots, index_lookup
+
+
+def _build_cm_index_lookup(cm_master: Mapping[str, Any]) -> dict[str, str]:
+    """Build {root_upper: exchange:...-INDEX} lookup from a CM symbol master."""
+    _, lookup = _scan_cm_index_records(cm_master.items(), collect_eq_roots=False)
     return lookup
 
 
-def _build_nse_cm_eq_roots(nse_cm_master: dict[str, Any]) -> list[str]:
+def _build_nse_cm_eq_roots(nse_cm_master: Mapping[str, Any]) -> list[str]:
     """Return all exSeries == 'EQ' stock roots from NSE_CM_sym_master."""
-    roots: list[str] = []
-    seen: set[str] = set()
-    for key, raw_rec in nse_cm_master.items():
-        if not isinstance(raw_rec, dict):
-            continue
-        series = str(raw_rec.get("exSeries") or raw_rec.get("series") or "").strip().upper()
-        if series != "EQ":
-            continue
-        ticker = str(raw_rec.get("symTicker") or key).strip().upper()
-        root = ""
-        if ticker:
-            body = ticker.split(":", 1)[1] if ":" in ticker else ticker
-            if body.endswith("-EQ"):
-                root = body[:-3].strip()
-        if not root:
-            alt = str(raw_rec.get("exSymbol") or raw_rec.get("symbol") or "").strip().upper()
-            if ":" in alt:
-                alt = alt.split(":", 1)[1]
-            if alt.endswith("-EQ"):
-                alt = alt[:-3].strip()
-            root = alt
-        if root and root not in seen:
-            seen.add(root)
-            roots.append(root)
+    roots, _ = _scan_cm_index_records(nse_cm_master.items(), collect_eq_roots=True)
     return roots
 
 
 def _classify_nse_fo_record(
     root: str,
-    rec: dict[str, Any],
+    rec: Mapping[str, Any],
     nse_cm_eq_set: set[str],
     nse_cm_index_map: dict[str, str],
 ) -> AssetClass:
@@ -663,24 +947,26 @@ def _classify_nse_fo_record(
     return AssetClass.STOCK
 
 
-def extract_seed_underlyings(
-    masters: dict[str, dict[str, Any]],
+def _build_seed_underlyings_from_iters(
+    iter_master: Callable[[str], Iterable[tuple[str, Mapping[str, Any]]]],
     bhavcopy_dir: Path,
     *,
     now_utc_epoch: Optional[int] = None,
 ) -> list[UnderlyingRecord]:
-    """Assemble priority-ordered, deduplicated underlyings across Tiers 1–5."""
-    nse_fo = masters.get("NSE_FO") or {}
-    nse_cm = masters.get("NSE_CM") or {}
-    bse_fo = masters.get("BSE_FO") or {}
-    bse_cm = masters.get("BSE_CM") or {}
-    mcx_com = masters.get("MCX_COM") or {}
+    """Assemble priority-ordered underlyings using single-pass per-master iterators."""
+    nse_cm_eq_roots, nse_cm_index_map = _scan_cm_index_records(
+        iter_master("NSE_CM"),
+        collect_eq_roots=True,
+    )
+    gc.collect()
 
-    nse_cm_eq_roots = _build_nse_cm_eq_roots(nse_cm)
+    _, bse_cm_index_map = _scan_cm_index_records(
+        iter_master("BSE_CM"),
+        collect_eq_roots=False,
+    )
+    gc.collect()
+
     nse_cm_eq_set = set(nse_cm_eq_roots)
-    nse_cm_index_map = _build_cm_index_lookup(nse_cm)
-    bse_cm_index_map = _build_cm_index_lookup(bse_cm)
-
     nse_known_roots = list(set(NSE_SEED_INDICES) | nse_cm_eq_set)
     bse_known_roots = list(BSE_SEED_INDICES)
     mcx_known_roots = list(MCX_SEED_COMMODITIES)
@@ -711,8 +997,8 @@ def extract_seed_underlyings(
 
     nse_active_stocks: list[str] = []
     seen_nse_active: set[str] = set()
-    for key, raw_rec in nse_fo.items():
-        if not isinstance(raw_rec, dict):
+    for key, raw_rec in iter_master("NSE_FO"):
+        if not isinstance(raw_rec, Mapping):
             continue
         root = _extract_root_from_fo_record(str(key), raw_rec, nse_known_roots)
         if not root:
@@ -734,6 +1020,7 @@ def extract_seed_underlyings(
         elif root not in seen_nse_active:
             seen_nse_active.add(root)
             nse_active_stocks.append(root)
+    gc.collect()
 
     # Tier 2: BSE Indices (fixed priority seeds + any discovered BSE_FO index)
     bse_claimed_indices: set[str] = set()
@@ -751,8 +1038,8 @@ def extract_seed_underlyings(
         )
         bse_claimed_indices.add(bse_root)
 
-    for key, raw_rec in bse_fo.items():
-        if not isinstance(raw_rec, dict):
+    for key, raw_rec in iter_master("BSE_FO"):
+        if not isinstance(raw_rec, Mapping):
             continue
         root = _extract_root_from_fo_record(str(key), raw_rec, bse_known_roots)
         if not root or root in bse_claimed_indices:
@@ -778,13 +1065,14 @@ def extract_seed_underlyings(
                 )
             )
             bse_claimed_indices.add(root)
+    gc.collect()
 
     # Tier 3: MCX Commodities (seeds + all roots discovered in MCX_COM_sym_master)
     now_epoch = int(time.time()) if now_utc_epoch is None else int(now_utc_epoch)
     mcx_roots: list[str] = list(MCX_SEED_COMMODITIES)
     seen_mcx: set[str] = set(MCX_SEED_COMMODITIES)
     mcx_futures_by_root: dict[str, list[_McxFutureCandidate]] = {}
-    for key, raw_rec in mcx_com.items():
+    for key, raw_rec in iter_master("MCX_COM"):
         if not isinstance(raw_rec, Mapping):
             continue
         root = _extract_root_from_fo_record(str(key), raw_rec, mcx_known_roots)
@@ -796,6 +1084,7 @@ def extract_seed_underlyings(
         cand = _parse_mcx_future_candidate(str(key), raw_rec)
         if cand is not None:
             mcx_futures_by_root.setdefault(root, []).append(cand)
+    gc.collect()
 
     for mcx_root in mcx_roots:
         front_month_symbol = _select_front_month_future(
@@ -862,6 +1151,64 @@ def extract_seed_underlyings(
     return sorted(records_by_api_symbol.values(), key=lambda r: (r.priority_tier, r.exchange.value, r.root_name))
 
 
+def extract_seed_underlyings(
+    masters: dict[str, dict[str, Any]],
+    bhavcopy_dir: Path,
+    *,
+    now_utc_epoch: Optional[int] = None,
+) -> list[UnderlyingRecord]:
+    """Assemble priority-ordered, deduplicated underlyings across Tiers 1–5."""
+    return _build_seed_underlyings_from_iters(
+        lambda name: (
+            (str(k), v)
+            for k, v in (masters.get(name) or {}).items()
+            if isinstance(v, Mapping)
+        ),
+        bhavcopy_dir,
+        now_utc_epoch=now_utc_epoch,
+    )
+
+
+async def extract_seed_underlyings_from_files(
+    client: httpx.AsyncClient,
+    master_paths: Mapping[str, Path],
+    bhavcopy_dir: Path,
+    *,
+    now_utc_epoch: Optional[int] = None,
+    guard_fn: Optional[Callable[[], None]] = None,
+) -> list[UnderlyingRecord]:
+    """Stream symbol master files one by one from disk, re-downloading if a cached file is corrupt."""
+    repaired_paths = dict(master_paths)
+
+    def _run_build() -> list[UnderlyingRecord]:
+        return _build_seed_underlyings_from_iters(
+            lambda name: _iter_master_records_streaming(repaired_paths[name]) if name in repaired_paths else (),
+            bhavcopy_dir,
+            now_utc_epoch=now_utc_epoch,
+        )
+
+    try:
+        return _run_build()
+    except PermissionError:
+        raise
+    except (OSError, ValueError):
+        for name in ("NSE_CM", "BSE_CM", "NSE_FO", "BSE_FO", "MCX_COM"):
+            path = repaired_paths.get(name)
+            if path is None:
+                continue
+            try:
+                for _ in _iter_master_records_streaming(path):
+                    pass
+            except PermissionError:
+                raise
+            except (OSError, ValueError):
+                logger.warning("Corrupt cached symbol master at %s; re-downloading.", path)
+                if guard_fn is not None:
+                    guard_fn()
+                await _stream_master_to_disk(client, SYMBOL_MASTER_URLS[name], path)
+        return _run_build()
+
+
 def _generate_expiry_scan_windows(start_date: date, end_date: date) -> list[tuple[date, date]]:
     """Generate inclusive <=365-day scan windows with 1-day overlap."""
     if start_date > end_date:
@@ -907,13 +1254,14 @@ async def discover_expiries_for_underlying(
     up_to_date: date,
     *,
     from_date: Optional[date] = None,
+    ignore_market_hours: bool = False,
 ) -> int:
     """Query FYERS expiry-dates in 365-day overlapping chunks and upsert strictly expired dates."""
     if underlying.underlying_id is None:
         raise ValueError(f"Underlying {underlying.api_symbol!r} must be persisted in StateDB before scanning expiries.")
 
     limiter = client._limiter
-    _check_runtime_guards(limiter)
+    _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=True)
 
     today_ist = limiter.now_ist().date()
     max_expired_date = min(up_to_date, today_ist - timedelta(days=1))
@@ -929,7 +1277,7 @@ async def discover_expiries_for_underlying(
     had_incomplete_error = False
 
     for w_start, w_end in windows:
-        _check_runtime_guards(limiter)
+        _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=True)
         status, fut_dates, opt_dates, msg = await client.get_expiry_dates(
             underlying.api_symbol,
             w_start.isoformat(),
@@ -984,13 +1332,15 @@ async def enumerate_contracts_for_pending_expiries(
     db: StateDB,
     tier: Optional[int] = None,
     concurrency: int = 8,
+    *,
+    ignore_market_hours: bool = False,
 ) -> dict[str, int]:
     """Fetch 100% of futures and option contracts for pending expiries needing contract enumeration."""
     if concurrency < 1:
         raise ValueError(f"concurrency must be >= 1, got {concurrency}")
 
     limiter = client._limiter
-    _check_runtime_guards(limiter)
+    _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=True)
 
     pending_expiries = db.get_expiries_needing_contracts(tier=tier)
     stats = {
@@ -1013,6 +1363,8 @@ async def enumerate_contracts_for_pending_expiries(
     sem = asyncio.Semaphore(concurrency)
     mcx_cap = max(1, min(concurrency, client._config.mcx_max_concurrency))
     mcx_sem = asyncio.Semaphore(mcx_cap)
+    total_expiries = len(pending_expiries)
+    live_counts = {"done": 0, "empty": 0, "failed": 0, "contracts": 0}
 
     async def _enumerate_one(exp: Any) -> tuple[str, int]:
         if exp.expiry_id is None:
@@ -1020,11 +1372,12 @@ async def enumerate_contracts_for_pending_expiries(
         u = underlying_cache[exp.underlying_id]
 
         async def _call_and_persist() -> tuple[str, int]:
-            _check_runtime_guards(limiter)
+            _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=True)
             status, fut_syms, opt_syms, msg = await client.get_expired_contracts(u.api_symbol, exp.expiry_date)
             if status == ErrorClass.NO_DATA:
                 db.mark_expiry_contracts_fetched(exp.expiry_id, [])
                 db.mark_expiry_empty(exp.expiry_id)
+                live_counts["empty"] += 1
                 return "empty", 0
             if status != ErrorClass.SUCCESS:
                 logger.warning(
@@ -1034,6 +1387,7 @@ async def enumerate_contracts_for_pending_expiries(
                     exp.expiry_date,
                     msg,
                 )
+                live_counts["failed"] += 1
                 return "failed", 0
 
             records: list[ContractRecord] = []
@@ -1083,9 +1437,12 @@ async def enumerate_contracts_for_pending_expiries(
             if not records:
                 db.mark_expiry_contracts_fetched(exp.expiry_id, [])
                 db.mark_expiry_empty(exp.expiry_id)
+                live_counts["empty"] += 1
                 return "empty", 0
 
             inserted = db.mark_expiry_contracts_fetched(exp.expiry_id, records)
+            live_counts["done"] += 1
+            live_counts["contracts"] += inserted
             return "ok", inserted
 
         async with sem:
@@ -1094,6 +1451,44 @@ async def enumerate_contracts_for_pending_expiries(
                     return await _call_and_persist()
             return await _call_and_persist()
 
+    heartbeat_stop = asyncio.Event()
+    log_interval = int(client._config.progress_log_interval_sec)
+
+    async def _discover_contracts_heartbeat() -> None:
+        if log_interval <= 0:
+            return
+        tier_label = str(tier) if tier is not None else "all"
+        while not heartbeat_stop.is_set():
+            try:
+                await asyncio.wait_for(heartbeat_stop.wait(), timeout=float(log_interval))
+                return
+            except asyncio.TimeoutError:
+                pass
+            scanned = live_counts["done"] + live_counts["empty"] + live_counts["failed"]
+            rem = max(0, total_expiries - scanned)
+            rstats = limiter.get_rate_stats()
+            logger.info(
+                "[DISCOVER] phase=contracts tier=%s expiries=%d/%d remaining=%d empty=%d failed=%d "
+                "contracts=%d req/s=%.2f req/min=%d day=%d/%d hits_429=%d/%d mem=%s",
+                tier_label,
+                scanned,
+                total_expiries,
+                rem,
+                live_counts["empty"],
+                live_counts["failed"],
+                live_counts["contracts"],
+                rstats["req_per_sec"],
+                rstats["req_per_min"],
+                rstats["daily_used"],
+                rstats["daily_cap"],
+                rstats["hits_429"],
+                rstats["max_hits"],
+                format_memory_usage(),
+            )
+
+    hb_task: Optional[asyncio.Task[None]] = (
+        asyncio.create_task(_discover_contracts_heartbeat()) if log_interval > 0 else None
+    )
     tasks = [asyncio.create_task(_enumerate_one(exp)) for exp in pending_expiries]
     try:
         outcomes = await asyncio.gather(*tasks)
@@ -1103,6 +1498,11 @@ async def enumerate_contracts_for_pending_expiries(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+    finally:
+        heartbeat_stop.set()
+        if hb_task is not None:
+            hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
 
     for outcome, inserted_cnt in outcomes:
         if outcome == "empty":
@@ -1123,10 +1523,11 @@ async def run_discovery_pipeline(
     tiers: Optional[Sequence[int]] = None,
     include_cm_probe: bool = True,
     incremental: bool = False,
+    ignore_market_hours: bool = False,
 ) -> dict[str, int]:
     """Run full/incremental discovery across requested priority tiers."""
     limiter = client._limiter
-    _check_runtime_guards(limiter)
+    _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=True)
 
     valid_tier_values = {int(t) for t in PriorityTier}
     if tiers is None:
@@ -1137,9 +1538,23 @@ async def run_discovery_pipeline(
         if invalid:
             raise ValueError(f"Invalid priority tier(s): {invalid}; valid range is 1..5")
 
-    masters = await download_symbol_masters(client.http_client, config.sym_masters_dir, force=False)
+    def _disk_and_pause_guard() -> None:
+        _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=False)
+
+    master_paths = await ensure_symbol_master_files(
+        client.http_client,
+        config.sym_masters_dir,
+        force=False,
+        guard_fn=_disk_and_pause_guard,
+    )
     now_utc_epoch = int(limiter.now_ist().timestamp())
-    seeded = extract_seed_underlyings(masters, config.bhavcopy_seeds_dir, now_utc_epoch=now_utc_epoch)
+    seeded = await extract_seed_underlyings_from_files(
+        client.http_client,
+        master_paths,
+        config.bhavcopy_seeds_dir,
+        now_utc_epoch=now_utc_epoch,
+        guard_fn=_disk_and_pause_guard,
+    )
 
     target_tier_set = set(target_tiers)
     filtered_seeds = [
@@ -1154,11 +1569,25 @@ async def run_discovery_pipeline(
 
     underlyings_scanned = 0
     expiries_upserted = 0
+    expiries_processed = 0
+    expiries_empty = 0
+    expiries_failed = 0
+    contracts_inserted = 0
+
+    log_interval = int(config.progress_log_interval_sec)
+    last_exp_log_mono = limiter._monotonic()
+
+    # Complete expiry-date discovery + contract enumeration tier by tier cleanly.
     for tier_val in target_tiers:
-        tier_underlyings = db.get_underlyings_for_expiry_scan(tier=tier_val, include_no_fo=False)
+        tier_underlyings = [
+            u
+            for u in db.get_underlyings_for_expiry_scan(tier=tier_val, include_no_fo=False)
+            if include_cm_probe or not (u.source == "CM_PROBE" and u.has_fo_history is None)
+        ]
+        total_u = len(tier_underlyings)
+        tier_scanned = 0
+
         for u in tier_underlyings:
-            if not include_cm_probe and u.source == "CM_PROBE" and u.has_fo_history is None:
-                continue
             from_date: Optional[date] = None
             if incremental and u.last_expiry_scan:
                 try:
@@ -1176,16 +1605,33 @@ async def run_discovery_pipeline(
                 u,
                 yesterday_ist,
                 from_date=from_date,
+                ignore_market_hours=ignore_market_hours,
             )
             underlyings_scanned += 1
+            tier_scanned += 1
             expiries_upserted += upserted
 
-    expiries_processed = 0
-    expiries_empty = 0
-    expiries_failed = 0
-    contracts_inserted = 0
+            now_mono = limiter._monotonic()
+            if log_interval > 0 and (now_mono - last_exp_log_mono) >= float(log_interval):
+                last_exp_log_mono = now_mono
+                rstats = limiter.get_rate_stats()
+                logger.info(
+                    "[DISCOVER] phase=expiries tier=%d underlyings=%d/%d remaining=%d "
+                    "expiries_upserted=%d req/s=%.2f req/min=%d day=%d/%d hits_429=%d/%d mem=%s",
+                    tier_val,
+                    tier_scanned,
+                    total_u,
+                    max(0, total_u - tier_scanned),
+                    expiries_upserted,
+                    rstats["req_per_sec"],
+                    rstats["req_per_min"],
+                    rstats["daily_used"],
+                    rstats["daily_cap"],
+                    rstats["hits_429"],
+                    rstats["max_hits"],
+                    format_memory_usage(),
+                )
 
-    for tier_val in target_tiers:
         tier_conc = (
             config.mcx_max_concurrency
             if tier_val == int(PriorityTier.MCX_COMMODITY)
@@ -1196,6 +1642,7 @@ async def run_discovery_pipeline(
             db,
             tier=tier_val,
             concurrency=tier_conc,
+            ignore_market_hours=ignore_market_hours,
         )
         expiries_processed += c_stats["expiries_processed"]
         expiries_empty += c_stats["expiries_empty"]

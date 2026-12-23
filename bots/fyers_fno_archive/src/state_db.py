@@ -108,6 +108,13 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at         TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS pipeline_meta (
+        meta_key           TEXT PRIMARY KEY,
+        meta_value         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_expiries_status ON expiries(status, expiry_date)",
     "CREATE INDEX IF NOT EXISTS idx_contracts_expiry_status ON contracts(expiry_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_underlyings_tier ON underlyings(priority_tier, has_fo_history)",
@@ -843,6 +850,93 @@ class StateDB:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [_row_to_expiry(row) for row in rows]
+
+    def get_meta(self, meta_key: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT meta_value FROM pipeline_meta WHERE meta_key = ?",
+                (str(meta_key),),
+            ).fetchone()
+            return str(row["meta_value"]) if row is not None else None
+
+    def set_meta(self, meta_key: str, meta_value: str) -> None:
+        now_iso = _utc_now_iso()
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO pipeline_meta (meta_key, meta_value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(meta_key) DO UPDATE SET
+                        meta_value = excluded.meta_value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(meta_key), str(meta_value), now_iso),
+                )
+
+    def get_tier_expiry_progress(self, tier: Optional[int] = None) -> tuple[int, int]:
+        """Return ``(completed_expiries, total_expiries)`` for ``tier`` (or all tiers)."""
+        params: list[Any] = []
+        tier_clause = ""
+        if tier is not None:
+            tier_clause = "WHERE u.priority_tier = ?"
+            params.append(int(tier))
+        sql = f"""
+            SELECT
+                SUM(CASE WHEN e.status IN ('FINALIZED', 'OFFLOADED', 'EMPTY') THEN 1 ELSE 0 END) AS done_cnt,
+                COUNT(*) AS total_cnt
+            FROM expiries e
+            JOIN underlyings u ON e.underlying_id = u.underlying_id
+            {tier_clause}
+        """
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            if row is None:
+                return 0, 0
+            return int(row["done_cnt"] or 0), int(row["total_cnt"] or 0)
+
+    def has_pending_work(self, max_tier: int = 5) -> bool:
+        """Return True if any expiry up to ``max_tier`` awaits contract discovery or download."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1
+                FROM expiries e
+                JOIN underlyings u ON e.underlying_id = u.underlying_id
+                WHERE u.priority_tier <= ?
+                  AND (
+                      (e.status = ? AND e.contracts_fetched = 1)
+                      OR (e.contracts_fetched = 0 AND e.status NOT IN (?, ?, ?))
+                  )
+                LIMIT 1
+                """,
+                (
+                    int(max_tier),
+                    ExpiryStatus.PENDING.value,
+                    ExpiryStatus.FINALIZED.value,
+                    ExpiryStatus.OFFLOADED.value,
+                    ExpiryStatus.EMPTY.value,
+                ),
+            ).fetchone()
+            return row is not None
+
+    def get_expiries_by_ids(self, expiry_ids: Sequence[int]) -> dict[int, ExpiryStatus]:
+        """Return mapping of existing ``expiry_id`` -> ``ExpiryStatus``."""
+        clean_ids = sorted({int(eid) for eid in expiry_ids})
+        if not clean_ids:
+            return {}
+        out: dict[int, ExpiryStatus] = {}
+        with self._lock:
+            for start in range(0, len(clean_ids), 500):
+                chunk = clean_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT expiry_id, status FROM expiries WHERE expiry_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    out[int(row["expiry_id"])] = ExpiryStatus(row["status"])
+        return out
 
     def close(self) -> None:
         with self._lock:

@@ -136,6 +136,10 @@ class AuthManager:
         self._lock = asyncio.Lock()
         self._access_token: Optional[str] = None
         self._token_ist_date: Optional[str] = None
+        self._token_generation: int = 0
+        self._fatal_error: Optional[AuthFatalError] = None
+        self._cache_mtime_ns: Optional[int] = None
+        self._proactive_refresh_ist_date: Optional[str] = None
         self._load_cached_token()
 
     def __repr__(self) -> str:
@@ -174,6 +178,74 @@ class AuthManager:
             and self._token_ist_date == self._current_ist_date()
         )
 
+    @property
+    def current_access_token(self) -> Optional[str]:
+        return self._access_token
+
+    @property
+    def token_generation(self) -> int:
+        return self._token_generation
+
+    @property
+    def proactive_refresh_ist_date(self) -> Optional[str]:
+        return self._proactive_refresh_ist_date
+
+    def clear_fatal_error(self) -> None:
+        """Clear latched single-flight fatal error after manual pause recovery."""
+        self._fatal_error = None
+
+    def mark_proactive_refresh_done(self, ist_date: str) -> None:
+        """Record proactive 06:28-06:33 IST refresh date in memory and token cache."""
+        clean_date = str(ist_date).strip()
+        if not clean_date:
+            return
+        self._maybe_reload_external_cache()
+        self._proactive_refresh_ist_date = clean_date
+        if self._fatal_error is None and self._access_token and self._token_ist_date:
+            try:
+                self._persist_token_cache(
+                    self._access_token,
+                    self._token_ist_date,
+                    source="proactive_totp",
+                    proactive_refresh_ist_date=clean_date,
+                )
+            except OSError as exc:
+                logger.warning("Failed updating proactive_refresh_ist_date in token cache: %s", exc)
+
+    def _stat_cache_mtime_ns(self) -> Optional[int]:
+        try:
+            return self._cache_path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _maybe_reload_external_cache(self) -> None:
+        """Reload externally updated token_cache.json (e.g. sidecar `set-token`) if changed."""
+        if not self._cache_path.is_file():
+            return
+        mtime_ns = self._stat_cache_mtime_ns()
+        if self._fatal_error is None and (mtime_ns is None or mtime_ns == self._cache_mtime_ns):
+            return
+        try:
+            payload = json.loads(self._cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        token = payload.get("access_token")
+        ist_date = payload.get("ist_date")
+        if not isinstance(token, str) or not token.strip():
+            return
+        self._cache_mtime_ns = mtime_ns
+        if ist_date == self._current_ist_date() and token.strip() != self._access_token:
+            self._access_token = token.strip()
+            self._token_ist_date = ist_date
+            self._token_generation += 1
+            self._fatal_error = None
+            raw_proactive = payload.get("proactive_refresh_ist_date")
+            if isinstance(raw_proactive, str) and raw_proactive.strip():
+                self._proactive_refresh_ist_date = raw_proactive.strip()
+            logger.info("Reloaded updated FYERS daily access token from %s.", self._cache_path)
+
     def _load_cached_token(self) -> None:
         if not self._cache_path.exists():
             return
@@ -188,6 +260,11 @@ class AuthManager:
             logger.warning("Ignoring malformed token cache payload at %s", self._cache_path)
             return
 
+        self._cache_mtime_ns = self._stat_cache_mtime_ns()
+        raw_proactive = payload.get("proactive_refresh_ist_date")
+        if isinstance(raw_proactive, str) and raw_proactive.strip():
+            self._proactive_refresh_ist_date = raw_proactive.strip()
+
         token = payload.get("access_token")
         ist_date = payload.get("ist_date")
         if not isinstance(token, str) or not token.strip():
@@ -200,17 +277,31 @@ class AuthManager:
 
         self._access_token = token.strip()
         self._token_ist_date = ist_date
+        self._token_generation += 1
         logger.info("Loaded cached FYERS daily access token for IST date %s.", ist_date)
 
-    def _persist_token_cache(self, access_token: str, ist_date: str, source: str) -> None:
+    def _persist_token_cache(
+        self,
+        access_token: str,
+        ist_date: str,
+        source: str,
+        proactive_refresh_ist_date: Optional[str] = None,
+    ) -> None:
         self._cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self._cache_path.with_name(f".{self._cache_path.name}.{os.getpid()}.tmp")
-        payload = {
+        effective_proactive = (
+            proactive_refresh_ist_date
+            if proactive_refresh_ist_date is not None
+            else self._proactive_refresh_ist_date
+        )
+        payload: dict[str, Any] = {
             "access_token": access_token,
             "ist_date": ist_date,
             "updated_at_utc": datetime.now(timezone.utc).isoformat(),
             "source": source,
         }
+        if effective_proactive:
+            payload["proactive_refresh_ist_date"] = effective_proactive
         try:
             with open(tmp_path, "w", encoding="utf-8") as handle:
                 handle.write(json.dumps(payload, indent=2))
@@ -225,6 +316,7 @@ class AuthManager:
                 os.chmod(self._cache_path, 0o600)
             except OSError:
                 pass
+            self._cache_mtime_ns = self._stat_cache_mtime_ns()
         except BaseException:
             try:
                 if tmp_path.exists():
@@ -251,6 +343,8 @@ class AuthManager:
         self._persist_token_cache(token, ist_date, source="manual")
         self._access_token = token
         self._token_ist_date = ist_date
+        self._token_generation += 1
+        self._fatal_error = None
         logger.info("Manual FYERS access token stored for IST date %s.", ist_date)
 
     async def _post_json(
@@ -438,9 +532,20 @@ class AuthManager:
         failed_token: Optional[str] = None,
     ) -> str:
         """Return today's valid access token or run a single-flight TOTP refresh."""
+        entry_generation = self._token_generation
         async with self._lock:
+            self._maybe_reload_external_cache()
+            if self._fatal_error is not None:
+                logger.error(
+                    "FYERS authentication already halted in current failure window (zero duplicate logins): %s",
+                    self._fatal_error,
+                )
+                raise self._fatal_error
+
             if self._is_token_valid_for_today() and (
-                failed_token is None or self._access_token != failed_token
+                failed_token is None
+                or self._access_token != failed_token
+                or self._token_generation != entry_generation
             ):
                 logger.debug("Reusing valid FYERS daily access token without re-authenticating.")
                 assert self._access_token is not None
@@ -449,11 +554,14 @@ class AuthManager:
             try:
                 access_token, ist_date = await self._execute_totp_login(client)
             except AuthFatalError as exc:
+                self._fatal_error = exc
                 logger.error("FYERS authentication failed (anti-lockout stop): %s", exc)
                 raise
 
             self._persist_token_cache(access_token, ist_date, source="totp")
             self._access_token = access_token
             self._token_ist_date = ist_date
+            self._token_generation += 1
+            self._fatal_error = None
             logger.info("FYERS daily access token refreshed and persisted for IST date %s.", ist_date)
             return access_token

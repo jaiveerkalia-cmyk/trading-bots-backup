@@ -701,3 +701,81 @@ def test_staging_preserved_when_sqlite_finalize_commit_fails(tmp_path: Path, mon
         assert db.get_expiry_by_id(expiry.expiry_id).status != ExpiryStatus.FINALIZED
     finally:
         db.close()
+
+
+def test_streaming_compaction_bounded_row_group_memory_on_large_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even with 40k rows and oversized shards > row_group_size, concat never buffers > 1 row group."""
+    cfg = _make_config(tmp_path)
+    cfg = cfg.__class__(**{**cfg.__dict__, "parquet_row_group_size": 2048})
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    try:
+        underlying, expiry = _seed_underlying_and_expiry(db, expiry_date="2026-11-23")
+        assert expiry.expiry_id is not None
+
+        # Mix one huge 7,500-row shard (> 3.6x row_group_size) + 49 x 700-row shards = 41,800 rows
+        specs = [("NSE:NIFTY26NOVFUT", InstrumentType.FUT, OptionRight.XX, 0.0, 7500)]
+        for idx in range(49):
+            specs.append((f"NSE:NIFTY26NOV{24000 + idx * 50}CE", InstrumentType.OPT, OptionRight.CE, float(24000 + idx * 50), 700))
+
+        db.mark_expiry_contracts_fetched(
+            expiry.expiry_id,
+            [_make_contract(expiry.expiry_id, s, it, r, k) for s, it, r, k, _ in specs],
+        )
+        contracts = {
+            c.contract_symbol: c
+            for c in db.get_contracts_for_expiry(expiry.expiry_id, [ContractStatus.PENDING])
+        }
+        sdir = expiry_staging_dir(cfg.staging_dir, expiry.expiry_id)
+        base_ts = int(datetime(2026, 11, 1, 9, 15, tzinfo=_IST).timestamp())
+        expected_rows = 0
+        for sym, inst, _, _, n_bars in specs:
+            rec = contracts[sym]
+            assert rec.contract_id is not None
+            bars = [
+                (
+                    base_ts + i * 60,
+                    100.0 + (i % 50),
+                    101.0 + (i % 50),
+                    99.0 + (i % 50),
+                    100.5 + (i % 50),
+                    100 + i,
+                    10000 + i,
+                    0.15 if inst == InstrumentType.OPT else None,
+                    0.5 if inst == InstrumentType.OPT else None,
+                    0.01 if inst == InstrumentType.OPT else None,
+                    -5.0 if inst == InstrumentType.OPT else None,
+                    4.0 if inst == InstrumentType.OPT else None,
+                )
+                for i in range(n_bars)
+            ]
+            _, cnt, mn, mx = write_contract_staging_shard(sdir, rec, bars)
+            db.update_contract_status(
+                rec.contract_id, ContractStatus.DONE, row_count=cnt, min_ts=mn, max_ts=mx, chunks_fetched=1
+            )
+            expected_rows += cnt
+
+        max_concat_rows = 0
+        orig_concat = pa.concat_tables
+
+        def _spy_concat(tables: list[pa.Table], *args, **kwargs) -> pa.Table:
+            nonlocal max_concat_rows
+            total = sum(int(t.num_rows) for t in tables)
+            max_concat_rows = max(max_concat_rows, total)
+            return orig_concat(tables, *args, **kwargs)
+
+        monkeypatch.setattr(pa, "concat_tables", _spy_concat)
+        assert finalize_expiry(db, cfg, underlying, expiry) is True
+
+        # Concatenations MUST stay strictly bounded at <= row_group_size (2048) regardless of expiry size
+        assert max_concat_rows <= 2048
+        fin = db.get_expiry_by_id(expiry.expiry_id)
+        assert fin is not None and fin.status == ExpiryStatus.FINALIZED
+        assert fin.total_rows == expected_rows
+        assert db.verify_expiry_row_parity(expiry.expiry_id) is True
+        assert not sdir.exists()
+    finally:
+        db.close()

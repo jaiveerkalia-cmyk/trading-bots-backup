@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import gc
 import hashlib
 import logging
 import math
@@ -20,7 +21,7 @@ import pyarrow.feather as feather
 import pyarrow.parquet as pq
 
 from src.config import AppConfig
-from src.models import ContractRecord, ContractStatus, ExpiryRecord, UnderlyingRecord
+from src.models import ContractRecord, ContractStatus, ExpiryRecord, ExpiryStatus, UnderlyingRecord
 from src.state_db import StateDB
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,54 @@ def sweep_orphan_tmp_files(parquet_root: Path, staging_root: Path) -> int:
             if candidate.is_file():
                 candidate.unlink(missing_ok=True)
                 removed += 1
+    return removed
+
+
+def cleanup_stale_staging_dirs(db: StateDB, staging_root: Path) -> int:
+    """Remove abandoned/completed staging directories while preserving DONE shards for PENDING/FAILED expiries."""
+    sroot = Path(staging_root)
+    if not sroot.exists() or not sroot.is_dir():
+        return 0
+
+    candidates: dict[int, Path] = {}
+    removed = 0
+    for child in list(sroot.iterdir()):
+        if not child.is_dir():
+            continue
+        if child.name.startswith("expiry_"):
+            try:
+                eid = int(child.name.split("_", 1)[1])
+            except ValueError:
+                continue
+            candidates[eid] = child
+        elif child.name.startswith(("_bench_tmp", "tmp")):
+            shutil.rmtree(child, ignore_errors=True)
+            removed += 1
+
+    if not candidates:
+        return removed
+
+    status_map = db.get_expiries_by_ids(list(candidates.keys()))
+    for eid, cdir in candidates.items():
+        st = status_map.get(eid)
+        if st is None or st in (ExpiryStatus.FINALIZED, ExpiryStatus.OFFLOADED, ExpiryStatus.EMPTY):
+            shutil.rmtree(cdir, ignore_errors=True)
+            removed += 1
+            continue
+
+        # For PENDING/FAILED expiries, remove orphan .feather files NOT matching any DONE contract.
+        done_contracts = db.get_contracts_for_expiry(eid, [ContractStatus.DONE])
+        if not done_contracts:
+            shutil.rmtree(cdir, ignore_errors=True)
+            removed += 1
+            continue
+
+        valid_shards = {shard_path_for_contract(cdir, c).name for c in done_contracts}
+        for entry in list(cdir.iterdir()):
+            if entry.is_file() and entry.name not in valid_shards:
+                entry.unlink(missing_ok=True)
+                removed += 1
+
     return removed
 
 
@@ -330,6 +379,8 @@ def _build_contract_arrow_table(contract: ContractRecord, rows: Sequence[tuple[A
 
     sorted_ts = sorted(dedup.keys())
     n = len(sorted_ts)
+    if n == 0:
+        raise InvalidCandleDataError(f"Cannot build shard for {contract.contract_symbol}: empty rows")
 
     # Convert strictly from UTC epoch seconds to Asia/Kolkata milliseconds (zero +19800 math).
     ts_array = pa.array(sorted_ts, type=pa.timestamp("s", tz="UTC")).cast(TS_ARROW_TYPE)
@@ -346,6 +397,10 @@ def _build_contract_arrow_table(contract: ContractRecord, rows: Sequence[tuple[A
     gammas = [dedup[ts][8] for ts in sorted_ts]
     thetas = [dedup[ts][9] for ts in sorted_ts]
     vegas = [dedup[ts][10] for ts in sorted_ts]
+    min_ts_sec = int(sorted_ts[0])
+    max_ts_sec = int(sorted_ts[-1])
+    dedup.clear()
+    del sorted_ts
 
     table = pa.table(
         {
@@ -368,7 +423,8 @@ def _build_contract_arrow_table(contract: ContractRecord, rows: Sequence[tuple[A
         },
         schema=PARQUET_SCHEMA,
     )
-    return table, int(sorted_ts[0]), int(sorted_ts[-1])
+    del ts_array, opens, highs, lows, closes, volumes, ois, ivs, deltas, gammas, thetas, vegas
+    return table, min_ts_sec, max_ts_sec
 
 
 def write_contract_staging_shard(
@@ -381,6 +437,7 @@ def write_contract_staging_shard(
     Returns ``(shard_path, row_count, min_ts_sec, max_ts_sec)``.
     """
     table, min_ts, max_ts = _build_contract_arrow_table(contract, rows)
+    row_count = int(table.num_rows)
     staging_root = Path(staging_dir)
     staging_root.mkdir(parents=True, exist_ok=True)
 
@@ -392,12 +449,15 @@ def write_contract_staging_shard(
             feather.write_feather(table, fh, compression="lz4")
             fh.flush()
             os.fsync(fh.fileno())
+        del table
         atomic_replace_with_retry(tmp_path, shard_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+    finally:
+        pa.default_memory_pool().release_unused()
 
-    return shard_path, int(table.num_rows), min_ts, max_ts
+    return shard_path, row_count, min_ts, max_ts
 
 
 def _validate_batch_nulls_and_ohlc(batch: pa.RecordBatch | pa.Table) -> None:
@@ -443,7 +503,7 @@ def verify_staging_shards_complete(
     bad_contract_ids: list[int] = []
     staging_root = Path(staging_dir)
 
-    for contract in done_contracts:
+    for idx, contract in enumerate(done_contracts):
         if contract.contract_id is None:
             raise ValueError(
                 f"ContractRecord {contract.contract_symbol!r} is missing contract_id for shard audit"
@@ -453,6 +513,7 @@ def verify_staging_shards_complete(
             bad_contract_ids.append(int(contract.contract_id))
             continue
 
+        table: Optional[pa.Table] = None
         try:
             table = feather.read_table(shard_path)
             if not table.schema.equals(PARQUET_SCHEMA):
@@ -467,7 +528,13 @@ def verify_staging_shards_complete(
                 bad_contract_ids.append(int(contract.contract_id))
         except Exception:
             bad_contract_ids.append(int(contract.contract_id))
+        finally:
+            if table is not None:
+                del table
+            if (idx + 1) % 32 == 0:
+                pa.default_memory_pool().release_unused()
 
+    pa.default_memory_pool().release_unused()
     return bad_contract_ids
 
 
@@ -598,6 +665,9 @@ def verify_parquet_streaming(
                 buckets = pc.unique(pc.divide(ts_i64, _HALF_HOUR_MS)).to_pylist()
                 bucket_set.update(int(b) for b in buckets if b is not None)
                 total_rows += int(batch.num_rows)
+                del ts_i64, sym_col, batch
+                if total_rows % (65_536 * 16) == 0:
+                    pa.default_memory_pool().release_unused()
     except ParquetVerificationError:
         raise
     except (OSError, pa.ArrowException, ValueError) as exc:
@@ -702,7 +772,7 @@ def finalize_expiry_parquet_streaming(
             write_page_checksum=True,
             sorting_columns=sorting_columns,
         ) as writer:
-            for contract in ordered_contracts:
+            for shard_idx, contract in enumerate(ordered_contracts):
                 shard_path = shard_path_for_contract(staging_root, contract)
                 if not shard_path.is_file():
                     raise FileNotFoundError(f"Missing staging shard for {contract.contract_symbol!r}: {shard_path}")
@@ -722,27 +792,40 @@ def finalize_expiry_parquet_streaming(
                 normalized = _normalize_shard_for_merge(shard_table)
                 del shard_table
 
-                buffer_tables.append(normalized)
-                buffer_rows += int(normalized.num_rows)
+                norm_offset = 0
+                norm_total = int(normalized.num_rows)
 
-                if buffer_rows >= row_group_size:
-                    combined = pa.concat_tables(buffer_tables) if len(buffer_tables) > 1 else buffer_tables[0]
+                # Fill exact single row_group_size boundary before slicing remaining full row groups directly.
+                if buffer_rows > 0 and buffer_rows + norm_total >= row_group_size:
+                    take_n = row_group_size - buffer_rows
+                    head_slice = normalized.slice(0, take_n)
+                    buffer_tables.append(head_slice)
+                    rg_table = pa.concat_tables(buffer_tables)
                     buffer_tables.clear()
-                    offset = 0
-                    total_buf = int(combined.num_rows)
-                    while total_buf - offset >= row_group_size:
-                        chunk = combined.slice(offset, row_group_size)
-                        writer.write_table(chunk, row_group_size=row_group_size)
-                        written_rows += int(chunk.num_rows)
-                        del chunk
-                        offset += row_group_size
-                    if offset < total_buf:
-                        tail = combined.slice(offset, total_buf - offset)
-                        buffer_tables = [tail]
-                        buffer_rows = int(tail.num_rows)
-                    else:
-                        buffer_rows = 0
-                    del combined
+                    buffer_rows = 0
+                    writer.write_table(rg_table, row_group_size=row_group_size)
+                    written_rows += int(rg_table.num_rows)
+                    del head_slice, rg_table
+                    norm_offset = take_n
+                    pa.default_memory_pool().release_unused()
+
+                while norm_total - norm_offset >= row_group_size:
+                    rg_slice = normalized.slice(norm_offset, row_group_size)
+                    writer.write_table(rg_slice, row_group_size=row_group_size)
+                    written_rows += int(rg_slice.num_rows)
+                    del rg_slice
+                    norm_offset += row_group_size
+                    pa.default_memory_pool().release_unused()
+
+                if norm_offset < norm_total:
+                    rem_slice = normalized.slice(norm_offset, norm_total - norm_offset)
+                    buffer_tables.append(rem_slice)
+                    buffer_rows += int(rem_slice.num_rows)
+                    del rem_slice
+
+                del normalized
+                if (shard_idx + 1) % 32 == 0:
+                    gc.collect()
                     pa.default_memory_pool().release_unused()
 
             if buffer_rows > 0:
@@ -751,6 +834,7 @@ def finalize_expiry_parquet_streaming(
                 writer.write_table(tail, row_group_size=row_group_size)
                 written_rows += int(tail.num_rows)
                 del tail
+                gc.collect()
                 pa.default_memory_pool().release_unused()
 
         verify_info = verify_parquet_streaming(
@@ -806,6 +890,10 @@ def finalize_expiry(
 
     bad_contract_ids = verify_staging_shards_complete(sdir, done_contracts)
     if bad_contract_ids:
+        bad_set = set(bad_contract_ids)
+        for contract in done_contracts:
+            if contract.contract_id is not None and int(contract.contract_id) in bad_set:
+                shard_path_for_contract(sdir, contract).unlink(missing_ok=True)
         db.reset_contracts_to_pending(
             bad_contract_ids,
             error="Missing or corrupt staging shard prior to finalization",
@@ -847,5 +935,6 @@ def finalize_expiry(
     # Delete LZ4 staging shards ONLY after SQLite commits FINALIZED cleanly.
     shutil.rmtree(sdir, ignore_errors=True)
     db.checkpoint_wal_truncate()
+    gc.collect()
     pa.default_memory_pool().release_unused()
     return True

@@ -11,27 +11,35 @@ import json
 import logging
 from pathlib import Path
 import re
+import shutil
 import signal
 import sqlite3
 import sys
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
 from src.auth import AuthFatalError, AuthManager, _redact_secrets
-from src.config import AppConfig, PriorityTier, load_config
-from src.discovery import run_discovery_pipeline
+from src.config import AppConfig, PriorityTier, format_memory_usage, load_config
+from src.discovery import DiscoveryWindowPausedError, run_discovery_pipeline
 from src.downloader import (
     _CANARY_429_SLEEP_SEC,
     _FATAL_IDLE_INTERVAL_SEC,
     _PAUSE_POLL_INTERVAL_SEC,
+    _SIGTERM_STEP_SEC,
     _seconds_until_ist_midnight,
+    _sleep_with_heartbeat,
     canary_wakeup_probe,
     check_free_disk_gb,
     get_finalization_executor,
     run_download_loop,
 )
-from src.http_client import FyersDataClient
+from src.http_client import FyersDataClient, UpstreamShutdownError, UpstreamWindowYieldError
 from src.models import ContractStatus, ExpiryStatus
-from src.parquet_writer import configure_arrow_runtime, sweep_orphan_tmp_files
+from src.parquet_writer import (
+    cleanup_stale_staging_dirs,
+    configure_arrow_runtime,
+    expiry_staging_dir,
+    sweep_orphan_tmp_files,
+)
 from src.rate_limiter import (
     DailyQuotaExhaustedError,
     DiskSpaceLowError,
@@ -313,7 +321,12 @@ async def _sleep_interruptible(
 ) -> None:
     remaining = max(0.0, float(seconds))
     while remaining > 0.0 and not stop_event.is_set():
-        step = min(remaining, max(0.05, float(poll_interval)))
+        effective_poll = (
+            min(float(poll_interval), _SIGTERM_STEP_SEC)
+            if sleep_fn is None
+            else float(poll_interval)
+        )
+        step = min(remaining, max(0.05, effective_poll))
         if sleep_fn is not None:
             res = sleep_fn(step)
             if asyncio.iscoroutine(res):
@@ -355,20 +368,42 @@ async def _idle_until_pause_cleared(
     poll_interval: float,
     sleep_fn: Optional[Callable[[float], Awaitable[None]]],
     config: Optional[AppConfig] = None,
+    auth: Optional[Any] = None,
 ) -> None:
+    log_interval = (
+        int(config.progress_log_interval_sec)
+        if config is not None
+        else int(limiter._config.progress_log_interval_sec)
+    )
+    last_log_mono: Optional[float] = None
     while not stop_event.is_set():
-        if limiter.pause_file_reason() is None:
+        pause_reason = limiter.pause_file_reason()
+        if pause_reason is None:
+            if auth is not None and hasattr(auth, "clear_fatal_error"):
+                auth.clear_fatal_error()
             if config is None:
                 return
             try:
                 _check_run_guards(config, limiter)
                 return
-            except DiskSpaceLowError:
-                pass
+            except DiskSpaceLowError as exc:
+                pause_reason = str(exc)
+
+        now_mono = limiter._monotonic()
+        if log_interval > 0 and (
+            last_log_mono is None or (now_mono - last_log_mono) >= float(log_interval)
+        ):
+            last_log_mono = now_mono
+            logger.warning(
+                "[PAUSED] reason=%s check_every=%.0fs mem=%s",
+                pause_reason or "PAUSE active",
+                float(poll_interval),
+                format_memory_usage(),
+            )
         await _sleep_interruptible(
             poll_interval,
             stop_event,
-            poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+            poll_interval=poll_interval if sleep_fn is not None else _SIGTERM_STEP_SEC,
             sleep_fn=sleep_fn,
         )
 
@@ -378,27 +413,29 @@ def _run_blackout_maintenance(
     config: AppConfig,
     limiter: ThreeTierRateLimiter,
     last_backup_ist_date: Optional[str],
-) -> Optional[str]:
-    """Run integrity-gated gzipped backup + WAL truncate once per IST day during blackout."""
+) -> tuple[Optional[str], str]:
+    """Run disk- and integrity-gated gzipped backup + WAL truncate once per IST day."""
     today_str = limiter.now_ist().date().isoformat()
     if last_backup_ist_date == today_str:
-        return last_backup_ist_date
+        return last_backup_ist_date, f"OK({today_str})"
 
+    _check_run_guards(config, limiter)
     try:
         if not db.quick_check():
             logger.critical(
                 "CRITICAL: PRAGMA quick_check failed during blackout maintenance; refusing backup."
             )
-            return last_backup_ist_date
+            return last_backup_ist_date, "QUICK_CHECK_FAILED"
         backup_path = db.backup_gzip(config.backups_dir, keep_last=3)
         db.checkpoint_wal_truncate()
         logger.info("Blackout backup + WAL checkpoint complete: %s", backup_path)
-        return today_str
+        return today_str, f"OK({today_str})"
     except DatabaseIntegrityError as exc:
         logger.critical("CRITICAL: SQLite integrity check aborted backup: %s", exc)
+        return last_backup_ist_date, "QUICK_CHECK_FAILED"
     except Exception as exc:
         logger.error("Blackout maintenance backup/checkpoint failed: %s", exc)
-    return last_backup_ist_date
+        return last_backup_ist_date, "FAILED"
 
 
 def _handle_guard_sleep_failure(
@@ -407,7 +444,9 @@ def _handle_guard_sleep_failure(
     limiter: ThreeTierRateLimiter,
     redactor: Optional[SecretRedactingFilter],
     raw_secrets: Iterable[Optional[str]],
+    live_mode: bool = True,
 ) -> tuple[str, float, Optional[AppConfig]]:
+    pause_recheck_sec = 30.0 if live_mode else _PAUSE_POLL_INTERVAL_SEC
     if isinstance(exc, AuthFatalError):
         safe_msg = _redact_secrets(str(exc), raw_secrets)
         if redactor is not None:
@@ -422,7 +461,7 @@ def _handle_guard_sleep_failure(
         return str(exc), _FATAL_IDLE_INTERVAL_SEC, limiter._config
     reason = str(exc)
     logger.warning("Pipeline paused via PAUSE file: %s", reason)
-    return reason, _PAUSE_POLL_INTERVAL_SEC, None
+    return reason, pause_recheck_sec, None
 
 
 async def run_continuous_loop(
@@ -442,19 +481,34 @@ async def run_continuous_loop(
     redactor: Optional[SecretRedactingFilter] = None,
     run_startup_recovery: bool = True,
 ) -> dict[str, int]:
-    """Run the unified discovery -> download orchestrator loop with full anti-lockout guards."""
+    """Run strict tier-by-tier discover -> download orchestrator loop with anti-lockout guards."""
     if max_expiries is not None and max_expiries < 0:
         raise ValueError(f"max_expiries must be >= 0, got {max_expiries}")
 
-    target_tiers = parse_tiers_arg(",".join(str(int(t)) for t in tiers)) if tiers is not None else [int(t) for t in PriorityTier]
+    base_tiers = (
+        parse_tiers_arg(",".join(str(int(t)) for t in tiers))
+        if tiers is not None
+        else [int(t) for t in PriorityTier]
+    )
+    target_tiers = [t for t in (base_tiers or []) if t <= config.max_tier]
     effective_stop = stop_event if stop_event is not None else asyncio.Event()
     limiter = client._limiter
     raw_secrets = collect_config_secrets(config)
+    live_mode = sleep_fn is None
+    client.bind_runtime(
+        stop_event=effective_stop,
+        ignore_market_hours=ignore_market_hours,
+        proactive_auth_check_fn=lambda: (
+            db.get_meta("proactive_refresh_ist_date") != limiter.now_ist().date().isoformat()
+            and getattr(client._auth, "proactive_refresh_ist_date", None) != limiter.now_ist().date().isoformat()
+        ),
+    )
 
     if run_startup_recovery:
         configure_arrow_runtime()
         sweep_orphan_tmp_files(config.parquet_dir, config.staging_dir)
         db.reset_stale_in_progress()
+        cleanup_stale_staging_dirs(db, config.staging_dir)
 
     stats: dict[str, int] = {
         "cycles_completed": 0,
@@ -472,6 +526,116 @@ async def run_continuous_loop(
     last_backup_ist_date: Optional[str] = None
     cycle_incremental = incremental
     expiries_completed = 0
+    log_interval = int(config.progress_log_interval_sec)
+
+    async def _sleep_blackout_window() -> None:
+        nonlocal last_backup_ist_date
+        last_backup_ist_date, maint_status = _run_blackout_maintenance(
+            db, config, limiter, last_backup_ist_date
+        )
+        wait_sec = limiter.seconds_until_window_open()
+        resume_str = config.market_pause_end_ist.strftime("%H:%M IST")
+        await _sleep_with_heartbeat(
+            wait_sec,
+            effective_stop,
+            heartbeat_interval_sec=log_interval,
+            heartbeat_fn=lambda rem: (
+                f"[BLACKOUT] resume={resume_str} remaining={rem:.0f}s "
+                f"maintenance={maint_status} mem={format_memory_usage()}"
+            ),
+            poll_interval=30.0 if live_mode else _PAUSE_POLL_INTERVAL_SEC,
+            sleep_fn=sleep_fn,
+            log_immediately=True,
+        )
+
+    async def _run_proactive_auth_window() -> bool:
+        if ignore_market_hours or not limiter.is_auth_window_now():
+            return False
+        today_str = limiter.now_ist().date().isoformat()
+        already_done = (
+            db.get_meta("proactive_refresh_ist_date") == today_str
+            or getattr(client._auth, "proactive_refresh_ist_date", None) == today_str
+        )
+        if already_done:
+            return False
+        auth_wait = limiter.seconds_until_auth_window_ends()
+        logger.info(
+            "[AUTH] Proactive refresh window active; idling %.0fs before TOTP refresh.",
+            auth_wait,
+        )
+        await _sleep_interruptible(
+            auth_wait,
+            effective_stop,
+            poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+            sleep_fn=sleep_fn,
+        )
+        if effective_stop.is_set():
+            return True
+        stale_tok = getattr(client._auth, "current_access_token", None)
+        await client._auth.refresh_access_token(client.http_client, failed_token=stale_tok)
+        db.set_meta("proactive_refresh_ist_date", today_str)
+        if hasattr(client._auth, "mark_proactive_refresh_done"):
+            client._auth.mark_proactive_refresh_done(today_str)
+        return True
+
+    async def _handle_quota_exhausted(exc: DailyQuotaExhaustedError) -> None:
+        limiter.flush_daily_counter()
+        sleep_sec = _seconds_until_ist_midnight(limiter.now_ist())
+        logger.warning(
+            "%s; sleeping %.0fs until IST midnight rollover + canary.",
+            exc,
+            sleep_sec,
+        )
+        await _sleep_with_heartbeat(
+            sleep_sec,
+            effective_stop,
+            heartbeat_interval_sec=log_interval,
+            heartbeat_fn=lambda rem: (
+                f"[IDLE] reason=DAILY_QUOTA_EXHAUSTED next_check=midnight_canary "
+                f"remaining={rem:.0f}s mem={format_memory_usage()}"
+            ),
+            poll_interval=30.0 if live_mode else _PAUSE_POLL_INTERVAL_SEC,
+            sleep_fn=sleep_fn,
+            log_immediately=True,
+        )
+        if effective_stop.is_set():
+            return
+        while not effective_stop.is_set():
+            try:
+                ok = await canary_wakeup_probe(client)
+            except (AuthFatalError, DiskSpaceLowError, PipelinePausedError) as inner_exc:
+                limiter.flush_daily_counter()
+                _, poll_sec, check_cfg = _handle_guard_sleep_failure(
+                    inner_exc,
+                    limiter=limiter,
+                    redactor=redactor,
+                    raw_secrets=raw_secrets,
+                    live_mode=live_mode,
+                )
+                await _idle_until_pause_cleared(
+                    limiter,
+                    effective_stop,
+                    poll_interval=poll_sec,
+                    sleep_fn=sleep_fn,
+                    config=check_cfg,
+                    auth=client._auth,
+                )
+                return
+            except DailyQuotaExhaustedError:
+                ok = False
+            if ok:
+                return
+            await _sleep_with_heartbeat(
+                _CANARY_429_SLEEP_SEC,
+                effective_stop,
+                heartbeat_interval_sec=log_interval,
+                heartbeat_fn=lambda rem: (
+                    f"[COOLDOWN] remaining={rem:.0f}s reason=CANARY_429_BACKOFF mem={format_memory_usage()}"
+                ),
+                poll_interval=30.0 if live_mode else _PAUSE_POLL_INTERVAL_SEC,
+                sleep_fn=sleep_fn,
+                log_immediately=True,
+            )
 
     try:
         while not effective_stop.is_set():
@@ -479,110 +643,164 @@ async def run_continuous_loop(
                 break
 
             try:
-                _check_run_guards(config, limiter)
-
-                if not ignore_market_hours and limiter.is_market_blackout_now():
-                    last_backup_ist_date = _run_blackout_maintenance(
-                        db, config, limiter, last_backup_ist_date
-                    )
-                    wait_sec = limiter.seconds_until_window_open()
-                    logger.info(
-                        "Market-hours blackout active (IST); idling %.0fs until window opens.",
-                        wait_sec,
-                    )
-                    await _sleep_interruptible(
-                        wait_sec,
-                        effective_stop,
-                        poll_interval=_PAUSE_POLL_INTERVAL_SEC,
-                        sleep_fn=sleep_fn,
-                    )
-                    continue
-
-                if not ignore_market_hours and limiter.is_auth_window_now():
-                    auth_wait = limiter.seconds_until_auth_window_ends()
-                    logger.info(
-                        "Proactive auth refresh window active; idling %.0fs before TOTP refresh.",
-                        auth_wait,
-                    )
-                    await _sleep_interruptible(
-                        auth_wait,
-                        effective_stop,
-                        poll_interval=_PAUSE_POLL_INTERVAL_SEC,
-                        sleep_fn=sleep_fn,
-                    )
-                    if effective_stop.is_set():
+                tier_idx = 0
+                cycle_completed_cleanly = True
+                while tier_idx < len(target_tiers) and not effective_stop.is_set():
+                    if max_expiries is not None and expiries_completed >= max_expiries:
                         break
-                    await client._auth.refresh_access_token(client.http_client)
-                    continue
 
-                disc_stats = await run_discovery_pipeline(
-                    client,
-                    db,
-                    config,
-                    tiers=target_tiers,
-                    include_cm_probe=include_cm_probe,
-                    incremental=cycle_incremental,
-                )
-                for key in (
-                    "underlyings_upserted",
-                    "underlyings_scanned",
-                    "expiries_upserted",
-                    "contracts_inserted",
-                ):
-                    stats[key] += int(disc_stats.get(key, 0))
+                    _check_run_guards(config, limiter)
+
+                    if not ignore_market_hours and limiter.is_market_blackout_now():
+                        await _sleep_blackout_window()
+                        continue
+
+                    if await _run_proactive_auth_window():
+                        continue
+
+                    tier_val = target_tiers[tier_idx]
+                    try:
+                        disc_stats = await run_discovery_pipeline(
+                            client,
+                            db,
+                            config,
+                            tiers=[tier_val],
+                            include_cm_probe=include_cm_probe,
+                            incremental=cycle_incremental,
+                            ignore_market_hours=ignore_market_hours,
+                        )
+                    except (DiscoveryWindowPausedError, UpstreamWindowYieldError):
+                        continue
+                    except UpstreamShutdownError:
+                        cycle_completed_cleanly = False
+                        break
+
+                    for key in (
+                        "underlyings_upserted",
+                        "underlyings_scanned",
+                        "expiries_upserted",
+                        "contracts_inserted",
+                    ):
+                        stats[key] += int(disc_stats.get(key, 0))
+
+                    if effective_stop.is_set():
+                        cycle_completed_cleanly = False
+                        break
+
+                    remaining_max = (
+                        None if max_expiries is None else max(0, max_expiries - expiries_completed)
+                    )
+                    if remaining_max == 0:
+                        break
+
+                    dl_stats = await run_download_loop(
+                        client,
+                        db,
+                        config,
+                        tiers=[tier_val],
+                        max_expiries=remaining_max,
+                        ignore_market_hours=ignore_market_hours,
+                        stop_event=effective_stop,
+                        idle_on_guards=True,
+                        sleep_fn=sleep_fn,
+                    )
+                    done_this_tier = (
+                        int(dl_stats.get("expiries_finalized", 0))
+                        + int(dl_stats.get("expiries_empty", 0))
+                        + int(dl_stats.get("expiries_failed", 0))
+                    )
+                    expiries_completed += done_this_tier
+                    for key in (
+                        "expiries_finalized",
+                        "expiries_empty",
+                        "expiries_failed",
+                        "expiries_reset",
+                        "contracts_done",
+                    ):
+                        stats[key] += int(dl_stats.get(key, 0))
+
+                    tier_idx += 1
 
                 if effective_stop.is_set():
                     break
-
-                remaining_max = (
-                    None if max_expiries is None else max(0, max_expiries - expiries_completed)
-                )
-                if remaining_max == 0:
-                    break
-
-                dl_stats = await run_download_loop(
-                    client,
-                    db,
-                    config,
-                    tiers=target_tiers,
-                    max_expiries=remaining_max,
-                    ignore_market_hours=ignore_market_hours,
-                    stop_event=effective_stop,
-                    idle_on_guards=True,
-                    sleep_fn=sleep_fn,
-                )
-                done_this_cycle = (
-                    int(dl_stats.get("expiries_finalized", 0))
-                    + int(dl_stats.get("expiries_empty", 0))
-                    + int(dl_stats.get("expiries_failed", 0))
-                )
-                expiries_completed += done_this_cycle
-                for key in (
-                    "expiries_finalized",
-                    "expiries_empty",
-                    "expiries_failed",
-                    "expiries_reset",
-                    "contracts_done",
-                ):
-                    stats[key] += int(dl_stats.get(key, 0))
-
-                stats["cycles_completed"] += 1
-                cycle_incremental = True
+                if cycle_completed_cleanly:
+                    stats["cycles_completed"] += 1
+                    cycle_incremental = True
 
                 if once or (max_expiries is not None and expiries_completed >= max_expiries):
                     break
-                if effective_stop.is_set():
-                    break
 
-                if not ignore_market_hours and limiter.is_market_blackout_now():
-                    continue
-
-                await _sleep_interruptible(
-                    idle_poll_interval_sec,
-                    effective_stop,
-                    poll_interval=_PAUSE_POLL_INTERVAL_SEC,
-                    sleep_fn=sleep_fn,
+                # Enter zero-API-call [IDLE] sleep loop when all tiers <= MAX_TIER finish cleanly.
+                completed_ist_date = limiter.now_ist().date().isoformat()
+                idle_reason = (
+                    f"MAX_TIER_{config.max_tier}_REACHED" if config.max_tier < 5 else "ALL_DONE"
                 )
+                last_idle_log_mono: Optional[float] = None
+                check_step = 30.0 if live_mode else max(0.05, float(idle_poll_interval_sec))
+                max_idle_tier = max(target_tiers) if target_tiers else config.max_tier
+
+                while not effective_stop.is_set():
+                    try:
+                        _check_run_guards(config, limiter)
+                        if not ignore_market_hours and limiter.is_market_blackout_now():
+                            await _sleep_blackout_window()
+                            if limiter.now_ist().date().isoformat() != completed_ist_date:
+                                break
+                            if target_tiers and db.has_pending_work(max_tier=max_idle_tier):
+                                break
+                            continue
+
+                        if await _run_proactive_auth_window():
+                            continue
+
+                        if limiter.now_ist().date().isoformat() != completed_ist_date:
+                            break
+                        if target_tiers and db.has_pending_work(max_tier=max_idle_tier):
+                            break
+
+                        now_mono = limiter._monotonic()
+                        if log_interval > 0 and (
+                            last_idle_log_mono is None
+                            or (now_mono - last_idle_log_mono) >= float(log_interval)
+                        ):
+                            last_idle_log_mono = now_mono
+                            logger.info(
+                                "[IDLE] reason=%s max_tier=%d next_check=midnight_or_pending mem=%s",
+                                idle_reason,
+                                config.max_tier,
+                                format_memory_usage(),
+                            )
+
+                        await _sleep_interruptible(
+                            check_step,
+                            effective_stop,
+                            poll_interval=check_step if not live_mode else _SIGTERM_STEP_SEC,
+                            sleep_fn=sleep_fn,
+                        )
+                    except (AuthFatalError, DiskSpaceLowError, PipelinePausedError) as idle_exc:
+                        limiter.flush_daily_counter()
+                        _, poll_sec, check_cfg = _handle_guard_sleep_failure(
+                            idle_exc,
+                            limiter=limiter,
+                            redactor=redactor,
+                            raw_secrets=raw_secrets,
+                            live_mode=live_mode,
+                        )
+                        await _idle_until_pause_cleared(
+                            limiter,
+                            effective_stop,
+                            poll_interval=poll_sec,
+                            sleep_fn=sleep_fn,
+                            config=check_cfg,
+                            auth=client._auth,
+                        )
+                        last_idle_log_mono = None
+
+            except (DiscoveryWindowPausedError, UpstreamWindowYieldError):
+                continue
+
+            except UpstreamShutdownError:
+                break
 
             except (AuthFatalError, DiskSpaceLowError, PipelinePausedError) as exc:
                 limiter.flush_daily_counter()
@@ -591,6 +809,7 @@ async def run_continuous_loop(
                     limiter=limiter,
                     redactor=redactor,
                     raw_secrets=raw_secrets,
+                    live_mode=live_mode,
                 )
                 await _idle_until_pause_cleared(
                     limiter,
@@ -598,53 +817,33 @@ async def run_continuous_loop(
                     poll_interval=poll_sec,
                     sleep_fn=sleep_fn,
                     config=check_cfg,
+                    auth=client._auth,
                 )
 
             except DailyQuotaExhaustedError as exc:
-                limiter.flush_daily_counter()
-                sleep_sec = _seconds_until_ist_midnight(limiter.now_ist())
-                logger.warning(
-                    "%s; sleeping %.0fs until IST midnight rollover + canary.",
-                    exc,
-                    sleep_sec,
+                await _handle_quota_exhausted(exc)
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception as exc:
+                if once or max_expiries is not None:
+                    raise
+                safe_err = _redact_secrets(str(exc), raw_secrets)
+                if redactor is not None:
+                    safe_err = redactor.sanitize(safe_err)
+                logger.error(
+                    "[ERROR] Recoverable orchestrator error (sleeping %.0fs, never crash-looping): %s",
+                    _FATAL_IDLE_INTERVAL_SEC,
+                    safe_err,
                 )
+                limiter.flush_daily_counter()
                 await _sleep_interruptible(
-                    sleep_sec,
+                    _FATAL_IDLE_INTERVAL_SEC,
                     effective_stop,
-                    poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+                    poll_interval=_FATAL_IDLE_INTERVAL_SEC if not live_mode else _SIGTERM_STEP_SEC,
                     sleep_fn=sleep_fn,
                 )
-                if effective_stop.is_set():
-                    break
-                while not effective_stop.is_set():
-                    try:
-                        ok = await canary_wakeup_probe(client)
-                    except (AuthFatalError, DiskSpaceLowError, PipelinePausedError) as inner_exc:
-                        limiter.flush_daily_counter()
-                        _, poll_sec, check_cfg = _handle_guard_sleep_failure(
-                            inner_exc,
-                            limiter=limiter,
-                            redactor=redactor,
-                            raw_secrets=raw_secrets,
-                        )
-                        await _idle_until_pause_cleared(
-                            limiter,
-                            effective_stop,
-                            poll_interval=poll_sec,
-                            sleep_fn=sleep_fn,
-                            config=check_cfg,
-                        )
-                        break
-                    except DailyQuotaExhaustedError:
-                        ok = False
-                    if ok:
-                        break
-                    await _sleep_interruptible(
-                        _CANARY_429_SLEEP_SEC,
-                        effective_stop,
-                        poll_interval=_PAUSE_POLL_INTERVAL_SEC,
-                        sleep_fn=sleep_fn,
-                    )
     finally:
         limiter.flush_daily_counter()
 
@@ -736,6 +935,7 @@ def mark_offloaded_from_manifest(
         "files_deleted": 0,
     }
 
+    seen_expiry_ids: set[int] = set()
     for manifest_hash, manifest_rel in entries:
         expiry = _match_finalized_expiry(manifest_rel, finalized)
         if expiry is None or expiry.expiry_id is None or not expiry.parquet_path:
@@ -755,8 +955,14 @@ def mark_offloaded_from_manifest(
             )
             continue
 
+        exp_id_int = int(expiry.expiry_id)
+        if exp_id_int in seen_expiry_ids:
+            logger.info("Skipping duplicate manifest entry for expiry_id=%d (%s).", exp_id_int, expiry.parquet_path)
+            continue
+
         server_file = config.parquet_dir / expiry.parquet_path
         if dry_run:
+            seen_expiry_ids.add(exp_id_int)
             stats["matched_offloaded"] += 1
             logger.info(
                 "[DRY-RUN] Verified SHA-256 for expiry_id=%d (%s); would delete & mark OFFLOADED.",
@@ -771,7 +977,8 @@ def mark_offloaded_from_manifest(
         elif server_file.exists():
             raise RuntimeError(f"Expected file at {server_file}, found non-regular filesystem entry")
 
-        db.mark_expiry_offloaded(int(expiry.expiry_id))
+        db.mark_expiry_offloaded(exp_id_int)
+        seen_expiry_ids.add(exp_id_int)
         stats["matched_offloaded"] += 1
         logger.info(
             "Verified SHA-256 and marked expiry_id=%d OFFLOADED (%s).",
@@ -946,6 +1153,7 @@ def reset_expiries_safely(
     expiry_ids: Sequence[int],
     *,
     dry_run: bool = False,
+    staging_dir: Optional[Path] = None,
 ) -> int:
     """Validate and reset specified expiries for refetch without touching IN_PROGRESS runs."""
     clean_ids = [int(eid) for eid in expiry_ids]
@@ -965,7 +1173,11 @@ def reset_expiries_safely(
 
     if dry_run:
         return len(clean_ids)
-    return db.reset_expiries_for_refetch(clean_ids)
+    reset_cnt = db.reset_expiries_for_refetch(clean_ids)
+    if staging_dir is not None:
+        for eid in clean_ids:
+            shutil.rmtree(expiry_staging_dir(staging_dir, eid), ignore_errors=True)
+    return reset_cnt
 
 
 async def _run_pipeline_async(
@@ -983,6 +1195,10 @@ async def _run_pipeline_async(
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     uninstall_signals = install_signal_handlers(loop, stop_event)
+    client.bind_runtime(
+        stop_event=stop_event,
+        ignore_market_hours=getattr(args, "ignore_market_hours", False),
+    )
     active_task: Optional[asyncio.Task[Any]] = None
 
     try:
@@ -1002,10 +1218,14 @@ async def _run_pipeline_async(
                         tiers=tiers,
                         include_cm_probe=not getattr(args, "no_cm_probe", False),
                         incremental=getattr(args, "incremental", False),
+                        ignore_market_hours=getattr(args, "ignore_market_hours", False),
                     )
                 )
                 stats = await active_task
                 logger.info("Discover completed: %s", json.dumps(stats, sort_keys=True))
+                return 0
+            except (DiscoveryWindowPausedError, UpstreamWindowYieldError, UpstreamShutdownError) as exc:
+                logger.warning("Discover yielded cleanly due to IST window or shutdown: %s", exc)
                 return 0
             except AuthFatalError as exc:
                 safe_msg = redactor.sanitize(str(exc))
@@ -1043,6 +1263,7 @@ async def _run_pipeline_async(
             configure_arrow_runtime()
             sweep_orphan_tmp_files(config.parquet_dir, config.staging_dir)
             db.reset_stale_in_progress()
+            cleanup_stale_staging_dirs(db, config.staging_dir)
             active_task = asyncio.create_task(
                 run_continuous_loop(
                     client,
@@ -1067,6 +1288,7 @@ async def _run_pipeline_async(
             configure_arrow_runtime()
             sweep_orphan_tmp_files(config.parquet_dir, config.staging_dir)
             db.reset_stale_in_progress()
+            cleanup_stale_staging_dirs(db, config.staging_dir)
             active_task = asyncio.create_task(
                 run_continuous_loop(
                     client,
@@ -1222,6 +1444,19 @@ def _execute_sidecar_command(
         if not config.db_path.is_file():
             logger.error("Cannot run backup: SQLite database does not exist at %s", config.db_path)
             return 1
+        free_gb = check_free_disk_gb(config.backups_dir)
+        if free_gb < config.min_free_disk_gb:
+            reason = (
+                f"Low free disk space before backup on {config.backups_dir}: {free_gb:.2f} GB < "
+                f"MIN_FREE_DISK_GB={config.min_free_disk_gb:.2f} GB"
+            )
+            logger.critical("DISK CIRCUIT BREAKER: %s", reason)
+            db_pause = StateDB(config.db_path)
+            try:
+                ThreeTierRateLimiter(config, db_pause).write_pause_file(reason)
+            finally:
+                db_pause.close()
+            return 1
         db = StateDB(config.db_path)
         try:
             backup_path = db.backup_gzip(config.backups_dir, keep_last=int(args.keep_last))
@@ -1245,7 +1480,12 @@ def _execute_sidecar_command(
         expiry_ids = _parse_expiry_ids(raw_chunks)
         db = StateDB(config.db_path)
         try:
-            count = reset_expiries_safely(db, expiry_ids, dry_run=bool(args.dry_run))
+            count = reset_expiries_safely(
+                db,
+                expiry_ids,
+                dry_run=bool(args.dry_run),
+                staging_dir=config.staging_dir,
+            )
             action = "Would reset" if args.dry_run else "Reset"
             print(f"{action} {count} expiry(s) to PENDING: {expiry_ids}")
             return 0

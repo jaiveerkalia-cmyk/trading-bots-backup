@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import httpx
 import io
 import json
 import logging
@@ -16,12 +17,14 @@ from typing import Any, Optional
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import respx
 
 import src.cli as cli
 from src.auth import AuthFatalError, AuthManager
 from src.config import AppConfig, PriorityTier
-from src.downloader import _FATAL_IDLE_INTERVAL_SEC, get_finalization_executor, shutdown_finalization_executor
-from src.http_client import FyersDataClient
+from src.discovery import DiscoveryWindowPausedError, enumerate_contracts_for_pending_expiries
+from src.downloader import _FATAL_IDLE_INTERVAL_SEC, get_finalization_executor, process_expiry, shutdown_finalization_executor
+from src.http_client import URL_EXPIRED_CANDLES, URL_EXPIRED_CONTRACTS, FyersDataClient
 from src.models import (
     AssetClass,
     ContractRecord,
@@ -33,8 +36,14 @@ from src.models import (
     OptionRight,
     UnderlyingRecord,
 )
-from src.parquet_writer import PARQUET_SCHEMA
-from src.rate_limiter import DailyQuotaExhaustedError, DiskSpaceLowError, PipelinePausedError, ThreeTierRateLimiter
+from src.parquet_writer import (
+    PARQUET_SCHEMA,
+    cleanup_stale_staging_dirs,
+    expiry_staging_dir,
+    shard_path_for_contract,
+    write_contract_staging_shard,
+)
+from src.rate_limiter import DailyQuotaExhaustedError, DiskQuotaError, DiskSpaceLowError, PipelinePausedError, ThreeTierRateLimiter
 from src.state_db import DatabaseIntegrityError, StateDB
 from scripts.bench_zstd import benchmark_zstd_levels
 
@@ -956,9 +965,534 @@ def test_bench_zstd_levels_and_dockerfile_exec_form_audit(tmp_path: Path) -> Non
         assert row["verify_sec"] >= 0.0
         assert row["peak_rss_mb"] >= 0.0
 
-    # Read-only audit of Dockerfile: verify exec-form JSON CMD for SIGTERM PID 1 delivery.
-    dockerfile_path = Path(__file__).resolve().parents[1] / "Dockerfile"
+    # Read-only audit of Dockerfile & docker-compose.yml production hardening flags
+    repo_root = Path(__file__).resolve().parents[1]
+    dockerfile_path = repo_root / "Dockerfile"
     lines = [ln.strip() for ln in dockerfile_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     cmd_lines = [ln for ln in lines if ln.startswith("CMD ")]
     assert len(cmd_lines) == 1
     assert cmd_lines[0] == 'CMD ["python", "-m", "src.cli", "download"]'
+
+    compose_text = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert 'command: ["python", "-m", "src.cli", "run"]' in compose_text
+    assert "restart: unless-stopped" in compose_text
+    assert "mem_limit: 300m" in compose_text
+    assert "memswap_limit: 300m" in compose_text
+    assert "stop_grace_period: 45s" in compose_text
+    assert "HOST_UID:-1001" in compose_text
+    assert "HOST_GID:-1001" in compose_text
+
+
+async def test_run_mode_strict_tier1_before_tier2_max_tier_idle_and_zero_crash_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = AppConfig(
+        fyers_client_id="XX99999",
+        fyers_app_id="APP123456-100",
+        fyers_secret_key="SUPER_SECRET_KEY_VALUE",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="4321",
+        fyers_totp_key="JBSWY3DPEHPK3PXP",
+        data_root=tmp_path / "data",
+        max_tier=5,
+        progress_log_interval_sec=30,
+        use_http2=False,
+    )
+    cfg.ensure_directories()
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    clock = _FakeClock(datetime(2026, 12, 22, 18, 0, tzinfo=_IST))
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.now, sleep_fn=clock.sleep)
+    auth.set_manual_token("VALID_TOK")
+    limiter = ThreeTierRateLimiter(
+        cfg,
+        db,
+        now_fn=clock.now,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+        disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+    )
+    client = FyersDataClient(cfg, auth, limiter)
+    stop_event = asyncio.Event()
+    order: list[tuple[str, Any]] = []
+
+    async def _fake_disc(_cli: Any, _db: Any, _cfg: Any, *, tiers: Any = None, **_kw: Any) -> dict[str, int]:
+        order.append(("discover", list(tiers or [])))
+        return {"expiries_upserted": 1}
+
+    async def _fake_dl(_cli: Any, _db: Any, _cfg: Any, *, tiers: Any = None, **_kw: Any) -> dict[str, int]:
+        order.append(("download", list(tiers or [])))
+        return {"expiries_finalized": 1, "expiries_empty": 0, "expiries_failed": 0}
+
+    idle_sleeps = 0
+
+    async def _idle_sleep(sec: float) -> None:
+        nonlocal idle_sleeps
+        await clock.sleep(sec)
+        idle_sleeps += 1
+        if idle_sleeps >= 2:
+            stop_event.set()
+
+    monkeypatch.setattr(cli, "run_discovery_pipeline", _fake_disc)
+    monkeypatch.setattr(cli, "run_download_loop", _fake_dl)
+
+    with caplog.at_level(logging.INFO):
+        stats = await cli.run_continuous_loop(
+            client,
+            db,
+            cfg,
+            ignore_market_hours=True,
+            stop_event=stop_event,
+            sleep_fn=_idle_sleep,
+            idle_poll_interval_sec=30.0,
+        )
+
+    assert stats["cycles_completed"] == 1
+    assert order == [
+        ("discover", [1]),
+        ("download", [1]),
+        ("discover", [2]),
+        ("download", [2]),
+        ("discover", [3]),
+        ("download", [3]),
+        ("discover", [4]),
+        ("download", [4]),
+        ("discover", [5]),
+        ("download", [5]),
+    ]
+    assert any("[IDLE]" in rec.message and "ALL_DONE" in rec.message for rec in caplog.records)
+
+    # Now test MAX_TIER=1 + recoverable [IDLE] on pending work + DiskQuotaError alias -> [PAUSED]
+    cfg_t1 = AppConfig(
+        fyers_client_id="XX99999",
+        fyers_app_id="APP123456-100",
+        fyers_secret_key="SUPER_SECRET_KEY_VALUE",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="4321",
+        fyers_totp_key="JBSWY3DPEHPK3PXP",
+        data_root=tmp_path / "data_t1",
+        max_tier=1,
+        progress_log_interval_sec=10,
+        use_http2=False,
+    )
+    cfg_t1.ensure_directories()
+    db_t1 = StateDB(cfg_t1.db_path)
+    db_t1.init_schema()
+    clock_t1 = _FakeClock(datetime(2026, 12, 22, 18, 0, tzinfo=_IST))
+    auth_t1 = AuthManager(cfg_t1, cfg_t1.token_cache_path, now_fn=clock_t1.now, sleep_fn=clock_t1.sleep)
+    limiter_t1 = ThreeTierRateLimiter(
+        cfg_t1,
+        db_t1,
+        now_fn=clock_t1.now,
+        monotonic_fn=clock_t1.monotonic,
+        sleep_fn=clock_t1.sleep,
+        disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+    )
+    client_t1 = FyersDataClient(cfg_t1, auth_t1, limiter_t1)
+    stop_t1 = asyncio.Event()
+    t1_calls: list[tuple[str, Any]] = []
+
+    async def _t1_disc(_cli: Any, _db: Any, _cfg: Any, *, tiers: Any = None, **_kw: Any) -> dict[str, int]:
+        t1_calls.append(("discover", list(tiers or [])))
+        return {}
+
+    async def _t1_dl(_cli: Any, _db: Any, _cfg: Any, *, tiers: Any = None, **_kw: Any) -> dict[str, int]:
+        t1_calls.append(("download", list(tiers or [])))
+        return {"expiries_finalized": 0, "expiries_empty": 0, "expiries_failed": 0}
+
+    assert DiskQuotaError is DiskSpaceLowError
+    t1_ticks = 0
+
+    async def _t1_sleep(sec: float) -> None:
+        nonlocal t1_ticks
+        await clock_t1.sleep(sec)
+        t1_ticks += 1
+        if t1_ticks == 1:
+            # Simulating operator pausing then clearing PAUSE without process exit!
+            limiter_t1.write_pause_file("Planned maintenance")
+        elif t1_ticks == 2:
+            limiter_t1.clear_pause_file()
+        elif t1_ticks >= 3:
+            stop_t1.set()
+
+    monkeypatch.setattr(cli, "run_discovery_pipeline", _t1_disc)
+    monkeypatch.setattr(cli, "run_download_loop", _t1_dl)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        await cli.run_continuous_loop(
+            client_t1,
+            db_t1,
+            cfg_t1,
+            ignore_market_hours=True,
+            stop_event=stop_t1,
+            sleep_fn=_t1_sleep,
+            idle_poll_interval_sec=10.0,
+        )
+
+    assert t1_calls == [("discover", [1]), ("download", [1])]
+    assert any("[IDLE]" in rec.message and "MAX_TIER_1_REACHED" in rec.message for rec in caplog.records)
+    assert any("[PAUSED]" in rec.message for rec in caplog.records)
+
+    await client.aclose()
+    await client_t1.aclose()
+    db.close()
+    db_t1.close()
+
+
+async def test_heartbeats_formatting_and_interval_zero_suppression(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    for interval_sec in (1, 0):
+        root_dir = tmp_path / f"hb_{interval_sec}"
+        cfg = AppConfig(
+            fyers_client_id="XX99999",
+            fyers_app_id="APP123456-100",
+            fyers_secret_key="SUPER_SECRET_KEY_VALUE",
+            fyers_redirect_uri="http://127.0.0.1:8080/callback",
+            fyers_pin="4321",
+            fyers_totp_key="JBSWY3DPEHPK3PXP",
+            data_root=root_dir / "data",
+            progress_log_interval_sec=interval_sec,
+            market_pause_enabled=False,
+            parquet_zstd_level=9,
+            use_http2=False,
+        )
+        cfg.ensure_directories()
+        db = StateDB(cfg.db_path)
+        db.init_schema()
+        u, exp, _ = _seed_sample_expiry(db, tier=1, expiry_date="2026-12-15", contract_statuses=(ContractStatus.PENDING,))
+        auth = AuthManager(cfg, cfg.token_cache_path)
+        auth.set_manual_token("TOK_HB")
+        limiter = ThreeTierRateLimiter(
+            cfg,
+            db,
+            disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+        )
+        client = FyersDataClient(cfg, auth, limiter)
+        stop_event = asyncio.Event()
+        ts = int(datetime(2026, 12, 15, 10, 0, tzinfo=_IST).timestamp())
+
+        with respx.mock(assert_all_called=False) as mock:
+            async def _slow_candles(_req: Any) -> Any:
+                if interval_sec == 1:
+                    await asyncio.sleep(1.15)
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                        "candles": [[ts, 100.0, 101.0, 99.0, 100.5, 10, 500]],
+                    },
+                )
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_slow_candles)
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                async with client:
+                    st = await process_expiry(
+                        client,
+                        db,
+                        cfg,
+                        u,
+                        exp,
+                        stop_event,
+                        tier_done_expiries=0,
+                        tier_total_expiries=5,
+                    )
+
+        assert st == ExpiryStatus.FINALIZED
+        msgs = [r.message for r in caplog.records]
+        assert any("[FINALIZED]" in m and "crc32=OK" in m and "sha256=OK" in m for m in msgs)
+        if interval_sec == 1:
+            assert any("[PROGRESS]" in m and "NSE:NIFTY:2026-12-15" in m and "mem=" in m for m in msgs)
+        else:
+            assert not any("[PROGRESS]" in m for m in msgs)
+        db.close()
+
+
+def test_backup_low_disk_guard_cleanup_staging_and_duplicate_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config(tmp_path, ensure_dirs=True)
+    env_path = tmp_path / ".env"
+    _write_env_file(env_path, cfg.data_root)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+
+    _, exp_fin, cons_fin = _seed_sample_expiry(db, tier=1, expiry_date="2024-03-28", contract_statuses=(ContractStatus.DONE,), row_counts=(5,))
+    _, exp_pend, cons_pend = _seed_sample_expiry(db, tier=1, expiry_date="2024-04-04", contract_statuses=(ContractStatus.DONE, ContractStatus.PENDING))
+    assert exp_fin.expiry_id is not None and exp_pend.expiry_id is not None
+
+    rel_fin = "exchange=NSE/asset_class=INDEX/underlying=NIFTY/year=2024/expiry=2024-03-28.parquet"
+    abs_fin = cfg.parquet_dir / rel_fin
+    abs_fin.parent.mkdir(parents=True, exist_ok=True)
+    abs_fin.write_bytes(b"pq-bytes")
+    real_sha = hashlib.sha256(b"pq-bytes").hexdigest()
+    db.mark_expiry_finalized(exp_fin.expiry_id, rel_fin, 5, len(b"pq-bytes"), real_sha, ["2024-03-28"])
+
+    # Seed stale finalized staging dir + healthy PENDING DONE shard + orphan PENDING shard
+    stale_fin_dir = expiry_staging_dir(cfg.staging_dir, exp_fin.expiry_id)
+    stale_fin_dir.mkdir(parents=True, exist_ok=True)
+    (stale_fin_dir / "leftover.feather").write_bytes(b"stale")
+    pend_dir = expiry_staging_dir(cfg.staging_dir, exp_pend.expiry_id)
+    write_contract_staging_shard(pend_dir, cons_pend[0], [(1710000000, 100.0, 101.0, 99.0, 100.5, 10, 500)])
+    orphan_shard = pend_dir / "orphan_pending_contract.feather"
+    orphan_shard.write_bytes(b"orphan")
+
+    cleaned = cleanup_stale_staging_dirs(db, cfg.staging_dir)
+    assert cleaned >= 2
+    assert not stale_fin_dir.exists()
+    assert not orphan_shard.exists()
+    assert pend_dir.exists()
+
+    # Duplicate manifest entries for the same expiry_id must be handled idempotently
+    dup_manifest = tmp_path / "dup.txt"
+    dup_manifest.write_text(f"{real_sha}  {rel_fin}\n{real_sha}  {rel_fin}\n", encoding="utf-8")
+    res_dup = cli.mark_offloaded_from_manifest(db, cfg, dup_manifest)
+    assert res_dup["matched_offloaded"] == 1
+    assert res_dup["mismatched"] == 0
+    db.close()
+
+    # Sidecar backup refuses & writes PAUSE if free disk < MIN_FREE_DISK_GB
+    monkeypatch.setattr(cli, "check_free_disk_gb", lambda _p: 5.0)
+    assert cli.main(["--env-file", str(env_path), "backup"]) == 1
+    assert cfg.pause_file_path.is_file()
+    assert "Low free disk space before backup" in cfg.pause_file_path.read_text(encoding="utf-8")
+
+
+async def test_blackout_discover_heartbeats_and_sigterm_graceful_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = AppConfig(
+        fyers_client_id="XX99999",
+        fyers_app_id="APP123456-100",
+        fyers_secret_key="SUPER_SECRET_KEY_VALUE",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="4321",
+        fyers_totp_key="JBSWY3DPEHPK3PXP",
+        data_root=tmp_path / "data",
+        progress_log_interval_sec=1,
+        market_pause_enabled=True,
+        use_http2=False,
+    )
+    cfg.ensure_directories()
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "FO_MASTER")
+    db.upsert_underlyings([u])
+    uid = db.get_underlyings_for_expiry_scan(tier=1)[0].underlying_id
+    assert uid is not None
+    db.upsert_expiries(uid, [], ["2026-12-08"])
+
+    auth = AuthManager(cfg, cfg.token_cache_path)
+    auth.set_manual_token("TOK_DISC_HB")
+    limiter = ThreeTierRateLimiter(
+        cfg,
+        db,
+        disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+    )
+    client = FyersDataClient(cfg, auth, limiter)
+
+    # 1. [DISCOVER] heartbeat during contract enumeration
+    with respx.mock(assert_all_called=True) as mock:
+        async def _slow_contracts(_req: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(1.15)
+            return httpx.Response(
+                200,
+                json={"s": "ok", "data": {"contracts": {"futures": [], "options": ["NSE:NIFTY26DEC25000CE"]}}},
+            )
+
+        mock.get(URL_EXPIRED_CONTRACTS).mock(side_effect=_slow_contracts)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            async with client:
+                c_stats = await enumerate_contracts_for_pending_expiries(
+                    client, db, tier=1, concurrency=1, ignore_market_hours=True
+                )
+    assert c_stats["contracts_inserted"] == 1
+    assert any("[DISCOVER]" in r.message and "phase=contracts" in r.message for r in caplog.records)
+
+    # 2. [BLACKOUT] heartbeat + DiscoveryWindowPausedError resume + SIGTERM (stop_event) WAL-clean shutdown
+    clock = _FakeClock(datetime(2026, 12, 22, 16, 8, 50, tzinfo=_IST))  # 70s inside Tue blackout
+    auth2 = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.now, sleep_fn=clock.sleep)
+    auth2.set_manual_token("TOK_BLK")
+    limiter2 = ThreeTierRateLimiter(
+        cfg,
+        db,
+        now_fn=clock.now,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+        disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+    )
+    client2 = FyersDataClient(cfg, auth2, limiter2)
+    stop_ev = asyncio.Event()
+
+    async def _fake_disc_window(*_a: Any, **_kw: Any) -> dict[str, int]:
+        stop_ev.set()
+        raise DiscoveryWindowPausedError("blackout")
+
+    monkeypatch.setattr(cli, "run_discovery_pipeline", _fake_disc_window)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        await cli.run_continuous_loop(
+            client2,
+            db,
+            cfg,
+            tiers=[1],
+            ignore_market_hours=False,
+            stop_event=stop_ev,
+            sleep_fn=clock.sleep,
+        )
+
+    assert any("[BLACKOUT]" in r.message and "resume=16:10 IST" in r.message for r in caplog.records)
+    assert stop_ev.is_set()
+    assert db.quick_check() is True
+
+    # Mark an expiry IN_PROGRESS -> verify shutdown_pipeline_resources flushes + truncates WAL cleanly
+    await cli.shutdown_pipeline_resources(
+        stop_event=stop_ev,
+        active_task=None,
+        limiter=limiter2,
+        db=db,
+        client=client2,
+    )
+    shutdown_finalization_executor(wait=True)
+    # Reopen read-write DB cleanly to confirm zero corruption & clean WAL after teardown
+    db_verify = StateDB(cfg.db_path)
+    try:
+        assert db_verify.quick_check() is True
+    finally:
+        db_verify.close()
+
+
+async def test_run_loop_0001_ist_startup_then_0628_ist_proactive_refresh_once_per_day(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _make_config(tmp_path, ensure_dirs=True)
+    cfg.token_cache_path.write_text(
+        json.dumps(
+            {
+                "access_token": "STALE_DEC22_TOK",
+                "ist_date": "2026-12-22",
+                "proactive_refresh_ist_date": "2026-12-22",
+            }
+        ),
+        encoding="utf-8",
+    )
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    clock = _FakeClock(datetime(2026, 12, 23, 0, 1, 0, tzinfo=_IST))
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.now, sleep_fn=clock.sleep)
+    limiter = ThreeTierRateLimiter(
+        cfg,
+        db,
+        now_fn=clock.now,
+        monotonic_fn=clock.monotonic,
+        sleep_fn=clock.sleep,
+        disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+    )
+    client = FyersDataClient(cfg, auth, limiter)
+    stop_event = asyncio.Event()
+    login_log: list[tuple[str, Optional[str]]] = []
+
+    async def _spy_refresh(self_auth: AuthManager, _hc: Any, failed_token: Optional[str] = None) -> str:
+        tok = f"TOK_{len(login_log) + 1}"
+        login_log.append((datetime.fromtimestamp(clock.now(), tz=_IST).strftime("%H:%M"), failed_token))
+        self_auth._access_token = tok
+        self_auth._token_ist_date = "2026-12-23"
+        self_auth._token_generation += 1
+        return tok
+
+    async def _fake_discover(*_a: Any, **_kw: Any) -> dict[str, int]:
+        if auth.current_access_token is None:
+            await auth.refresh_access_token(client.http_client)
+        return {}
+
+    async def _fake_download(*_a: Any, **_kw: Any) -> dict[str, int]:
+        # After Cycle 1 finishes at 00:01, jump to 06:29 IST before entering [IDLE]
+        clock.wall_sec = datetime(2026, 12, 23, 6, 29, 0, tzinfo=_IST).timestamp()
+        return {"expiries_finalized": 0, "expiries_empty": 0, "expiries_failed": 0}
+
+    idle_ticks = 0
+
+    async def _test_sleep(sec: float) -> None:
+        nonlocal idle_ticks
+        await clock.sleep(sec)
+        # Wait until 06:33 proactive login has executed, then simulate re-checking inside 06:30 window & exit.
+        if len(login_log) >= 2:
+            idle_ticks += 1
+            if idle_ticks == 1:
+                clock.wall_sec = datetime(2026, 12, 23, 6, 30, 0, tzinfo=_IST).timestamp()
+            else:
+                stop_event.set()
+
+    monkeypatch.setattr(AuthManager, "refresh_access_token", _spy_refresh)
+    monkeypatch.setattr(cli, "run_discovery_pipeline", _fake_discover)
+    monkeypatch.setattr(cli, "run_download_loop", _fake_download)
+
+    await cli.run_continuous_loop(
+        client,
+        db,
+        cfg,
+        tiers=[1],
+        ignore_market_hours=False,
+        stop_event=stop_event,
+        sleep_fn=_test_sleep,
+        idle_poll_interval_sec=10.0,
+    )
+    assert len(login_log) == 2
+    assert login_log[0] == ("00:01", None)
+    assert login_log[1] == ("06:33", "TOK_1")
+    assert db.get_meta("proactive_refresh_ist_date") == "2026-12-23"
+    await client.aclose()
+    db.close()
+
+
+def test_retry_failed_preserves_done_shards_and_survives_cleanup_stale_staging_dirs(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, ensure_dirs=True)
+    env_path = tmp_path / ".env"
+    _write_env_file(env_path, cfg.data_root)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+
+    _, exp, cons = _seed_sample_expiry(
+        db,
+        tier=1,
+        expiry_date="2026-11-23",
+        exp_status=ExpiryStatus.FAILED,
+        contract_statuses=(ContractStatus.DONE, ContractStatus.NO_DATA, ContractStatus.FAILED),
+        row_counts=(12, 0, 0),
+    )
+    assert exp.expiry_id is not None
+    c_done, c_nodata, c_failed = cons
+    sdir = expiry_staging_dir(cfg.staging_dir, exp.expiry_id)
+    ts = int(datetime(2026, 11, 23, 10, 0, tzinfo=_IST).timestamp())
+    shard_path, rc, mn, mx = write_contract_staging_shard(
+        sdir,
+        c_done,
+        [(ts + i * 60, 100.0, 101.0, 99.0, 100.5, 100, 5000, 0.16, 0.5, 0.01, -4.0, 6.0) for i in range(12)],
+    )
+    assert rc == 12
+    db.update_contract_status(c_done.contract_id, ContractStatus.DONE, row_count=rc, min_ts=mn, max_ts=mx, chunks_fetched=1)  # type: ignore[arg-type]
+    shard_bytes_before = shard_path.read_bytes()
+    db.close()
+
+    assert cli.main(["--env-file", str(env_path), "retry-failed", "--tiers", "1"]) == 0
+
+    with StateDB(cfg.db_path) as check_db:
+        cleanup_stale_staging_dirs(check_db, cfg.staging_dir)
+        assert check_db.get_expiry_by_id(exp.expiry_id).status == ExpiryStatus.PENDING  # type: ignore[union-attr]
+        assert len(check_db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.DONE])) == 1
+        assert len(check_db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.NO_DATA])) == 1
+        rem_pending = check_db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.PENDING])
+        assert len(rem_pending) == 1 and rem_pending[0].contract_id == c_failed.contract_id
+        assert shard_path.is_file()
+        assert shard_path.read_bytes() == shard_bytes_before
+        assert shard_path_for_contract(sdir, c_done) == shard_path

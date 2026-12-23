@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import date
 import logging
 import math
 import random
@@ -12,7 +13,7 @@ from typing import Any, Awaitable, Callable, Iterable, Optional
 import httpx
 
 from src.auth import AuthFatalError, AuthManager, _redact_secrets
-from src.config import AppConfig
+from src.config import AppConfig, format_memory_usage
 from src.models import ErrorClass
 from src.rate_limiter import (
     PipelinePausedError,
@@ -26,6 +27,27 @@ URL_EXPIRED_CONTRACTS = "https://api-t1.fyers.in/data/history/fno/expired/underl
 URL_EXPIRED_CANDLES = "https://api-t1.fyers.in/data/history/fno/expired/historical-data"
 
 DEFAULT_MAX_RETRIES = 5
+DEFAULT_CLIENT_ROTATION_COOLDOWN_SEC = 15.0
+UPSTREAM_FAILURE_THRESHOLD = 3
+UPSTREAM_BACKOFF_TIERS_SEC: tuple[float, ...] = (60.0, 180.0, 300.0)
+UPSTREAM_SLICE_SEC = 1.5
+
+_STALE_POOL_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadError,
+    httpx.CloseError,
+)
+_TIMEOUT_HTTP_CODES = frozenset((504, 524))
+
+
+class UpstreamWindowYieldError(RuntimeError):
+    """Raised when an upstream outage wait yields cleanly to IST blackout or auth windows."""
+
+
+class UpstreamShutdownError(RuntimeError):
+    """Raised when shutdown (SIGTERM/stop_event) interrupts an upstream wait cleanly."""
 
 TOKEN_EXPIRED_CODES = frozenset((-8, -15, -16, -17))
 RATE_LIMITED_CODES = frozenset((-429, -360))
@@ -47,6 +69,8 @@ class ParsedCandles:
     rows: list[tuple[Any, ...]]  # 12-tuple: epoch_s, o, h, l, c, vol, oi, iv, delta, gamma, theta, vega
     raw_code: Optional[int]
     message: str
+    http_status: Optional[int] = None
+    is_timeout: bool = False
 
 
 def _coerce_code(raw: Any) -> Optional[int]:
@@ -141,7 +165,7 @@ def classify_fyers_response(
     if status_code == 429 or raw_code in RATE_LIMITED_CODES:
         return ErrorClass.RATE_LIMITED, raw_code, safe_msg
 
-    if status_code >= 500:
+    if status_code >= 500 or status_code == 408:
         return ErrorClass.TRANSIENT, raw_code, safe_msg
 
     if status_code == 422 or raw_code in PERMANENT_INVALID_CODES:
@@ -166,7 +190,7 @@ def classify_fyers_response(
 
 
 class FyersDataClient:
-    """Shared async HTTP/2 FYERS gateway with rate limiting, TOTP refresh, and retries."""
+    """Shared async HTTP FYERS gateway with refcounted pool swap, outage breaker, rate limiting, and TOTP refresh."""
 
     def __init__(
         self,
@@ -180,6 +204,11 @@ class FyersDataClient:
         timeout: Optional[httpx.Timeout] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         client: Optional[httpx.AsyncClient] = None,
+        client_factory: Optional[Callable[[], httpx.AsyncClient]] = None,
+        stop_event: Optional[asyncio.Event] = None,
+        ignore_market_hours: bool = False,
+        proactive_auth_check_fn: Optional[Callable[[], bool]] = None,
+        rotation_cooldown_sec: float = DEFAULT_CLIENT_ROTATION_COOLDOWN_SEC,
     ) -> None:
         if max_retries < 0:
             raise ValueError(f"max_retries must be >= 0, got {max_retries}")
@@ -190,34 +219,159 @@ class FyersDataClient:
         self._sleep_fn = sleep_fn
         self._jitter_fn = jitter_fn
         self._max_retries = int(max_retries)
-        self._timeout = timeout or httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
+        self._timeout = timeout or httpx.Timeout(
+            connect=10.0,
+            read=float(config.http_read_timeout_sec),
+            write=10.0,
+            pool=10.0,
+        )
         self._transport = transport
         self._client = client
         self._owns_client = client is None
+        self._client_factory = client_factory
+        self._stop_event = stop_event
+        self._ignore_market_hours = bool(ignore_market_hours)
+        self._proactive_auth_check_fn = proactive_auth_check_fn
+        self._rotation_cooldown_sec = max(0.0, float(rotation_cooldown_sec))
+
+        # Reference-counted client pool state
+        self._client_lock: Optional[asyncio.Lock] = None
+        self._client_generation: int = 0
+        self._client_refs: dict[int, int] = {}
+        self._retiring_clients: dict[int, httpx.AsyncClient] = {}
+        self._last_rotation_mono: Optional[float] = None
+        self._rotation_count: int = 0
+
+        # Shared upstream outage circuit-breaker (independent of 429 rate_limit_hits and PAUSE)
+        self._breaker_lock: Optional[asyncio.Lock] = None
+        self._consecutive_upstream_failures: int = 0
+        self._breaker_state: str = "CLOSED"  # CLOSED | OPEN | HALF_OPEN
+        self._breaker_tier: int = 0
+        self._breaker_cooldown_until: Optional[float] = None
+        self._breaker_probe_in_flight: bool = False
+        self._breaker_reason: str = ""
+        self._breaker_last_log_mono: Optional[float] = None
+
+    def bind_runtime(
+        self,
+        *,
+        stop_event: Optional[asyncio.Event] = None,
+        ignore_market_hours: Optional[bool] = None,
+        proactive_auth_check_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Bind runtime stop event and window-awareness callbacks cleanly."""
+        if stop_event is not None:
+            self._stop_event = stop_event
+        if ignore_market_hours is not None:
+            self._ignore_market_hours = bool(ignore_market_hours)
+        if proactive_auth_check_fn is not None:
+            self._proactive_auth_check_fn = proactive_auth_check_fn
+
+    def _get_client_lock(self) -> asyncio.Lock:
+        if self._client_lock is None:
+            self._client_lock = asyncio.Lock()
+        return self._client_lock
+
+    def _get_breaker_lock(self) -> asyncio.Lock:
+        if self._breaker_lock is None:
+            self._breaker_lock = asyncio.Lock()
+        return self._breaker_lock
 
     @property
     def http_client(self) -> httpx.AsyncClient:
         """Return the active shared ``httpx.AsyncClient``, initializing it if needed."""
         return self._ensure_client()
 
+    def _build_async_client(self) -> httpx.AsyncClient:
+        if self._client_factory is not None:
+            return self._client_factory()
+        pool_cap = max(self._config.max_concurrency, self._config.mcx_max_concurrency)
+        if self._config.use_http2:
+            max_connections = pool_cap + 2
+            max_keepalive_connections = pool_cap
+        else:
+            http1_pool = max(20, self._config.max_concurrency + 4, pool_cap + 4)
+            max_connections = http1_pool
+            max_keepalive_connections = http1_pool
+        limits = httpx.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
+            keepalive_expiry=20.0,
+        )
+        kwargs: dict[str, Any] = {
+            "http2": self._config.use_http2,
+            "limits": limits,
+            "timeout": self._timeout,
+        }
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return httpx.AsyncClient(**kwargs)
+
     def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            pool_cap = max(self._config.max_concurrency, self._config.mcx_max_concurrency)
-            limits = httpx.Limits(
-                max_connections=pool_cap + 2,
-                max_keepalive_connections=pool_cap,
-                keepalive_expiry=30.0,
-            )
-            kwargs: dict[str, Any] = {
-                "http2": self._config.use_http2,
-                "limits": limits,
-                "timeout": self._timeout,
-            }
-            if self._transport is not None:
-                kwargs["transport"] = self._transport
-            self._client = httpx.AsyncClient(**kwargs)
+            self._client = self._build_async_client()
             self._owns_client = True
         return self._client
+
+    async def _checkout_client(self) -> tuple[httpx.AsyncClient, int]:
+        async with self._get_client_lock():
+            active = self._ensure_client()
+            gen = self._client_generation
+            self._client_refs[gen] = self._client_refs.get(gen, 0) + 1
+            return active, gen
+
+    async def _checkin_client(self, gen: int) -> None:
+        to_close: Optional[httpx.AsyncClient] = None
+        async with self._get_client_lock():
+            cur = self._client_refs.get(gen, 0)
+            if cur > 1:
+                self._client_refs[gen] = cur - 1
+                return
+            self._client_refs.pop(gen, None)
+            to_close = self._retiring_clients.pop(gen, None)
+        if to_close is not None:
+            await to_close.aclose()
+
+    async def _rotate_client(self, reason: str, *, force: bool = False) -> bool:
+        """Swap active pool cleanly, closing old client only when in-flight refcount reaches 0."""
+        close_now: Optional[httpx.AsyncClient] = None
+        old_gen = -1
+        new_gen = -1
+        pending_siblings = 0
+        async with self._get_client_lock():
+            if not self._owns_client or self._client is None:
+                return False
+            now_mono = self._limiter._monotonic()
+            if (
+                not force
+                and self._last_rotation_mono is not None
+                and (now_mono - self._last_rotation_mono) < self._rotation_cooldown_sec
+            ):
+                return False
+            old_client = self._client
+            old_gen = self._client_generation
+            self._client = self._build_async_client()
+            self._client_generation += 1
+            new_gen = self._client_generation
+            self._last_rotation_mono = now_mono
+            self._rotation_count += 1
+            pending_siblings = self._client_refs.get(old_gen, 0)
+            if pending_siblings <= 0:
+                self._client_refs.pop(old_gen, None)
+                close_now = old_client
+            else:
+                self._retiring_clients[old_gen] = old_client
+
+        logger.warning(
+            "Rotated HTTP client pool (gen=%d->%d, deferred_siblings=%d): %s",
+            old_gen,
+            new_gen,
+            pending_siblings,
+            reason,
+        )
+        if close_now is not None:
+            await close_now.aclose()
+        return True
 
     async def __aenter__(self) -> FyersDataClient:
         self._ensure_client()
@@ -227,11 +381,21 @@ class FyersDataClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Flush rate-limiter metrics and close the owned ``httpx.AsyncClient``."""
+        """Flush rate-limiter metrics and close owned active and retiring HTTP clients."""
         self._limiter.flush_daily_counter()
-        if self._client is not None and self._owns_client:
-            await self._client.aclose()
-            self._client = None
+        clients_to_close: list[httpx.AsyncClient] = []
+        async with self._get_client_lock():
+            if self._client is not None and self._owns_client:
+                clients_to_close.append(self._client)
+                self._client = None
+            clients_to_close.extend(self._retiring_clients.values())
+            self._retiring_clients.clear()
+            self._client_refs.clear()
+        for c in clients_to_close:
+            try:
+                await c.aclose()
+            except Exception as exc:
+                logger.debug("Ignoring client close error during shutdown: %s", exc)
 
     async def _sleep(self, seconds: float) -> None:
         if seconds <= 0.0:
@@ -239,7 +403,178 @@ class FyersDataClient:
         if self._sleep_fn is not None:
             await self._sleep_fn(seconds)
             return
+        if self._stop_event is not None:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+            except asyncio.TimeoutError:
+                pass
+            return
         await asyncio.sleep(seconds)
+
+    def _needs_proactive_auth(self) -> bool:
+        if self._proactive_auth_check_fn is not None:
+            return bool(self._proactive_auth_check_fn())
+        today_str = self._limiter.now_ist().date().isoformat()
+        return getattr(self._auth, "proactive_refresh_ist_date", None) != today_str
+
+    def _check_upstream_interrupts(self) -> None:
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise UpstreamShutdownError("Shutdown requested during upstream wait")
+        pause_reason = self._limiter.pause_file_reason()
+        if pause_reason is not None:
+            raise PipelinePausedError(f"Pipeline paused: {pause_reason}")
+        if not self._ignore_market_hours and self._limiter.is_market_blackout_now():
+            raise UpstreamWindowYieldError("Market-hours blackout started during upstream outage wait")
+        if (
+            not self._ignore_market_hours
+            and self._limiter.is_auth_window_now()
+            and self._needs_proactive_auth()
+        ):
+            raise UpstreamWindowYieldError(
+                "Proactive 06:28-06:33 IST auth window active during upstream outage wait"
+            )
+
+    def _format_upstream_wait_log(
+        self,
+        *,
+        reason: str,
+        failures: int,
+        sleep_sec: float,
+        tier_idx: int,
+    ) -> str:
+        return (
+            f"[UPSTREAM_WAIT] reason={reason} consecutive_failures={failures} "
+            f"sleep={sleep_sec:.0f}s tier={tier_idx + 1}/{len(UPSTREAM_BACKOFF_TIERS_SEC)} "
+            f"mem={format_memory_usage()}"
+        )
+
+    async def _enter_upstream_gate(self) -> bool:
+        """Block cleanly during upstream outage cooldowns; return True if selected as single half-open probe."""
+        log_interval = int(self._config.progress_log_interval_sec)
+        while True:
+            self._check_upstream_interrupts()
+            sleep_for = 0.0
+            log_msg: Optional[str] = None
+            async with self._get_breaker_lock():
+                if self._breaker_state == "CLOSED":
+                    return False
+
+                now_mono = self._limiter._monotonic()
+                if self._breaker_state == "OPEN":
+                    until = self._breaker_cooldown_until if self._breaker_cooldown_until is not None else now_mono
+                    rem = until - now_mono
+                    if rem > 1e-6:
+                        sleep_for = min(rem, UPSTREAM_SLICE_SEC)
+                        if log_interval > 0 and (
+                            self._breaker_last_log_mono is None
+                            or (now_mono - self._breaker_last_log_mono) >= float(log_interval)
+                        ):
+                            self._breaker_last_log_mono = now_mono
+                            log_msg = self._format_upstream_wait_log(
+                                reason=self._breaker_reason or "upstream_error",
+                                failures=self._consecutive_upstream_failures,
+                                sleep_sec=rem,
+                                tier_idx=self._breaker_tier,
+                            )
+                    else:
+                        self._breaker_state = "HALF_OPEN"
+                        self._breaker_probe_in_flight = True
+                        return True
+                elif self._breaker_state == "HALF_OPEN":
+                    if not self._breaker_probe_in_flight:
+                        self._breaker_probe_in_flight = True
+                        return True
+                    sleep_for = min(0.25, UPSTREAM_SLICE_SEC)
+
+            if log_msg is not None:
+                logger.warning("%s", log_msg)
+            await self._sleep(sleep_for)
+
+    async def _record_upstream_success(self, *, is_probe: bool = False) -> None:
+        was_recovering = False
+        async with self._get_breaker_lock():
+            if not is_probe and self._breaker_state != "CLOSED":
+                return
+            was_recovering = self._breaker_state != "CLOSED" or self._consecutive_upstream_failures > 0
+            self._consecutive_upstream_failures = 0
+            self._breaker_state = "CLOSED"
+            self._breaker_tier = 0
+            self._breaker_cooldown_until = None
+            self._breaker_probe_in_flight = False
+            self._breaker_reason = ""
+            self._breaker_last_log_mono = None
+        if was_recovering:
+            logger.info("[UPSTREAM_RECOVERED] Circuit-breaker reset to CLOSED mem=%s", format_memory_usage())
+
+    async def _handle_upstream_exhaustion(
+        self,
+        *,
+        reason: str,
+        count_for_breaker: bool,
+        is_probe: bool,
+        should_rotate: bool,
+    ) -> bool:
+        """Record distinct upstream exhaustion/probe failure. Return True if caller should stay in breaker loop."""
+        trip_log: Optional[str] = None
+        need_rotate = False
+        stay_in_gate = False
+
+        async with self._get_breaker_lock():
+            now_mono = self._limiter._monotonic()
+            if is_probe:
+                self._breaker_probe_in_flight = False
+                self._consecutive_upstream_failures += 1
+                if self._breaker_state == "OPEN":
+                    stay_in_gate = True
+                else:
+                    self._breaker_tier = min(self._breaker_tier + 1, len(UPSTREAM_BACKOFF_TIERS_SEC) - 1)
+                    backoff_sec = UPSTREAM_BACKOFF_TIERS_SEC[self._breaker_tier]
+                    self._breaker_state = "OPEN"
+                    self._breaker_cooldown_until = now_mono + backoff_sec
+                    self._breaker_reason = reason
+                    self._breaker_last_log_mono = now_mono
+                    trip_log = self._format_upstream_wait_log(
+                        reason=reason,
+                        failures=self._consecutive_upstream_failures,
+                        sleep_sec=backoff_sec,
+                        tier_idx=self._breaker_tier,
+                    )
+                    need_rotate = should_rotate
+                    stay_in_gate = True
+            elif self._breaker_state != "CLOSED":
+                # Breaker already active from sibling; enter shared wait instead of marking contract FAILED.
+                stay_in_gate = True
+            elif count_for_breaker:
+                self._consecutive_upstream_failures += 1
+                if self._consecutive_upstream_failures >= UPSTREAM_FAILURE_THRESHOLD:
+                    self._breaker_tier = 0
+                    backoff_sec = UPSTREAM_BACKOFF_TIERS_SEC[self._breaker_tier]
+                    self._breaker_state = "OPEN"
+                    self._breaker_cooldown_until = now_mono + backoff_sec
+                    self._breaker_probe_in_flight = False
+                    self._breaker_reason = reason
+                    self._breaker_last_log_mono = now_mono
+                    trip_log = self._format_upstream_wait_log(
+                        reason=reason,
+                        failures=self._consecutive_upstream_failures,
+                        sleep_sec=backoff_sec,
+                        tier_idx=self._breaker_tier,
+                    )
+                    need_rotate = True
+                    stay_in_gate = True
+
+        if need_rotate:
+            await self._rotate_client(f"upstream breaker: {reason}", force=True)
+        if trip_log is not None:
+            logger.warning("%s", trip_log)
+        return stay_in_gate
+
+    async def _release_aborted_probe(self) -> None:
+        async with self._get_breaker_lock():
+            if self._breaker_state == "HALF_OPEN" and self._breaker_probe_in_flight:
+                self._breaker_probe_in_flight = False
+                self._breaker_state = "OPEN"
+                self._breaker_cooldown_until = self._limiter._monotonic()
 
     def _jitter(self, low: float, high: float) -> float:
         if self._jitter_fn is not None:
@@ -267,122 +602,284 @@ class FyersDataClient:
             return auth_val.partition(":")[2] or None
         return None
 
+    async def _handle_transient_failure(
+        self,
+        *,
+        is_probe: bool,
+        reason: str,
+        is_timeout_err: bool,
+        stale_pool: bool,
+        retry_attempt: int,
+        timeout_failures: int,
+        read_retry_cap: int,
+        max_read_timeout_retries: Optional[int],
+        count_timeout_as_outage: bool,
+    ) -> tuple[bool, bool, int, int, Optional[float]]:
+        """Process a transport or HTTP 5xx/non-JSON transient failure.
+
+        Returns ``(should_return_transient, reset_probe_active, new_retry_attempt, new_timeout_failures, sleep_delay)``.
+        """
+        if is_probe:
+            await self._handle_upstream_exhaustion(
+                reason=reason,
+                count_for_breaker=True,
+                is_probe=True,
+                should_rotate=stale_pool,
+            )
+            return False, False, retry_attempt, timeout_failures, None
+
+        new_timeout_failures = timeout_failures + (1 if is_timeout_err else 0)
+        fast_timeout_mode = is_timeout_err and max_read_timeout_retries is not None
+        exhausted = (
+            new_timeout_failures > read_retry_cap
+            if fast_timeout_mode
+            else retry_attempt >= self._max_retries
+        )
+        if exhausted:
+            breaker_eligible = (not is_timeout_err) or count_timeout_as_outage
+            stay_in_gate = await self._handle_upstream_exhaustion(
+                reason=reason,
+                count_for_breaker=breaker_eligible,
+                is_probe=False,
+                should_rotate=stale_pool,
+            )
+            if stay_in_gate:
+                return False, False, 0, 0, None
+            return True, False, retry_attempt, new_timeout_failures, None
+
+        base = float(2**retry_attempt)
+        delay = base + self._jitter(0.0, 0.25 * base)
+        return False, False, retry_attempt + 1, new_timeout_failures, delay
+
     async def _get_with_retry(
         self,
         url: str,
         params: dict[str, Any],
-    ) -> tuple[ErrorClass, Optional[dict[str, Any]], Optional[int], str]:
-        """Execute GET with rate-limiter permits, single-flight 401 refresh, 429 cooldown, and 5xx backoff."""
+        *,
+        max_read_timeout_retries: Optional[int] = None,
+        count_timeout_as_outage: bool = True,
+    ) -> tuple[ErrorClass, Optional[dict[str, Any]], Optional[int], str, Optional[int], bool]:
+        """Execute GET with refcounted pool swap, outage breaker, rate limits, TOTP refresh, and retries."""
         pause_reason = self._limiter.pause_file_reason()
         if pause_reason is not None:
             raise PipelinePausedError(f"Pipeline paused: {pause_reason}")
 
-        client = self._ensure_client()
+        self._ensure_client()
         auth_refreshed_once = False
+        read_retry_cap = (
+            min(self._max_retries, max(0, int(max_read_timeout_retries)))
+            if max_read_timeout_retries is not None
+            else self._max_retries
+        )
+
+        def _trip_auth_pause(exc: AuthFatalError) -> None:
+            safe_reason = _redact_secrets(str(exc), self._secrets(self._auth.current_access_token))
+            self._limiter.write_pause_file(f"FATAL AUTH ERROR: {safe_reason}")
 
         try:
             self._auth.get_auth_header()
         except AuthFatalError:
-            await self._auth.refresh_access_token(client)
+            active_client, client_gen = await self._checkout_client()
+            try:
+                await self._auth.refresh_access_token(active_client)
+            except AuthFatalError as exc:
+                _trip_auth_pause(exc)
+                raise
+            finally:
+                await self._checkin_client(client_gen)
             auth_refreshed_once = True
 
         retry_attempt = 0
+        timeout_failures = 0
         while True:
-            await self._limiter.acquire()
-
-            headers = self._auth.get_auth_header()
-            used_token = self._extract_token(headers)
-            secrets = self._secrets(used_token)
-
+            is_probe = await self._enter_upstream_gate()
+            probe_active = is_probe
             try:
-                response = await client.get(url, params=params, headers=headers)
-            except (httpx.TransportError, httpx.DecodingError) as exc:
-                safe_exc = _redact_secrets(f"{type(exc).__name__}: {exc}", secrets)
-                if retry_attempt >= self._max_retries:
-                    logger.error(
-                        "HTTP transport error exhausted retries (%d/%d) for %s: %s",
-                        retry_attempt,
-                        self._max_retries,
-                        url,
-                        safe_exc,
+                await self._limiter.acquire()
+                if not is_probe and self._breaker_state != "CLOSED":
+                    continue
+
+                headers = self._auth.get_auth_header()
+                used_token = self._extract_token(headers)
+                secrets = self._secrets(used_token)
+
+                active_client, client_gen = await self._checkout_client()
+                transport_exc: Optional[Exception] = None
+                response: Optional[httpx.Response] = None
+                try:
+                    response = await active_client.get(url, params=params, headers=headers)
+                except (httpx.TransportError, httpx.DecodingError) as exc:
+                    transport_exc = exc
+                finally:
+                    await self._checkin_client(client_gen)
+
+                if transport_exc is not None:
+                    safe_exc = _redact_secrets(f"{type(transport_exc).__name__}: {transport_exc}", secrets)
+                    is_timeout_err = isinstance(transport_exc, httpx.ReadTimeout)
+                    stale_pool = isinstance(transport_exc, _STALE_POOL_ERRORS)
+                    if stale_pool:
+                        await self._rotate_client(type(transport_exc).__name__)
+
+                    should_ret, next_probe, retry_attempt, timeout_failures, delay = (
+                        await self._handle_transient_failure(
+                            is_probe=is_probe,
+                            reason=type(transport_exc).__name__,
+                            is_timeout_err=is_timeout_err,
+                            stale_pool=stale_pool,
+                            retry_attempt=retry_attempt,
+                            timeout_failures=timeout_failures,
+                            read_retry_cap=read_retry_cap,
+                            max_read_timeout_retries=max_read_timeout_retries,
+                            count_timeout_as_outage=count_timeout_as_outage,
+                        )
                     )
-                    return ErrorClass.TRANSIENT, None, None, safe_exc
-                base = float(2**retry_attempt)
-                delay = base + self._jitter(0.0, 0.25 * base)
-                retry_attempt += 1
-                logger.warning(
-                    "HTTP transport error (%s), retry %d/%d in %.2fs.",
-                    safe_exc,
-                    retry_attempt,
-                    self._max_retries,
-                    delay,
+                    probe_active = next_probe
+                    if should_ret:
+                        cap = (
+                            read_retry_cap
+                            if (is_timeout_err and max_read_timeout_retries is not None)
+                            else self._max_retries
+                        )
+                        logger.error(
+                            "HTTP transport error exhausted retries (%d/%d) for %s: %s",
+                            retry_attempt if max_read_timeout_retries is None else cap,
+                            cap,
+                            url,
+                            safe_exc,
+                        )
+                        return ErrorClass.TRANSIENT, None, None, safe_exc, None, is_timeout_err
+                    if delay is not None:
+                        cap = (
+                            read_retry_cap
+                            if (is_timeout_err and max_read_timeout_retries is not None)
+                            else self._max_retries
+                        )
+                        logger.warning(
+                            "HTTP transport error (%s), retry %d/%d in %.2fs.",
+                            safe_exc,
+                            retry_attempt if max_read_timeout_retries is None else min(retry_attempt, cap),
+                            cap,
+                            delay,
+                        )
+                        await self._sleep(delay)
+                    continue
+
+                assert response is not None
+                resp_status = int(response.status_code)
+                payload: Optional[dict[str, Any]] = None
+                default_msg = ""
+                try:
+                    decoded = response.json()
+                    if isinstance(decoded, dict):
+                        payload = decoded
+                    else:
+                        default_msg = f"Unexpected JSON payload type: {type(decoded).__name__}"
+                    del decoded
+                except ValueError:
+                    default_msg = f"Invalid JSON response (HTTP {resp_status})"
+                del response
+
+                status, raw_code, message = classify_fyers_response(
+                    resp_status,
+                    payload,
+                    secrets=secrets,
+                    default_message=default_msg,
                 )
-                await self._sleep(delay)
-                continue
 
-            payload: Optional[dict[str, Any]] = None
-            default_msg = ""
-            try:
-                decoded = response.json()
-                if isinstance(decoded, dict):
-                    payload = decoded
-                else:
-                    default_msg = f"Unexpected JSON payload type: {type(decoded).__name__}"
-            except ValueError:
-                default_msg = f"Invalid JSON response (HTTP {response.status_code})"
-
-            status, raw_code, message = classify_fyers_response(
-                response.status_code,
-                payload,
-                secrets=secrets,
-                default_message=default_msg,
-            )
-
-            if status == ErrorClass.TOKEN_EXPIRED:
-                if auth_refreshed_once:
-                    raise AuthFatalError(
-                        "FYERS request still rejected after TOTP token refresh "
-                        f"({message or f'HTTP {response.status_code}'})."
+                if status == ErrorClass.TRANSIENT:
+                    is_timeout_err = resp_status in _TIMEOUT_HTTP_CODES
+                    reason_tag = f"HTTP_{resp_status}" if payload is not None or resp_status >= 500 else f"HTTP_{resp_status}_NON_JSON"
+                    should_ret, next_probe, retry_attempt, timeout_failures, delay = (
+                        await self._handle_transient_failure(
+                            is_probe=is_probe,
+                            reason=reason_tag,
+                            is_timeout_err=is_timeout_err,
+                            stale_pool=False,
+                            retry_attempt=retry_attempt,
+                            timeout_failures=timeout_failures,
+                            read_retry_cap=read_retry_cap,
+                            max_read_timeout_retries=max_read_timeout_retries,
+                            count_timeout_as_outage=count_timeout_as_outage,
+                        )
                     )
-                logger.warning(
-                    "FYERS token expired/rejected (%s); acquiring single-flight refresh.",
-                    message or f"HTTP {response.status_code}",
-                )
-                await self._auth.refresh_access_token(client, failed_token=used_token)
-                auth_refreshed_once = True
-                continue
+                    probe_active = next_probe
+                    if should_ret:
+                        return (
+                            ErrorClass.TRANSIENT,
+                            payload,
+                            raw_code,
+                            message or f"HTTP {resp_status}",
+                            resp_status,
+                            is_timeout_err,
+                        )
+                    if delay is not None:
+                        cap = (
+                            read_retry_cap
+                            if (is_timeout_err and max_read_timeout_retries is not None)
+                            else self._max_retries
+                        )
+                        logger.warning(
+                            "Transient FYERS HTTP %d (%s); retry %d/%d in %.2fs.",
+                            resp_status,
+                            message or "upstream error",
+                            retry_attempt if max_read_timeout_retries is None else min(retry_attempt, cap),
+                            cap,
+                            delay,
+                        )
+                        await self._sleep(delay)
+                    continue
 
-            if status == ErrorClass.RATE_LIMITED:
-                if raw_code == -360:
+                await self._record_upstream_success(is_probe=is_probe)
+                probe_active = False
+
+                if status == ErrorClass.TOKEN_EXPIRED:
+                    if auth_refreshed_once:
+                        fatal = AuthFatalError(
+                            "FYERS request still rejected after TOTP token refresh "
+                            f"({message or f'HTTP {resp_status}'})."
+                        )
+                        _trip_auth_pause(fatal)
+                        raise fatal
                     logger.warning(
-                        "FYERS Prime-plan rate/concurrency limit hit (code=-360): %s",
-                        message or "rate limit",
+                        "FYERS token expired/rejected (%s); acquiring single-flight refresh.",
+                        message or f"HTTP {resp_status}",
                     )
-                if retry_attempt >= self._max_retries:
+                    refresh_client, refresh_gen = await self._checkout_client()
+                    try:
+                        await self._auth.refresh_access_token(refresh_client, failed_token=used_token)
+                    except AuthFatalError as exc:
+                        _trip_auth_pause(exc)
+                        raise
+                    finally:
+                        await self._checkin_client(refresh_gen)
+                    auth_refreshed_once = True
+                    continue
+
+                if status == ErrorClass.RATE_LIMITED:
+                    if raw_code == -360:
+                        logger.warning(
+                            "FYERS Prime-plan rate/concurrency limit hit (code=-360): %s",
+                            message or "rate limit",
+                        )
+                    if retry_attempt >= self._max_retries:
+                        await self._limiter.trigger_cooldown()
+                        return (
+                            ErrorClass.RATE_LIMITED,
+                            payload,
+                            raw_code,
+                            message or "Rate limited",
+                            resp_status,
+                            False,
+                        )
+                    retry_attempt += 1
                     await self._limiter.trigger_cooldown()
-                    return ErrorClass.RATE_LIMITED, payload, raw_code, message or "Rate limited"
-                retry_attempt += 1
-                await self._limiter.trigger_cooldown()
-                continue
+                    continue
 
-            if status == ErrorClass.TRANSIENT:
-                if retry_attempt >= self._max_retries:
-                    return ErrorClass.TRANSIENT, payload, raw_code, message or f"HTTP {response.status_code}"
-                base = float(2**retry_attempt)
-                delay = base + self._jitter(0.0, 0.25 * base)
-                retry_attempt += 1
-                logger.warning(
-                    "Transient FYERS HTTP %d (%s); retry %d/%d in %.2fs.",
-                    response.status_code,
-                    message or "upstream error",
-                    retry_attempt,
-                    self._max_retries,
-                    delay,
-                )
-                await self._sleep(delay)
-                continue
-
-            return status, payload, raw_code, message
+                return status, payload, raw_code, message, resp_status, False
+            except BaseException:
+                if probe_active:
+                    await self._release_aborted_probe()
+                raise
 
     async def get_expiry_dates(
         self,
@@ -397,7 +894,11 @@ class FyersDataClient:
             "range_to": range_to,
             "date_format": 1,
         }
-        status, payload, _, message = await self._get_with_retry(URL_EXPIRY_DATES, params)
+        status, payload, _, message, _, _ = await self._get_with_retry(
+            URL_EXPIRY_DATES,
+            params,
+            count_timeout_as_outage=True,
+        )
         if status != ErrorClass.SUCCESS or not isinstance(payload, dict):
             return status, [], [], message
 
@@ -424,7 +925,11 @@ class FyersDataClient:
             "symbol": symbol,
             "expiry_date": expiry_date,
         }
-        status, payload, _, message = await self._get_with_retry(URL_EXPIRED_CONTRACTS, params)
+        status, payload, _, message, _, _ = await self._get_with_retry(
+            URL_EXPIRED_CONTRACTS,
+            params,
+            count_timeout_as_outage=True,
+        )
         if status != ErrorClass.SUCCESS or not isinstance(payload, dict):
             return status, [], [], message
 
@@ -448,6 +953,7 @@ class FyersDataClient:
         range_to: str,
         include_greeks: bool,
         resolution: str = "1",
+        max_read_timeout_retries: Optional[int] = None,
     ) -> ParsedCandles:
         """Fetch historical expired F&O candles, enforcing the no-Greeks rule on FUT and MCX."""
         symbol_upper = contract_symbol.strip().upper()
@@ -468,16 +974,37 @@ class FyersDataClient:
         if include_greeks:
             params["include_greeks"] = 1
 
-        status, payload, raw_code, message = await self._get_with_retry(URL_EXPIRED_CANDLES, params)
+        try:
+            span_days = (date.fromisoformat(range_to) - date.fromisoformat(range_from)).days + 1
+        except ValueError:
+            span_days = 1
+        count_timeout_as_outage = not (resolution == "1" and span_days > 14)
+
+        status, payload, raw_code, message, resp_status, is_timeout = await self._get_with_retry(
+            URL_EXPIRED_CANDLES,
+            params,
+            max_read_timeout_retries=max_read_timeout_retries,
+            count_timeout_as_outage=count_timeout_as_outage,
+        )
         if status != ErrorClass.SUCCESS or not isinstance(payload, dict):
-            return ParsedCandles(status=status, rows=[], raw_code=raw_code, message=message)
+            return ParsedCandles(
+                status=status,
+                rows=[],
+                raw_code=raw_code,
+                message=message,
+                http_status=resp_status,
+                is_timeout=is_timeout,
+            )
 
         parsed = self.parse_candle_payload(payload)
+        del payload
         return ParsedCandles(
             status=parsed.status,
             rows=parsed.rows,
             raw_code=parsed.raw_code if parsed.raw_code is not None else raw_code,
             message=parsed.message or message,
+            http_status=resp_status,
+            is_timeout=False,
         )
 
     @staticmethod

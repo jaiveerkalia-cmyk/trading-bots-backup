@@ -859,3 +859,136 @@ def test_cli_filters_exchange_underlying_tier_sample(tmp_path: Path, capsys) -> 
     assert sample_rep["ok"] is True
     assert sample_rep["audited_finalized"] == 2
     assert sample_rep["orphan_files"] == []
+
+
+def test_cas_cutoff_eras_futures_preopen_muhurat_and_tail_visibility(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    u_nifty = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "FO_MASTER")
+    try:
+        # 1. Valid multi-era bars + FUT 09:00-09:14 preopen + 2025-10-21 & 2026-11-08 Muhurat sessions
+        _seed_contract_and_finalize(
+            db,
+            cfg,
+            u_nifty,
+            "2026-12-15",
+            [
+                {
+                    "symbol": "NSE:NIFTY26DECFUT",
+                    "instrument_type": InstrumentType.FUT,
+                    "right": OptionRight.XX,
+                    "strike": 0.0,
+                    "supports_greeks": False,
+                    "rows": [
+                        *_make_bars(datetime(2025, 7, 15, 9, 0, tzinfo=IST_TIMEZONE), 5, with_greeks=False),   # FUT preopen 09:00..09:04 OK
+                        *_make_bars(datetime(2025, 7, 15, 15, 25, tzinfo=IST_TIMEZONE), 5, with_greeks=False),  # pre-Aug3 up to 15:29 OK
+                        *_make_bars(datetime(2025, 10, 21, 13, 45, tzinfo=IST_TIMEZONE), 5, with_greeks=False), # 2025 Muhurat 13:45-14:45 OK
+                        *_make_bars(datetime(2026, 9, 10, 15, 35, tzinfo=IST_TIMEZONE), 5, with_greeks=False),  # Aug3-Dec6 up to 15:39 OK
+                        *_make_bars(datetime(2026, 11, 8, 14, 20, tzinfo=IST_TIMEZONE), 5, with_greeks=False),  # 2026 Sunday Muhurat 14:20-15:40 OK
+                        *_make_bars(datetime(2026, 12, 8, 15, 40, tzinfo=IST_TIMEZONE), 5, with_greeks=False),  # >=Dec7 up to 15:44 OK
+                    ],
+                },
+                {
+                    "symbol": "NSE:NIFTY26DEC25000CE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.CE,
+                    "strike": 25000.0,
+                    "supports_greeks": True,
+                    "rows": [
+                        *_make_bars(datetime(2026, 9, 10, 15, 35, tzinfo=IST_TIMEZONE), 5, with_greeks=True),
+                        *_make_bars(datetime(2026, 12, 8, 15, 40, tzinfo=IST_TIMEZONE), 5, with_greeks=True),
+                    ],
+                },
+            ],
+            has_futures=True,
+            has_options=True,
+        )
+    finally:
+        db.close()
+
+    res_ok = audit.check_ist_sessions_and_truncation(cfg.parquet_dir, min_nse_bse_fut_bars=1)
+    assert res_ok["outside_session_count"] == 0
+    assert res_ok["truncated_days_count"] == 0
+    assert {s["ist_date"] for s in res_ok["special_sessions"]} == {"2025-10-21", "2026-11-08"}
+
+    # 2. Bad era violations + OPT 09:00 pre-open + late tail visibility past 5 samples
+    cfg_bad = _make_config(tmp_path / "bad_eras")
+    db_bad = StateDB(cfg_bad.db_path)
+    db_bad.init_schema()
+    try:
+        _seed_contract_and_finalize(
+            db_bad,
+            cfg_bad,
+            u_nifty,
+            "2026-12-22",
+            [
+                {
+                    "symbol": "NSE:NIFTY26DEC25000PE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.PE,
+                    "strike": 25000.0,
+                    "supports_greeks": True,
+                    "rows": [
+                        *_make_bars(datetime(2025, 7, 15, 9, 10, tzinfo=IST_TIMEZONE), 1, with_greeks=True),   # OPT pre-open invalid
+                        *_make_bars(datetime(2025, 7, 15, 15, 35, tzinfo=IST_TIMEZONE), 1, with_greeks=True),  # 15:35 invalid in 2025
+                        *_make_bars(datetime(2026, 9, 10, 15, 44, tzinfo=IST_TIMEZONE), 1, with_greeks=True),  # 15:44 invalid in Sep 2026
+                        *_make_bars(datetime(2026, 12, 8, 15, 45, tzinfo=IST_TIMEZONE), 7, with_greeks=True),   # 15:45..15:51 (>=15:45 invalid, late tail 15:51 visible)
+                        *_make_bars(datetime(2025, 10, 21, 19, 20, tzinfo=IST_TIMEZONE), 1, with_greeks=True), # Shifted bar on Muhurat day invalid
+                    ],
+                }
+            ],
+            has_options=True,
+        )
+    finally:
+        db_bad.close()
+
+    res_bad = audit.check_ist_sessions_and_truncation(cfg_bad.parquet_dir)
+    bad_pairs = {(v["ist_date"], v["ist_hhmm"]) for v in res_bad["outside_session_violations"]}
+    assert ("2025-07-15", "09:10") in bad_pairs
+    assert ("2025-07-15", "15:35") in bad_pairs
+    assert ("2026-09-10", "15:44") in bad_pairs
+    assert ("2026-12-08", "15:45") in bad_pairs
+    assert ("2026-12-08", "15:51") in bad_pairs
+    assert ("2025-10-21", "19:20") in bad_pairs
+
+
+def test_tier1_monthly_vs_weekly_gap_tuning(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    try:
+        db.upsert_underlyings(
+            [
+                UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "FO_MASTER"),
+                UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTYNXT50", "NSE:NIFTYNXT50-INDEX", 1, "FO_MASTER"),
+                UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTYFPI", "NSE:NIFTYFPI150-INDEX", 1, "FO_MASTER"),
+                UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "BANKNIFTY", "NSE:NIFTYBANK-INDEX", 1, "FO_MASTER"),
+                UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "FINNIFTY", "NSE:FINNIFTY-INDEX", 1, "FO_MASTER"),
+                UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "MIDCPNIFTY", "NSE:MIDCPNIFTY-INDEX", 1, "FO_MASTER"),
+            ]
+        )
+        by_root = {u.root_name: u.underlying_id for u in db.get_underlyings_for_expiry_scan(tier=1)}
+        # Monthly-only NIFTYNXT50 & NIFTYFPI: 35d normal -> no warning; 49d -> warns
+        db.upsert_expiries(by_root["NIFTYNXT50"], [], ["2025-01-30", "2025-03-06", "2025-04-24"])  # type: ignore[arg-type]
+        db.upsert_expiries(by_root["NIFTYFPI"], [], ["2025-01-30", "2025-02-27"])  # type: ignore[arg-type]
+        # BANKNIFTY: pre-Nov-2024 21d weekly gap -> warns; post-Nov-2024 35d monthly -> no warning
+        db.upsert_expiries(by_root["BANKNIFTY"], [], ["2024-03-06", "2024-03-27", "2025-01-30", "2025-03-06"])  # type: ignore[arg-type]
+        # FINNIFTY & MIDCPNIFTY post-Nov-2024 35d monthly -> zero warning
+        db.upsert_expiries(by_root["FINNIFTY"], [], ["2025-01-28", "2025-03-04"])  # type: ignore[arg-type]
+        db.upsert_expiries(by_root["MIDCPNIFTY"], [], ["2025-01-27", "2025-03-03"])  # type: ignore[arg-type]
+        # NIFTY in 2026 still warns on 21d (>14d) gap
+        db.upsert_expiries(by_root["NIFTY"], [], ["2026-06-04", "2026-06-25"])  # type: ignore[arg-type]
+    finally:
+        db.close()
+
+    rep = audit.audit_db_vs_parquet(cfg.db_path, cfg.parquet_dir)
+    t1_warns = [w for w in rep["warnings"] if w["code"] == "TIER1_EXPIRY_GAP_GT_14D"]
+    warned_pairs = {(w["root_name"], w["prev_expiry"], w["next_expiry"]) for w in t1_warns}
+
+    assert warned_pairs == {
+        ("NIFTYNXT50", "2025-03-06", "2025-04-24"),  # 49d > 40d
+        ("BANKNIFTY", "2024-03-06", "2024-03-27"),   # 21d > 14d (pre-Nov-2024)
+        ("BANKNIFTY", "2024-03-27", "2025-01-30"),   # 309d
+        ("NIFTY", "2026-06-04", "2026-06-25"),       # 21d > 14d
+    }

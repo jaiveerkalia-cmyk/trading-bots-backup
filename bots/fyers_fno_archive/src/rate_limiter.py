@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Awaitable, Callable, Optional
 
-from src.config import AppConfig
+from src.config import AppConfig, format_memory_usage
 from src.state_db import StateDB
 
 try:
@@ -41,6 +41,9 @@ class PipelinePausedError(RuntimeError):
 
 class DiskSpaceLowError(PipelinePausedError):
     """Raised when free disk space drops below MIN_FREE_DISK_GB."""
+
+
+DiskQuotaError = DiskSpaceLowError
 
 
 def check_free_disk_gb(
@@ -122,10 +125,14 @@ class ThreeTierRateLimiter:
 
         self._acquire_lock: Optional[asyncio.Lock] = None
         self._state_lock = threading.RLock()
+        self._lock = self._state_lock
 
         self._sec_window: deque[float] = deque()
         self._min_window: deque[float] = deque()
         self._cooldown_until: Optional[float] = None
+        self._last_cooldown_log_mono: Optional[float] = None
+        self._next_slot: Optional[float] = None
+        self._last_permit_mono: Optional[float] = None
 
         self._current_ist_date: str = self.now_ist().date().isoformat()
         persisted_count, persisted_hits = self._db.get_daily_metrics(self._current_ist_date)
@@ -182,6 +189,35 @@ class ThreeTierRateLimiter:
             if self._cooldown_until is None:
                 return 0.0
             return max(0.0, self._cooldown_until - self._monotonic())
+
+    def get_rate_stats(self) -> dict[str, Any]:
+        """Return live thread-safe throughput, quota, strike, and IST date metrics."""
+        with self._state_lock:
+            self._rollover_if_needed_locked()
+            now_mono = self._monotonic()
+            while self._sec_window and (now_mono - self._sec_window[0]) >= 1.0 - _FLOAT_EPS:
+                self._sec_window.popleft()
+            while self._min_window and (now_mono - self._min_window[0]) >= 60.0 - _FLOAT_EPS:
+                self._min_window.popleft()
+
+            recent_10s = sum(1 for ts in self._min_window if (now_mono - ts) <= 10.0)
+            req_per_sec = float(recent_10s) / 10.0
+            cooldown_rem = (
+                max(0.0, self._cooldown_until - now_mono)
+                if self._cooldown_until is not None
+                else 0.0
+            )
+            return {
+                "ist_date": self._current_ist_date,
+                "req_per_sec": req_per_sec,
+                "req_last_1s": len(self._sec_window),
+                "req_per_min": len(self._min_window),
+                "daily_used": self._daily_count,
+                "daily_cap": self._config.rate_limit_per_day,
+                "hits_429": self._daily_rate_limit_hits,
+                "max_hits": self._max_daily_rate_limit_hits,
+                "cooldown_remaining_sec": cooldown_rem,
+            }
 
     def _flush_daily_counter_locked(self) -> None:
         if self._pending_daily_requests > 0:
@@ -335,8 +371,14 @@ class ThreeTierRateLimiter:
             raise DiskSpaceLowError(reason)
         return free_gb
 
+    def _three_strike_reason_locked(self) -> str:
+        return (
+            f"Rate-limit 3-strike guard triggered: {self._daily_rate_limit_hits} "
+            f"429 hit(s) on {self._current_ist_date} (halting before FYERS >3 daily block)"
+        )
+
     async def trigger_cooldown(self, seconds: Optional[float] = None) -> None:
-        """Trigger global 429 cooldown across workers and record a daily rate-limit strike."""
+        """Trigger global 429 cooldown across workers, coalescing concurrent hits per wave."""
         cooldown_sec = (
             float(self._config.cooldown_on_429_sec) if seconds is None else float(seconds)
         )
@@ -344,68 +386,130 @@ class ThreeTierRateLimiter:
             raise ValueError(f"cooldown seconds must be >= 0, got {cooldown_sec}")
 
         strike_reason: Optional[str] = None
-        with self._state_lock:
+        coalesced_msg: Optional[str] = None
+        already_paused_reason: Optional[str] = None
+        recorded_hits = 0
+        recorded_date = ""
+
+        with self._lock:
             self._rollover_if_needed_locked()
             now_mono = self._monotonic()
-            target_until = now_mono + cooldown_sec
-            if self._cooldown_until is None or target_until > self._cooldown_until:
-                self._cooldown_until = target_until
+            existing_pause = self.pause_file_reason()
 
-            self._flush_daily_counter_locked()
-            self._db.increment_daily_requests(
-                self._current_ist_date,
-                delta=0,
-                rate_limit_hit=True,
-            )
-            _, updated_hits = self._db.get_daily_metrics(self._current_ist_date)
-            self._daily_rate_limit_hits = updated_hits
-
-            if self._daily_rate_limit_hits >= self._max_daily_rate_limit_hits:
-                strike_reason = (
-                    f"Rate-limit 3-strike guard triggered: {self._daily_rate_limit_hits} "
-                    f"429 hit(s) on {self._current_ist_date} (halting before FYERS >3 daily block)"
+            if existing_pause is not None or self._daily_rate_limit_hits >= self._max_daily_rate_limit_hits:
+                already_paused_reason = existing_pause or self._three_strike_reason_locked()
+            elif self._cooldown_until is not None and now_mono < (self._cooldown_until - _FLOAT_EPS):
+                remaining = max(0.0, self._cooldown_until - now_mono)
+                target_until = now_mono + cooldown_sec
+                if target_until > self._cooldown_until:
+                    self._cooldown_until = target_until
+                if self._next_slot is None or self._cooldown_until > self._next_slot:
+                    self._next_slot = self._cooldown_until
+                coalesced_msg = (
+                    f"Coalesced concurrent 429/-360 inside active cooldown wave "
+                    f"({remaining:.1f}s remaining; daily strikes remain "
+                    f"{self._daily_rate_limit_hits}/{self._max_daily_rate_limit_hits} "
+                    f"on {self._current_ist_date})"
                 )
+            else:
+                target_until = now_mono + cooldown_sec
+                self._cooldown_until = target_until
+                self._next_slot = target_until
+                self._last_cooldown_log_mono = now_mono
+
+                self._flush_daily_counter_locked()
+                self._db.increment_daily_requests(
+                    self._current_ist_date,
+                    delta=0,
+                    rate_limit_hit=True,
+                )
+                _, updated_hits = self._db.get_daily_metrics(self._current_ist_date)
+                self._daily_rate_limit_hits = updated_hits
+                recorded_hits = updated_hits
+                recorded_date = self._current_ist_date
+
+                if self._daily_rate_limit_hits >= self._max_daily_rate_limit_hits:
+                    strike_reason = self._three_strike_reason_locked()
+                    self.write_pause_file(strike_reason)
+
+        if already_paused_reason is not None:
+            logger.warning(
+                "Coalesced 429/-360 after PAUSE already active (daily strikes: %d/%d): %s",
+                self._daily_rate_limit_hits,
+                self._max_daily_rate_limit_hits,
+                already_paused_reason,
+            )
+            raise PipelinePausedError(f"Pipeline paused: {already_paused_reason}")
+
+        if coalesced_msg is not None:
+            logger.info("%s", coalesced_msg)
+            return
 
         if strike_reason is not None:
             logger.critical("RATE-LIMIT GUARD: %s", strike_reason)
-            self.write_pause_file(strike_reason)
-        else:
-            logger.warning(
-                "HTTP 429 cooldown triggered for %.1fs (daily strikes: %d/%d on %s)",
-                cooldown_sec,
-                self._daily_rate_limit_hits,
-                self._max_daily_rate_limit_hits,
-                self._current_ist_date,
-            )
+            raise PipelinePausedError(f"Pipeline paused: {strike_reason}")
+
+        logger.warning(
+            "[COOLDOWN] triggered=%.1fs reason=429/-360 strikes=%d/%d ist_date=%s day=%d/%d mem=%s",
+            cooldown_sec,
+            recorded_hits,
+            self._max_daily_rate_limit_hits,
+            recorded_date,
+            self._daily_count,
+            self._config.rate_limit_per_day,
+            format_memory_usage(),
+        )
 
     async def acquire(self) -> None:
-        """Acquire a rate-limited request permit, honoring pause, cooldown, and 3-tier limits."""
-        pause_reason = self.pause_file_reason()
-        if pause_reason is not None:
-            raise PipelinePausedError(f"Pipeline paused: {pause_reason}")
+        """Acquire a rate-limited request permit with strict inter-request spacing and post-sleep checks."""
+        min_interval = 1.0 / float(self._config.rate_limit_per_sec)
+        reserved_slot: Optional[float] = None
+        log_interval = int(self._config.progress_log_interval_sec)
 
-        async with self._get_lock():
-            while True:
-                pause_reason = self.pause_file_reason()
-                if pause_reason is not None:
-                    raise PipelinePausedError(f"Pipeline paused: {pause_reason}")
+        while True:
+            pause_reason = self.pause_file_reason()
+            if pause_reason is not None:
+                raise PipelinePausedError(f"Pipeline paused: {pause_reason}")
 
-                with self._state_lock:
-                    self._rollover_if_needed_locked()
-                    now_mono = self._monotonic()
+            sleep_for = 0.0
+            cooldown_heartbeat_sec: Optional[float] = None
+            cooldown_hits = 0
+            cooldown_daily = 0
+            with self._lock:
+                self._rollover_if_needed_locked()
+                if self._daily_rate_limit_hits >= self._max_daily_rate_limit_hits:
+                    reason = self._three_strike_reason_locked()
+                    if self.pause_file_reason() is None:
+                        self.write_pause_file(reason)
+                    raise PipelinePausedError(f"Pipeline paused: {reason}")
 
-                    wait_for_cooldown = 0.0
-                    if self._cooldown_until is not None:
-                        cooldown_wait = self._cooldown_until - now_mono
-                        if cooldown_wait > _FLOAT_EPS:
-                            wait_for_cooldown = cooldown_wait
+                now_mono = self._monotonic()
 
-                if wait_for_cooldown > 0.0:
-                    await self._sleep(wait_for_cooldown)
-                    continue
+                if self._cooldown_until is not None:
+                    cooldown_wait = self._cooldown_until - now_mono
+                    if cooldown_wait > _FLOAT_EPS:
+                        reserved_slot = None
+                        if log_interval > 0 and (
+                            self._last_cooldown_log_mono is None
+                            or (now_mono - self._last_cooldown_log_mono) >= float(log_interval)
+                        ):
+                            self._last_cooldown_log_mono = now_mono
+                            cooldown_heartbeat_sec = cooldown_wait
+                            cooldown_hits = self._daily_rate_limit_hits
+                            cooldown_daily = self._daily_count
+                        if (
+                            self._sleep_fn is None
+                            and log_interval > 0
+                            and cooldown_wait > float(log_interval)
+                        ):
+                            sleep_for = float(log_interval)
+                        else:
+                            sleep_for = cooldown_wait
+                    else:
+                        self._cooldown_until = None
+                        self._last_cooldown_log_mono = None
 
-                with self._state_lock:
-                    self._rollover_if_needed_locked()
+                if sleep_for <= 0.0:
                     if self._daily_count >= self._config.rate_limit_per_day:
                         self._flush_daily_counter_locked()
                         raise DailyQuotaExhaustedError(
@@ -413,25 +517,66 @@ class ThreeTierRateLimiter:
                             f"{self._config.rate_limit_per_day} on {self._current_ist_date}"
                         )
 
-                    now_mono = self._monotonic()
                     while self._sec_window and (now_mono - self._sec_window[0]) >= 1.0 - _FLOAT_EPS:
                         self._sec_window.popleft()
                     while self._min_window and (now_mono - self._min_window[0]) >= 60.0 - _FLOAT_EPS:
                         self._min_window.popleft()
 
-                    wait_sec = 0.0
+                    win_wait = 0.0
                     if len(self._sec_window) >= self._config.rate_limit_per_sec:
-                        wait_sec = max(wait_sec, (self._sec_window[0] + 1.0) - now_mono)
+                        win_wait = max(win_wait, (self._sec_window[0] + 1.0) - now_mono)
                     if len(self._min_window) >= self._config.rate_limit_per_min:
-                        wait_sec = max(wait_sec, (self._min_window[0] + 60.0) - now_mono)
+                        win_wait = max(win_wait, (self._min_window[0] + 60.0) - now_mono)
 
-                    if wait_sec <= _FLOAT_EPS:
-                        self._sec_window.append(now_mono)
-                        self._min_window.append(now_mono)
-                        self._daily_count += 1
-                        self._pending_daily_requests += 1
-                        if self._pending_daily_requests >= self._flush_interval:
-                            self._flush_daily_counter_locked()
-                        return
+                    if win_wait > _FLOAT_EPS:
+                        reserved_slot = None
+                        sleep_for = win_wait
+                    else:
+                        if reserved_slot is None:
+                            slot = now_mono
+                            if self._next_slot is not None and self._next_slot > slot:
+                                slot = self._next_slot
+                            if self._last_permit_mono is not None:
+                                slot = max(slot, self._last_permit_mono + min_interval)
+                            reserved_slot = slot
+                            self._next_slot = reserved_slot + min_interval
 
-                await self._sleep(wait_sec)
+                        slot_wait = reserved_slot - now_mono
+                        if slot_wait > _FLOAT_EPS:
+                            sleep_for = slot_wait
+                        elif (
+                            self._last_permit_mono is not None
+                            and (now_mono - self._last_permit_mono) < (min_interval - _FLOAT_EPS)
+                        ):
+                            next_valid = self._last_permit_mono + min_interval
+                            reserved_slot = next_valid
+                            if self._next_slot is None or (reserved_slot + min_interval) > self._next_slot:
+                                self._next_slot = reserved_slot + min_interval
+                            sleep_for = next_valid - now_mono
+                        else:
+                            final_pause = self.pause_file_reason()
+                            if final_pause is not None:
+                                raise PipelinePausedError(f"Pipeline paused: {final_pause}")
+                            self._last_permit_mono = now_mono
+                            if self._next_slot is None or (now_mono + min_interval) > self._next_slot:
+                                self._next_slot = now_mono + min_interval
+                            self._sec_window.append(now_mono)
+                            self._min_window.append(now_mono)
+                            self._daily_count += 1
+                            self._pending_daily_requests += 1
+                            if self._pending_daily_requests >= self._flush_interval:
+                                self._flush_daily_counter_locked()
+                            return
+
+            if cooldown_heartbeat_sec is not None:
+                logger.info(
+                    "[COOLDOWN] remaining=%.1fs reason=429/-360 strikes=%d/%d day=%d/%d mem=%s",
+                    cooldown_heartbeat_sec,
+                    cooldown_hits,
+                    self._max_daily_rate_limit_hits,
+                    cooldown_daily,
+                    self._config.rate_limit_per_day,
+                    format_memory_usage(),
+                )
+
+            await self._sleep(sleep_for)

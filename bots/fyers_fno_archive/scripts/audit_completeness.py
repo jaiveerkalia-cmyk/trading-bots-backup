@@ -57,7 +57,16 @@ _INDEX_AND_MCX_ROOTS = frozenset(NSE_SEED_INDICES) | frozenset(BSE_SEED_INDICES)
 _DEFAULT_NSE_BSE_MIN_BARS = 350
 _DEFAULT_MCX_MIN_BARS = 800
 _TIER1_WEEKLY_GAP_DAYS = 14
-_DEFAULT_MONTHLY_GAP_DAYS = 42
+_DEFAULT_MONTHLY_GAP_DAYS = 40
+_WEEKLY_DISCONTINUED_DATE = date(2024, 11, 20)
+_ALWAYS_MONTHLY_INDEX_ROOTS = frozenset({"NIFTYNXT50", "NIFTYFPI", "NIFTYFPI150", "FOCIT"})
+_MONTHLY_AFTER_NOV2024_INDEX_ROOTS = frozenset({"BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "BANKEX", "SENSEX50"})
+_CAS_AUG_2026_DATE = "2026-08-03"
+_CAS_DEC_2026_DATE = "2026-12-07"
+_NAMED_MUHURAT_WINDOWS: dict[str, tuple[int, int]] = {
+    "2025-10-21": (13 * 60 + 45, 14 * 60 + 45),
+    "2026-11-08": (14 * 60 + 20, 15 * 60 + 40),
+}
 
 _AUTH_HEADER_SECRET_RE = re.compile(r"([A-Za-z0-9]+-(?:100|200):)[^\s\"',}]+")
 _KV_SECRET_RE = re.compile(
@@ -431,6 +440,37 @@ def _collect_missing_log_summary(missing_log_path: Path) -> dict[str, Any]:
     return summary
 
 
+def _expiry_gap_threshold_days(
+    root_name: str,
+    priority_tier: int,
+    series_name: str,
+    curr_dt: date,
+) -> int:
+    """Return expected expiry spacing threshold (14d for weekly index options, 40d for monthly/FUT)."""
+    is_index_opt = series_name == "options" and priority_tier in (
+        int(PriorityTier.NSE_INDEX),
+        int(PriorityTier.BSE_INDEX),
+    )
+    if not is_index_opt:
+        return _DEFAULT_MONTHLY_GAP_DAYS
+
+    root_upper = root_name.strip().upper()
+    if root_upper in _ALWAYS_MONTHLY_INDEX_ROOTS:
+        return _DEFAULT_MONTHLY_GAP_DAYS
+    if root_upper in _MONTHLY_AFTER_NOV2024_INDEX_ROOTS and curr_dt >= _WEEKLY_DISCONTINUED_DATE:
+        return _DEFAULT_MONTHLY_GAP_DAYS
+    return _TIER1_WEEKLY_GAP_DAYS
+
+
+def _nse_bse_regular_close_mod(ist_day: str) -> int:
+    """Return inclusive NSE/BSE regular F&O close minute-of-day across CAS eras."""
+    if ist_day < _CAS_AUG_2026_DATE:
+        return 15 * 60 + 29
+    if ist_day < _CAS_DEC_2026_DATE:
+        return 15 * 60 + 39
+    return 15 * 60 + 44
+
+
 def detect_expiry_gaps_by_instrument(db_path: Path) -> list[dict[str, Any]]:
     """Independently detect chronological expiry gaps on ``futures`` and ``options`` series."""
     conn = _open_readonly_sqlite(db_path)
@@ -479,15 +519,15 @@ def detect_expiry_gaps_by_instrument(db_path: Path) -> list[dict[str, Any]]:
         if len(unique_dates) < 2:
             continue
 
-        is_index_opt = series_name == "options" and entry["priority_tier"] in (
-            int(PriorityTier.NSE_INDEX),
-            int(PriorityTier.BSE_INDEX),
-        )
-        threshold = _TIER1_WEEKLY_GAP_DAYS if is_index_opt else _DEFAULT_MONTHLY_GAP_DAYS
-
         for idx in range(1, len(unique_dates)):
             prev_dt, prev_s = unique_dates[idx - 1]
             curr_dt, curr_s = unique_dates[idx]
+            threshold = _expiry_gap_threshold_days(
+                entry["root_name"],
+                entry["priority_tier"],
+                series_name,
+                curr_dt,
+            )
             gap_days = (curr_dt - prev_dt).days
             if gap_days > threshold:
                 gaps.append(
@@ -832,7 +872,7 @@ def audit_db_vs_parquet(
                     }
                 )
 
-        # Tier-1 index >14d consecutive expiry gap warning.
+        # Tier-1 index consecutive expiry gap warning (weekly 14d vs monthly 40d threshold).
         tier1_dates_by_uid: dict[int, dict[str, Any]] = {}
         for row in filtered_expiries:
             if int(row["priority_tier"]) != int(PriorityTier.NSE_INDEX):
@@ -840,7 +880,12 @@ def audit_db_vs_parquet(
             uid = int(row["underlying_id"])
             entry = tier1_dates_by_uid.setdefault(
                 uid,
-                {"exchange": str(row["exchange"]), "root_name": str(row["root_name"]), "rows": []},
+                {
+                    "exchange": str(row["exchange"]),
+                    "root_name": str(row["root_name"]),
+                    "priority_tier": int(row["priority_tier"]),
+                    "rows": [],
+                },
             )
             entry["rows"].append(row)
 
@@ -848,14 +893,18 @@ def audit_db_vs_parquet(
             uid_rows = entry["rows"]
             has_any_opt = any(int(r["has_options"]) == 1 for r in uid_rows)
             has_any_fut = any(int(r["has_futures"]) == 1 for r in uid_rows)
-            target_rows = [r for r in uid_rows if int(r["has_options"]) == 1] if (has_any_opt or not has_any_fut) else uid_rows
-            if not has_any_opt and has_any_fut:
-                # Monthly-only Tier-1 futures series without weekly options: check only >42d in instrument check.
-                target_rows = []
+            series_name = "options" if (has_any_opt or not has_any_fut) else "futures"
+            target_rows = [r for r in uid_rows if int(r["has_options"]) == 1] if has_any_opt else uid_rows
             unique_dts = sorted({date.fromisoformat(str(r["expiry_date"])) for r in target_rows})
             for i in range(1, len(unique_dts)):
+                threshold = _expiry_gap_threshold_days(
+                    entry["root_name"],
+                    entry["priority_tier"],
+                    series_name,
+                    unique_dts[i],
+                )
                 gap = (unique_dts[i] - unique_dts[i - 1]).days
-                if gap > _TIER1_WEEKLY_GAP_DAYS:
+                if gap > threshold:
                     warnings.append(
                         {
                             "code": "TIER1_EXPIRY_GAP_GT_14D",
@@ -865,8 +914,9 @@ def audit_db_vs_parquet(
                             "prev_expiry": unique_dts[i - 1].isoformat(),
                             "next_expiry": unique_dts[i].isoformat(),
                             "gap_days": gap,
+                            "threshold_days": threshold,
                             "message": (
-                                f"Suspicious {gap}-day gap (>14d) on Tier-1 {entry['root_name']} "
+                                f"Suspicious {gap}-day gap (>{threshold}d) on Tier-1 {entry['root_name']} "
                                 f"between {unique_dts[i - 1].isoformat()} and {unique_dts[i].isoformat()}"
                             ),
                         }
@@ -1287,37 +1337,65 @@ def check_ist_sessions_and_truncation(
                             "total_bars": 0,
                             "regular_bars": 0,
                             "evening_bars": 0,
+                            "named_muhurat_bars": 0,
+                            "outside_count": 0,
                             "outside_examples": [],
+                            "latest_outside_example": None,
                             "fut_sym_counts": defaultdict(int),
                         },
                     )
                     day_rec["total_bars"] += 1
 
                     ex_eff = exchange or "NSE"
+                    inst_str = str(inst)
+                    is_named_muhurat_day = False
                     if ex_eff == "MCX":
-                        in_regular = (9 * 60) <= mod <= (23 * 60 + 55)
+                        in_allowed = (9 * 60) <= mod <= (23 * 60 + 55)
                         in_evening_special = False
+                        in_regular_clock = in_allowed
                     else:
-                        in_regular = (9 * 60 + 15) <= mod <= (15 * 60 + 29)
+                        close_mod = _nse_bse_regular_close_mod(ist_day)
+                        muhurat_win = _NAMED_MUHURAT_WINDOWS.get(ist_day)
                         in_evening_special = (18 * 60) <= mod <= (19 * 60 + 30)
+                        if muhurat_win is not None:
+                            is_named_muhurat_day = True
+                            in_regular_clock = False
+                            in_allowed = muhurat_win[0] <= mod <= muhurat_win[1]
+                        else:
+                            is_fut_preopen = (
+                                inst_str == InstrumentType.FUT.value
+                                and (9 * 60) <= mod <= (9 * 60 + 14)
+                            )
+                            in_regular_clock = ((9 * 60 + 15) <= mod <= close_mod) or is_fut_preopen
+                            in_allowed = in_regular_clock and weekday < 5
 
-                    if in_regular and weekday < 5:
+                    if is_named_muhurat_day and in_allowed:
+                        day_rec["named_muhurat_bars"] += 1
+                    elif ex_eff == "MCX" and in_allowed:
+                        if weekday < 5:
+                            day_rec["regular_bars"] += 1
+                    elif in_regular_clock and weekday < 5:
                         day_rec["regular_bars"] += 1
                     else:
                         if in_evening_special:
                             day_rec["evening_bars"] += 1
-                        if len(day_rec["outside_examples"]) < 5:
-                            day_rec["outside_examples"].append(
-                                {
-                                    "contract_symbol": str(sym),
-                                    "ist_date": ist_day,
-                                    "weekday": weekday,
-                                    "ist_hhmm": f"{mod // 60:02d}:{mod % 60:02d}",
-                                    "path": str(file_path),
-                                }
-                            )
+                        day_rec["outside_count"] += 1
+                        example = {
+                            "contract_symbol": str(sym),
+                            "ist_date": ist_day,
+                            "weekday": weekday,
+                            "ist_hhmm": f"{mod // 60:02d}:{mod % 60:02d}",
+                            "path": str(file_path),
+                        }
+                        # Keep first 4 chronological samples plus latest minute slot so late tails are never hidden.
+                        if len(day_rec["outside_examples"]) < 4:
+                            day_rec["outside_examples"].append(example)
+                        else:
+                            prev_latest = day_rec["latest_outside_example"]
+                            if prev_latest is None or example["ist_hhmm"] >= prev_latest["ist_hhmm"]:
+                                day_rec["latest_outside_example"] = example
 
-                    if str(inst) == InstrumentType.FUT.value:
+                    if inst_str == InstrumentType.FUT.value:
                         day_rec["fut_sym_counts"][str(sym)] += 1
 
             ex_eff = exchange or "NSE"
@@ -1333,22 +1411,40 @@ def check_ist_sessions_and_truncation(
                     and drec["evening_bars"] >= 30
                     and drec["evening_bars"] == drec["total_bars"]
                 )
-                is_weekend_special = is_weekend and drec["total_bars"] > 0
+                is_named_muhurat = (
+                    ex_eff != "MCX"
+                    and ist_day in _NAMED_MUHURAT_WINDOWS
+                    and drec["named_muhurat_bars"] > 0
+                    and drec["named_muhurat_bars"] == drec["total_bars"]
+                )
+                is_weekend_special = (
+                    is_weekend
+                    and drec["total_bars"] > 0
+                    and ist_day not in _NAMED_MUHURAT_WINDOWS
+                )
 
-                if is_pure_evening_muhurat or is_weekend_special:
+                if is_named_muhurat or is_pure_evening_muhurat or is_weekend_special:
                     special_days_by_ex.add((ex_eff, ist_day))
+                    kind = (
+                        "MUHURAT_SPECIAL_SESSION"
+                        if is_named_muhurat
+                        else ("WEEKEND_SESSION" if is_weekend_special else "MUHURAT_EVENING_SESSION")
+                    )
                     special_sessions.append(
                         {
                             "exchange": ex_eff,
                             "underlying": root_eff,
                             "ist_date": ist_day,
                             "bars": drec["total_bars"],
-                            "kind": "WEEKEND_SESSION" if is_weekend_special else "MUHURAT_EVENING_SESSION",
+                            "kind": kind,
                             "path": str(file_path),
                         }
                     )
                 elif drec["outside_examples"]:
-                    for sample_ex in drec["outside_examples"]:
+                    samples = list(drec["outside_examples"])
+                    if drec["latest_outside_example"] is not None:
+                        samples.append(drec["latest_outside_example"])
+                    for sample_ex in samples:
                         outside_session_violations.append(
                             {
                                 **sample_ex,

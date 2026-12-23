@@ -19,15 +19,18 @@ import respx
 from src.auth import URL_SEND_LOGIN_OTP, AuthFatalError, AuthManager
 from src.config import AppConfig, exchange_floor_date
 from src.downloader import (
+    RollingContractEtaEstimator,
+    _order_contracts_interleaved,
     canary_wakeup_probe,
     fetch_single_contract,
+    format_eta_duration,
     generate_backward_chunks,
     get_finalization_executor,
     process_expiry,
     run_download_loop,
 )
 import src.downloader as downloader_mod
-from src.http_client import URL_EXPIRED_CANDLES, URL_EXPIRY_DATES, FyersDataClient
+from src.http_client import URL_EXPIRED_CANDLES, URL_EXPIRY_DATES, FyersDataClient, UpstreamWindowYieldError
 from src.models import (
     AssetClass,
     ContractRecord,
@@ -1118,3 +1121,387 @@ async def test_canary_wakeup_probe_and_idle_guard_loops(tmp_path: Path) -> None:
         assert stats_a["expiries_finalized"] == 0
     finally:
         db_a.close()
+
+
+def test_deterministic_strike_interleaving_mixes_and_resumes_cleanly() -> None:
+    contracts: list[ContractRecord] = []
+    # 80 deep-OTM/ITM "empty" strikes at front + 120 "data" strikes after (sorted strike order)
+    for idx in range(200):
+        strike = 18000.0 + idx * 50.0
+        contracts.append(
+            ContractRecord(
+                contract_id=idx + 1,
+                expiry_id=42,
+                contract_symbol=f"NSE:NIFTY26D08{int(strike)}CE",
+                instrument_type=InstrumentType.OPT,
+                right=OptionRight.CE,
+                strike=strike,
+                supports_greeks=True,
+            )
+        )
+
+    empty_syms = {c.contract_symbol for c in contracts[:80]}
+    ordered = _order_contracts_interleaved(42, contracts)
+
+    assert len(ordered) == 200
+    assert {c.contract_symbol for c in ordered} == {c.contract_symbol for c in contracts}
+    # Must no longer match sorted strike order
+    assert [c.contract_symbol for c in ordered] != [c.contract_symbol for c in contracts]
+
+    # Every 50-contract quartile must contain a balanced mix of empty & data contracts
+    for q in range(4):
+        bucket = ordered[q * 50 : (q + 1) * 50]
+        empty_in_q = sum(1 for c in bucket if c.contract_symbol in empty_syms)
+        data_in_q = len(bucket) - empty_in_q
+        assert 10 <= empty_in_q <= 35
+        assert 15 <= data_in_q <= 40
+
+    # Full resumability: any uncompleted suffix preserves exact relative order across restarts
+    remaining_subset = list(reversed(ordered[75:]))
+    resumed_order = _order_contracts_interleaved(42, remaining_subset)
+    assert [c.contract_symbol for c in resumed_order] == [c.contract_symbol for c in ordered[75:]]
+
+
+def test_rolling_ewma_eta_estimator_warmup_steady_and_regime_shift() -> None:
+    est = RollingContractEtaEstimator(start_mono=1000.0)
+    assert format_eta_duration(45.0) == "45s"
+    assert format_eta_duration(90.0) == "1.5m"
+    assert format_eta_duration(5400.0) == "1.5h"
+
+    # Warmup: < 10 completions OR < 30s elapsed -> "calc"
+    for i in range(9):
+        est.record_completion(1000.0 + i * 5.0)  # up to 1040s (>30s), only 9 completions
+    assert est.update_and_estimate(1041.0, remaining_contracts=500) == (None, "calc")
+
+    est_early = RollingContractEtaEstimator(start_mono=2000.0)
+    for i in range(12):
+        est_early.record_completion(2001.0 + i)  # 12 completions by 2012s (<30s)
+    assert est_early.update_and_estimate(2020.0, remaining_contracts=500) == (None, "calc")
+
+    # Steady 0.50 contracts/s -> smoothly counting down ETA
+    est_steady = RollingContractEtaEstimator(start_mono=0.0)
+    etas: list[float] = []
+    for tick in range(1, 200):
+        # 1 completion every 2 seconds => 0.50 c/s
+        if tick % 2 == 0:
+            est_steady.record_completion(float(tick))
+        if tick in (60, 90, 120, 150, 180):
+            eta_s, eta_lbl = est_steady.update_and_estimate(float(tick), remaining_contracts=200 - (tick // 2))
+            assert eta_s is not None
+            assert eta_lbl.endswith(("s", "m"))
+            etas.append(eta_s)
+    assert etas == sorted(etas, reverse=True)
+    assert all(etas[i] < etas[i - 1] for i in range(1, len(etas)))
+
+    # Regime shift: fast 3.0 c/s burst during 0..10s, then steady 0.2 c/s from 15..320s
+    est_shift = RollingContractEtaEstimator(start_mono=0.0)
+    completed = 0
+    for i in range(30):
+        est_shift.record_completion(0.3 * (i + 1))
+        completed += 1
+    eta_by_tick: dict[int, float] = {}
+    for t in range(15, 325, 5):
+        est_shift.record_completion(float(t))
+        completed += 1
+        if t in (60, 120, 180, 260, 300, 320):
+            eta_val, _ = est_shift.update_and_estimate(float(t), remaining_contracts=max(10, 500 - completed))
+            assert eta_val is not None
+            eta_by_tick[t] = eta_val
+    eta_260 = eta_by_tick[260]
+    eta_300 = eta_by_tick[300]
+    eta_320 = eta_by_tick[320]
+    # By 260s+ the early 10s burst left both window & EWMA -> tracks ~0.20 c/s (~1440-2000s) and counts down
+    assert 1500.0 <= eta_320 <= 2300.0
+    assert eta_320 < eta_300 < eta_260
+    assert est_shift.update_and_estimate(320.0, remaining_contracts=10, phase="finalizing") == (0.0, "finalizing")
+    assert est_shift.update_and_estimate(320.0, remaining_contracts=0, phase="download") == (0.0, "0s")
+
+
+@pytest.mark.asyncio
+async def test_progress_heartbeat_human_readable_contract_format(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import re
+
+    config = AppConfig(
+        fyers_client_id="XY12345",
+        fyers_app_id="APP1234567-100",
+        fyers_secret_key="SUPERSECRET999",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="1234",
+        fyers_totp_key=_TEST_TOTP_KEY,
+        data_root=tmp_path / "data",
+        max_concurrency=1,
+        rate_limit_per_sec=8,
+        rate_limit_per_min=460,
+        market_pause_enabled=False,
+        progress_log_interval_sec=1,
+        use_http2=False,
+    )
+    config.ensure_directories()
+    db = StateDB(config.db_path)
+    db.init_schema()
+    try:
+        underlying = UnderlyingRecord(
+            exchange=Exchange.NSE,
+            asset_class=AssetClass.INDEX,
+            root_name="NIFTY",
+            api_symbol="NSE:NIFTY50-INDEX",
+            priority_tier=1,
+            source="SEED",
+        )
+        contracts_spec = [
+            ("NSE:NIFTY26D0822000CE", InstrumentType.OPT, OptionRight.CE, 22000.0, True),
+            ("NSE:NIFTY26D0822100CE", InstrumentType.OPT, OptionRight.CE, 22100.0, True),
+            ("NSE:NIFTY26D0822200CE", InstrumentType.OPT, OptionRight.CE, 22200.0, True),
+            ("NSE:NIFTY26D0822300CE", InstrumentType.OPT, OptionRight.CE, 22300.0, True),
+            ("NSE:NIFTY26D0822400CE", InstrumentType.OPT, OptionRight.CE, 22400.0, True),
+        ]
+        u, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=underlying,
+            expiry_date="2026-12-08",
+            contracts=contracts_spec,
+        )
+        assert exp.expiry_id is not None
+        seeded = db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.PENDING])
+        sdir = expiry_staging_dir(config.staging_dir, exp.expiry_id)
+        ts = _ist_epoch(2026, 12, 8, 10, 0)
+        # Seed 2 pre-DONE + 1 pre-NO_DATA so [PROGRESS] exercises non-zero data/empty counters
+        for idx in range(2):
+            c_rec = seeded[idx]
+            _, rc, mn, mx = write_contract_staging_shard(
+                sdir, c_rec, [(ts + idx, 100.0, 101.0, 99.0, 100.5, 10, 500, 14.0, 0.5, 0.01, -3.0, 8.0)]
+            )
+            db.update_contract_status(c_rec.contract_id, ContractStatus.DONE, row_count=rc, min_ts=mn, max_ts=mx, chunks_fetched=1)  # type: ignore[arg-type]
+        db.update_contract_status(seeded[2].contract_id, ContractStatus.NO_DATA, chunks_fetched=1)  # type: ignore[arg-type]
+
+        auth = AuthManager(config, config.token_cache_path)
+        auth.set_manual_token("valid-tok")
+        limiter = ThreeTierRateLimiter(config, db, disk_usage_fn=_fake_disk_ok)
+        client = FyersDataClient(config, auth, limiter)
+        stop_event = asyncio.Event()
+
+        with respx.mock(assert_all_called=False) as mock:
+            async def slow_handler(_req: httpx.Request) -> httpx.Response:
+                await asyncio.sleep(0.75)
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=slow_handler)
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                async with client:
+                    status = await process_expiry(client, db, config, u, exp, stop_event)
+
+        assert status == ExpiryStatus.FINALIZED
+        progress_lines = [r.message for r in caplog.records if "[PROGRESS]" in r.message]
+        assert progress_lines
+        pattern = re.compile(r"contracts=4/5\(80\.0% data=2 empty=2 fail=0\)")
+        assert any(pattern.search(line) and "eta_exp=calc" in line for line in progress_lines)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_adaptive_date_chunk_splitting_and_lossless_merge(tmp_path: Path) -> None:
+    config, db, _, _, _, client = _make_runtime(tmp_path, max_retries=5)
+    try:
+        underlying = UnderlyingRecord(
+            exchange=Exchange.NSE,
+            asset_class=AssetClass.INDEX,
+            root_name="NIFTY",
+            api_symbol="NSE:NIFTY50-INDEX",
+            priority_tier=1,
+            source="SEED",
+        )
+        contract = ContractRecord(
+            expiry_id=1,
+            contract_symbol="NSE:NIFTY26NOV26000CE",
+            instrument_type=InstrumentType.OPT,
+            right=OptionRight.CE,
+            strike=26000.0,
+            supports_greeks=True,
+        )
+        exp_dt = date(2026, 11, 23)
+        floor_dt = date(2026, 8, 17)  # Exact 99-day chunk: 2026-08-17..2026-11-23
+
+        recorded_calls: list[tuple[date, date, int]] = []
+        attempt_counts: dict[tuple[date, date], int] = {}
+
+        # Case A: 99d times out cleanly -> splits into [2026-10-06..2026-11-23] (49d) & [2026-08-17..2026-10-05] (50d)
+        # 50d older half ALSO times out -> splits to 25d halves, one empty (pre-listing NO_DATA) and one active;
+        # verify BOTH halves fetched, boundary days present, sorted & deduplicated!
+        with respx.mock(assert_all_called=False) as mock:
+
+            def handle_split(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                if qs.get("resolution") == "1D":
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+                span = (r_to - r_from).days + 1
+                key = (r_from, r_to)
+                attempt_counts[key] = attempt_counts.get(key, 0) + 1
+                recorded_calls.append((r_from, r_to, span))
+
+                if span >= 45:
+                    raise httpx.ReadTimeout("simulated heavy payload timeout")
+
+                # Older split sub-chunks: make earliest <= 2026-09-10 pre-listing NO_DATA
+                if r_to <= date(2026, 9, 10):
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+                # Return exact boundary bars on first & last calendar day of every active slice
+                candles = [
+                    [_ist_epoch(r_from.year, r_from.month, r_from.day, 9, 15), 10.0, 11.0, 9.0, 10.5, 50, 100, 15.0, 0.4, 0.01, -2.0, 5.0],
+                    [_ist_epoch(r_to.year, r_to.month, r_to.day, 15, 29), 12.0, 13.0, 11.0, 12.5, 60, 110, 15.0, 0.4, 0.01, -2.0, 5.0],
+                ]
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi", "iv", "delta", "gamma", "theta", "vega"],
+                        "candles": candles,
+                    },
+                )
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=handle_split)
+            async with client:
+                st, rows, calls_cnt, err = await fetch_single_contract(
+                    client, contract, underlying, exp_dt, floor_dt, config
+                )
+
+        assert st == ContractStatus.DONE
+        assert err is None
+        assert calls_cnt == len(attempt_counts) == 7
+        assert len(recorded_calls) == sum(attempt_counts.values()) == 10
+        # Fast-fail timeout retry cap on splittable > 7d chunks: 1 retry = 2 total attempts on 99d and 49d/50d
+        assert attempt_counts[(date(2026, 8, 17), date(2026, 11, 23))] == 2
+        assert attempt_counts[(date(2026, 10, 6), date(2026, 11, 23))] == 2
+        assert attempt_counts[(date(2026, 8, 17), date(2026, 10, 5))] == 2
+        # Verify upstream breaker stayed CLOSED with 0 strikes (heavy chunk timeouts >= 14d never trip breaker)
+        assert client._consecutive_upstream_failures == 0
+        # Verify chronological strictly increasing timestamps & zero duplicates across split boundaries
+        ts_list = [r[0] for r in rows]
+        assert ts_list == sorted(set(ts_list))
+        assert _ist_date_from_epoch_helper(ts_list[-1]) == date(2026, 11, 23)
+        assert any(_ist_date_from_epoch_helper(t) == date(2026, 10, 6) for t in ts_list)
+
+        # Case B: Floor test (<= 7d does NOT split further and uses full max_retries=5 = 6 attempts)
+        config2, db2, _, _, _, client2 = _make_runtime(tmp_path / "floor7", max_retries=5)
+        try:
+            floor7_calls = 0
+            with respx.mock(assert_all_called=False) as mock2:
+                def handle_floor7(request: httpx.Request) -> httpx.Response:
+                    nonlocal floor7_calls
+                    floor7_calls += 1
+                    qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                    r_from = date.fromisoformat(qs["range_from"])
+                    r_to = date.fromisoformat(qs["range_to"])
+                    if (r_to - r_from).days + 1 <= 7 and floor7_calls < 14:
+                        raise httpx.ReadTimeout("timeout at 7d")
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+                mock2.get(URL_EXPIRED_CANDLES).mock(side_effect=handle_floor7)
+                # Direct 7d expiry -> 0 splits, exhausts all 6 attempts on the 7d chunk cleanly
+                async with client2:
+                    st2, _, _, _ = await fetch_single_contract(
+                        client2,
+                        contract,
+                        underlying,
+                        date(2026, 11, 23),
+                        date(2026, 11, 17),  # exact 7 days
+                        config2,
+                    )
+            assert st2 == ContractStatus.FAILED
+            assert floor7_calls == 6
+            assert client2._consecutive_upstream_failures == 1
+        finally:
+            db2.close()
+
+        # Case C: Verify NO split on PERMANENT_INVALID or RATE_LIMITED
+        config3, db3, _, _, lim3, client3 = _make_runtime(tmp_path / "nosplit", max_retries=0)
+        try:
+            with respx.mock(assert_all_called=False) as mock3:
+                bad_route = mock3.get(URL_EXPIRED_CANDLES).mock(
+                    return_value=httpx.Response(422, json={"s": "error", "code": -300, "message": "Bad sym"})
+                )
+                async with client3:
+                    st3, _, c3, _ = await fetch_single_contract(
+                        client3, contract, underlying, exp_dt, floor_dt, config3
+                    )
+                assert st3 == ContractStatus.INVALID_PARAM
+                assert c3 == 1
+                assert bad_route.call_count == 1
+        finally:
+            db3.close()
+    finally:
+        db.close()
+
+
+def _ist_date_from_epoch_helper(ts: int) -> date:
+    return datetime.fromtimestamp(ts, tz=_IST).date()
+
+
+@pytest.mark.asyncio
+async def test_upstream_window_yield_resets_contract_to_pending_without_failed(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg, db, clock, _, lim, client = _make_runtime(
+        tmp_path,
+        start_ist=datetime(2026, 12, 23, 8, 50, 1, tzinfo=_IST),
+        market_pause_enabled=True,
+    )
+    try:
+        underlying = UnderlyingRecord(
+            exchange=Exchange.NSE,
+            asset_class=AssetClass.INDEX,
+            root_name="NIFTY",
+            api_symbol="NSE:NIFTY50-INDEX",
+            priority_tier=1,
+            source="SEED",
+        )
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=underlying,
+            expiry_date="2026-11-23",
+            contracts=[("NSE:NIFTY26NOV26000CE", InstrumentType.OPT, OptionRight.CE, 26000.0, True)],
+        )
+        assert exp.expiry_id is not None
+
+        # Simulate market_pause_enabled=False initially? Start before blackout (08:49:50) -> fail into OPEN,
+        # advance clock into 08:50:05 blackout inside [UPSTREAM_WAIT] -> must yield cleanly to [BLACKOUT]!
+        clock._now_ts = datetime(2026, 12, 23, 8, 49, 55, tzinfo=_IST).timestamp()
+        client._breaker_state = "OPEN"
+        client._breaker_cooldown_until = clock.monotonic() + 300.0
+        client._consecutive_upstream_failures = 3
+
+        stop_ev = asyncio.Event()
+
+        async def _blackout_sleep(sec: float) -> None:
+            await clock.sleep(sec)
+            if lim.is_market_blackout_now():
+                stop_ev.set()
+
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            stats = await run_download_loop(
+                client,
+                db,
+                cfg,
+                tiers=[1],
+                ignore_market_hours=False,
+                stop_event=stop_ev,
+                idle_on_guards=True,
+                sleep_fn=_blackout_sleep,
+            )
+
+        assert stats["contracts_failed"] == 0
+        assert db.get_expiry_by_id(exp.expiry_id).status == ExpiryStatus.PENDING  # type: ignore[union-attr]
+        assert len(db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.PENDING])) == 1
+        assert len(db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.FAILED])) == 0
+    finally:
+        await client.aclose()
+        db.close()

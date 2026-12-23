@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from datetime import date, time
 from enum import IntEnum
+import math
+import os
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -84,6 +85,143 @@ DEFAULT_AUTH_REFRESH_START = time(6, 28)
 DEFAULT_AUTH_REFRESH_END = time(6, 33)
 DEFAULT_PARQUET_ZSTD_LEVEL = 9
 DEFAULT_PARQUET_ROW_GROUP_SIZE = 131_072
+DEFAULT_MAX_TIER = 5
+DEFAULT_PROGRESS_LOG_INTERVAL_SEC = 60
+DEFAULT_HTTP_READ_TIMEOUT_SEC = 45.0
+MIN_SAFE_HTTP_READ_TIMEOUT_SEC = 10.0
+
+_BYTES_PER_MIB = 1024.0 * 1024.0
+_DEFAULT_CGROUP_V2_CURRENT = Path("/sys/fs/cgroup/memory.current")
+_DEFAULT_CGROUP_V2_MAX = Path("/sys/fs/cgroup/memory.max")
+_DEFAULT_CGROUP_V2_STAT = Path("/sys/fs/cgroup/memory.stat")
+_DEFAULT_CGROUP_V1_USAGE = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+_DEFAULT_CGROUP_V1_LIMIT = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+_DEFAULT_CGROUP_V1_STAT = Path("/sys/fs/cgroup/memory/memory.stat")
+_CGROUP_V2_CURRENT = _DEFAULT_CGROUP_V2_CURRENT
+_CGROUP_V2_MAX = _DEFAULT_CGROUP_V2_MAX
+_CGROUP_V2_STAT = _DEFAULT_CGROUP_V2_STAT
+_CGROUP_V1_USAGE = _DEFAULT_CGROUP_V1_USAGE
+_CGROUP_V1_LIMIT = _DEFAULT_CGROUP_V1_LIMIT
+_CGROUP_V1_STAT = _DEFAULT_CGROUP_V1_STAT
+_UNLIMITED_CGROUP_BYTES = 1 << 50
+
+
+def _read_int_file(path: Path) -> Optional[int]:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw or raw.lower() == "max":
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    if val < 0 or val >= _UNLIMITED_CGROUP_BYTES:
+        return None
+    return val
+
+
+def _read_cgroup_stat_bytes(path: Path, keys: tuple[str, ...]) -> Optional[int]:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    parsed: dict[str, int] = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            val = int(parts[1])
+        except ValueError:
+            continue
+        if val >= 0:
+            parsed[parts[0]] = val
+    for key in keys:
+        if key in parsed:
+            return parsed[key]
+    return None
+
+
+def _resolve_stat_path(cur_path: Path, default_cur: Path, stat_path: Path, default_stat: Path) -> Path:
+    if cur_path != default_cur and stat_path == default_stat:
+        return cur_path.parent / "memory.stat"
+    return stat_path
+
+
+def get_container_memory_breakdown_mb() -> tuple[float, Optional[float], Optional[float]]:
+    """Return ``(working_set_mib, limit_mib_or_none, reclaimable_cache_mib_or_none)``."""
+    v2_cur = _read_int_file(_CGROUP_V2_CURRENT)
+    max_bytes = _read_int_file(_CGROUP_V2_MAX)
+
+    if v2_cur is not None:
+        v2_stat = _resolve_stat_path(
+            _CGROUP_V2_CURRENT, _DEFAULT_CGROUP_V2_CURRENT, _CGROUP_V2_STAT, _DEFAULT_CGROUP_V2_STAT
+        )
+        cache_bytes = _read_cgroup_stat_bytes(v2_stat, ("inactive_file", "total_inactive_file"))
+        working_bytes = max(0, v2_cur - cache_bytes) if cache_bytes is not None else v2_cur
+        limit_mib = (float(max_bytes) / _BYTES_PER_MIB) if max_bytes is not None else None
+        cache_mib = (float(cache_bytes) / _BYTES_PER_MIB) if cache_bytes is not None else None
+        return float(working_bytes) / _BYTES_PER_MIB, limit_mib, cache_mib
+
+    v1_cur = _read_int_file(_CGROUP_V1_USAGE)
+    if max_bytes is None:
+        max_bytes = _read_int_file(_CGROUP_V1_LIMIT)
+    limit_mib = (float(max_bytes) / _BYTES_PER_MIB) if max_bytes is not None else None
+
+    if v1_cur is not None:
+        v1_stat = _resolve_stat_path(
+            _CGROUP_V1_USAGE, _DEFAULT_CGROUP_V1_USAGE, _CGROUP_V1_STAT, _DEFAULT_CGROUP_V1_STAT
+        )
+        cache_bytes = _read_cgroup_stat_bytes(v1_stat, ("total_inactive_file", "inactive_file"))
+        working_bytes = max(0, v1_cur - cache_bytes) if cache_bytes is not None else v1_cur
+        cache_mib = (float(cache_bytes) / _BYTES_PER_MIB) if cache_bytes is not None else None
+        return float(working_bytes) / _BYTES_PER_MIB, limit_mib, cache_mib
+
+    # Linux /proc fallback when running outside a cgroup-capped container
+    proc_status = Path("/proc/self/status")
+    try:
+        if proc_status.is_file():
+            for line in proc_status.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(int(parts[1])) / 1024.0, limit_mib, None
+    except OSError:
+        pass
+
+    try:
+        import resource  # POSIX fallback
+        import sys
+
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = _BYTES_PER_MIB if sys.platform == "darwin" else 1024.0
+        if ru > 0:
+            return float(ru) / divisor, limit_mib, None
+    except Exception:
+        pass
+
+    return 0.0, limit_mib, None
+
+
+def get_container_memory_mb() -> tuple[float, Optional[float]]:
+    """Return ``(working_set_or_rss_mib, limit_mib_or_none)`` excluding reclaimable file cache."""
+    working_mib, limit_mib, _ = get_container_memory_breakdown_mb()
+    return working_mib, limit_mib
+
+
+def format_memory_usage() -> str:
+    """Format working-set memory and reclaimable page cache compactly for Dozzle logs."""
+    working_mib, max_mib, cache_mib = get_container_memory_breakdown_mb()
+    base = (
+        f"{working_mib:.1f}/{max_mib:.0f}MiB"
+        if max_mib is not None and max_mib > 0.0
+        else f"{working_mib:.1f}MiB"
+    )
+    if cache_mib is not None:
+        return f"{base}(cache={cache_mib:.0f}MiB)"
+    return base
 
 
 def exchange_floor_date(exchange: Exchange | str) -> date:
@@ -161,6 +299,9 @@ class AppConfig:
     parquet_zstd_level: int = DEFAULT_PARQUET_ZSTD_LEVEL
     parquet_row_group_size: int = DEFAULT_PARQUET_ROW_GROUP_SIZE
     use_http2: bool = True
+    max_tier: int = DEFAULT_MAX_TIER
+    progress_log_interval_sec: int = DEFAULT_PROGRESS_LOG_INTERVAL_SEC
+    http_read_timeout_sec: float = DEFAULT_HTTP_READ_TIMEOUT_SEC
 
     def __post_init__(self) -> None:
         if not isinstance(self.data_root, Path):
@@ -202,6 +343,19 @@ class AppConfig:
             raise ValueError(f"parquet_zstd_level must be between 1 and 22, got {self.parquet_zstd_level}")
         if self.parquet_row_group_size < 1:
             raise ValueError(f"parquet_row_group_size must be >= 1, got {self.parquet_row_group_size}")
+        if not 1 <= self.max_tier <= 5:
+            raise ValueError(f"max_tier must be between 1 and 5, got {self.max_tier}")
+        if self.progress_log_interval_sec < 0:
+            raise ValueError(
+                f"progress_log_interval_sec must be >= 0, got {self.progress_log_interval_sec}"
+            )
+        if (
+            not math.isfinite(self.http_read_timeout_sec)
+            or self.http_read_timeout_sec < MIN_SAFE_HTTP_READ_TIMEOUT_SEC
+        ):
+            raise ValueError(
+                f"http_read_timeout_sec must be >= {MIN_SAFE_HTTP_READ_TIMEOUT_SEC}, got {self.http_read_timeout_sec}"
+            )
 
     @property
     def app_id_prefix(self) -> str:
@@ -341,6 +495,17 @@ def load_config(env_path: Optional[Path] = None, ensure_dirs: bool = False) -> A
             env.get("PARQUET_ROW_GROUP_SIZE"), DEFAULT_PARQUET_ROW_GROUP_SIZE, "PARQUET_ROW_GROUP_SIZE"
         ),
         use_http2=_parse_bool(env.get("USE_HTTP2"), True),
+        max_tier=_parse_int(env.get("MAX_TIER"), DEFAULT_MAX_TIER, "MAX_TIER"),
+        progress_log_interval_sec=_parse_int(
+            env.get("PROGRESS_LOG_INTERVAL_SEC"),
+            DEFAULT_PROGRESS_LOG_INTERVAL_SEC,
+            "PROGRESS_LOG_INTERVAL_SEC",
+        ),
+        http_read_timeout_sec=_parse_float(
+            env.get("HTTP_READ_TIMEOUT_SEC"),
+            DEFAULT_HTTP_READ_TIMEOUT_SEC,
+            "HTTP_READ_TIMEOUT_SEC",
+        ),
     )
 
     if ensure_dirs:

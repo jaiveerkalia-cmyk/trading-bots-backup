@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import inspect
 import logging
+import math
 import re
 import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from src.auth import AuthFatalError
-from src.config import AppConfig, PriorityTier, exchange_floor_date
-from src.http_client import FyersDataClient
+from src.config import AppConfig, PriorityTier, exchange_floor_date, format_memory_usage
+from src.http_client import FyersDataClient, UpstreamShutdownError, UpstreamWindowYieldError
 from src.models import (
     ContractRecord,
     ContractStatus,
@@ -29,6 +32,7 @@ from src.models import (
 )
 from src.parquet_writer import (
     InvalidCandleDataError,
+    cleanup_stale_staging_dirs,
     configure_arrow_runtime,
     expiry_staging_dir,
     finalize_expiry,
@@ -55,10 +59,17 @@ logger = logging.getLogger(__name__)
 
 _NSE_BSE_CHUNK_DAYS = 99
 _CHUNKS_OVERLAP_DAYS = 1
+_MIN_SPLIT_SPAN_DAYS = 7
+_SPLIT_READ_TIMEOUT_RETRIES = 1
 _PROBE_1D_MAX_DAYS = 365
 _PAUSE_POLL_INTERVAL_SEC = 5.0
 _FATAL_IDLE_INTERVAL_SEC = 60.0
 _CANARY_429_SLEEP_SEC = 1800.0
+_SIGTERM_STEP_SEC = 1.5
+_ETA_WARMUP_MIN_CONTRACTS = 10
+_ETA_WARMUP_MIN_SEC = 30.0
+_ETA_WINDOW_SEC = 180.0
+_ETA_EWMA_TAU_SEC = 20.0
 
 _WEEKLY_EXPIRY_TOKEN_RE = re.compile(r"^\d{2}[1-9OND]\d{2}")
 
@@ -164,6 +175,110 @@ def _is_gap_probe_eligible(contract: ContractRecord, root_name: str) -> bool:
     return True
 
 
+def _order_contracts_interleaved(
+    expiry_id: int,
+    contracts: Sequence[ContractRecord],
+) -> list[ContractRecord]:
+    """Deterministically mix strikes across 0..100% while preserving relative order on restart."""
+    return sorted(
+        contracts,
+        key=lambda c: (
+            hashlib.blake2b(
+                f"{int(expiry_id)}:{c.contract_symbol}".encode("utf-8"),
+                digest_size=8,
+            ).digest(),
+            c.contract_symbol,
+        ),
+    )
+
+
+def format_eta_duration(seconds: float) -> str:
+    """Format ETA seconds concisely (Xs / X.Xm / X.Xh)."""
+    secs = max(0.0, float(seconds))
+    if secs < 90.0:
+        return f"{secs:.0f}s"
+    if secs < 5400.0:
+        return f"{secs / 60.0:.1f}m"
+    return f"{secs / 3600.0:.1f}h"
+
+
+class RollingContractEtaEstimator:
+    """Rolling-window + time-constant EWMA estimator for non-jumpy expiry ETAs."""
+
+    def __init__(
+        self,
+        start_mono: float,
+        *,
+        window_sec: float = _ETA_WINDOW_SEC,
+        ewma_tau_sec: float = _ETA_EWMA_TAU_SEC,
+        warmup_min_contracts: int = _ETA_WARMUP_MIN_CONTRACTS,
+        warmup_min_sec: float = _ETA_WARMUP_MIN_SEC,
+    ) -> None:
+        self._start_mono = float(start_mono)
+        self._window_sec = max(1.0, float(window_sec))
+        self._ewma_tau_sec = max(1.0, float(ewma_tau_sec))
+        self._warmup_min_contracts = max(1, int(warmup_min_contracts))
+        self._warmup_min_sec = max(0.0, float(warmup_min_sec))
+        self._completions: deque[float] = deque()
+        self._total_finished = 0
+        self._ewma_rate: Optional[float] = None
+        self._last_eval_mono: Optional[float] = None
+
+    def record_completion(self, now_mono: float) -> None:
+        ts = float(now_mono)
+        self._completions.append(ts)
+        self._total_finished += 1
+        self._prune(ts)
+
+    def _prune(self, now_mono: float) -> None:
+        cutoff = float(now_mono) - self._window_sec
+        while self._completions and self._completions[0] <= cutoff:
+            self._completions.popleft()
+
+    def update_and_estimate(
+        self,
+        now_mono: float,
+        remaining_contracts: int,
+        *,
+        phase: str = "download",
+    ) -> tuple[Optional[float], str]:
+        if phase == "finalizing":
+            return 0.0, "finalizing"
+        rem = max(0, int(remaining_contracts))
+        if rem == 0:
+            return 0.0, "0s"
+
+        ts = float(now_mono)
+        elapsed = max(0.0, ts - self._start_mono)
+        self._prune(ts)
+
+        if self._total_finished < self._warmup_min_contracts or elapsed < self._warmup_min_sec:
+            return None, "calc"
+
+        effective_span = min(self._window_sec, max(1.0, elapsed))
+        window_rate = float(len(self._completions)) / effective_span
+
+        if self._ewma_rate is None or self._last_eval_mono is None:
+            self._ewma_rate = window_rate if window_rate > 0.0 else (float(self._total_finished) / elapsed)
+            self._last_eval_mono = ts
+        else:
+            dt = max(0.0, ts - self._last_eval_mono)
+            self._last_eval_mono = ts
+            if window_rate > 0.0:
+                alpha = 1.0 - math.exp(-dt / self._ewma_tau_sec) if dt > 0.0 else 0.0
+                self._ewma_rate = alpha * window_rate + (1.0 - alpha) * self._ewma_rate
+            elif dt > 0.0:
+                # Gently decay stale rate if an entire rolling window finishes 0 contracts (e.g. cooldown).
+                decay = math.exp(-dt / (2.0 * self._ewma_tau_sec))
+                self._ewma_rate = max(1e-6, self._ewma_rate * decay)
+
+        if self._ewma_rate is None or self._ewma_rate <= 0.0:
+            return None, "calc"
+
+        eta_sec = float(rem) / float(self._ewma_rate)
+        return eta_sec, format_eta_duration(eta_sec)
+
+
 def _ist_date_from_epoch(epoch_s: Any) -> date:
     return datetime.fromtimestamp(int(epoch_s), tz=_IST).date()
 
@@ -249,7 +364,12 @@ async def _sleep_interruptible(
     """Sleep up to ``seconds`` in bounded steps, exiting early when ``stop_event`` fires."""
     remaining = max(0.0, float(seconds))
     while remaining > 0.0 and not stop_event.is_set():
-        step = min(remaining, max(0.05, float(poll_interval)))
+        effective_poll = (
+            min(float(poll_interval), _SIGTERM_STEP_SEC)
+            if sleep_fn is None
+            else float(poll_interval)
+        )
+        step = min(remaining, max(0.05, effective_poll))
         if sleep_fn is not None:
             res = sleep_fn(step)
             if inspect.isawaitable(res):
@@ -261,6 +381,169 @@ async def _sleep_interruptible(
             except asyncio.TimeoutError:
                 pass
         remaining -= step
+
+
+async def _sleep_with_heartbeat(
+    seconds: float,
+    stop_event: asyncio.Event,
+    *,
+    heartbeat_interval_sec: int,
+    heartbeat_fn: Optional[Callable[[float], str]] = None,
+    poll_interval: float = _PAUSE_POLL_INTERVAL_SEC,
+    sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
+    log_immediately: bool = False,
+) -> None:
+    """Sleep interruptibly across long windows while emitting single-line IST heartbeats."""
+    remaining = max(0.0, float(seconds))
+    if log_immediately and heartbeat_fn is not None and heartbeat_interval_sec > 0 and remaining > 0.0:
+        logger.info("%s", heartbeat_fn(remaining))
+
+    if remaining <= 0.0:
+        return
+
+    since_last_log = 0.0
+    interval = max(1.0, float(heartbeat_interval_sec)) if heartbeat_interval_sec > 0 else float("inf")
+    while remaining > 0.0 and not stop_event.is_set():
+        step = min(remaining, max(1.0, float(poll_interval)))
+        if heartbeat_interval_sec > 0 and (since_last_log + step) > interval:
+            step = max(0.5, interval - since_last_log)
+        await _sleep_interruptible(
+            step,
+            stop_event,
+            poll_interval=step if sleep_fn is not None else _SIGTERM_STEP_SEC,
+            sleep_fn=sleep_fn,
+        )
+        remaining = max(0.0, remaining - step)
+        since_last_log += step
+        if (
+            remaining > 0.0
+            and not stop_event.is_set()
+            and heartbeat_fn is not None
+            and heartbeat_interval_sec > 0
+            and since_last_log >= interval - 1e-6
+        ):
+            logger.info("%s", heartbeat_fn(remaining))
+            since_last_log = 0.0
+
+
+async def _fetch_1m_window_adaptive(
+    client: FyersDataClient,
+    contract: ContractRecord,
+    win_start: date,
+    win_end: date,
+    *,
+    include_greeks: bool,
+    dedup_rows: dict[int, tuple[Any, ...]],
+    queried_windows: set[tuple[date, date]],
+    stop_event: Optional[asyncio.Event] = None,
+) -> tuple[ErrorClass, int, Optional[str]]:
+    """Fetch 1m candles over ``[win_start, win_end]``, splitting recursively down to 7d on timeout."""
+    if stop_event is not None and stop_event.is_set():
+        return ErrorClass.TRANSIENT, 0, "Stopped by shutdown event"
+    if win_start > win_end:
+        return ErrorClass.NO_DATA, 0, None
+
+    window_key = (win_start, win_end)
+    if window_key in queried_windows:
+        return ErrorClass.NO_DATA, 0, None
+
+    span_days = (win_end - win_start).days + 1
+    splittable = span_days > _MIN_SPLIT_SPAN_DAYS
+    read_retries = _SPLIT_READ_TIMEOUT_RETRIES if splittable else None
+
+    try:
+        res = await client.get_expired_candles(
+            contract.contract_symbol,
+            win_start.isoformat(),
+            win_end.isoformat(),
+            include_greeks=include_greeks,
+            resolution="1",
+            max_read_timeout_retries=read_retries,
+        )
+    except UpstreamShutdownError:
+        return ErrorClass.TRANSIENT, 0, "Stopped by shutdown event"
+
+    if res.status == ErrorClass.PERMANENT_INVALID:
+        queried_windows.add(window_key)
+        return (
+            ErrorClass.PERMANENT_INVALID,
+            1,
+            res.message or f"PERMANENT_INVALID (code={res.raw_code})",
+        )
+
+    if res.status == ErrorClass.RATE_LIMITED:
+        queried_windows.add(window_key)
+        return (
+            ErrorClass.RATE_LIMITED,
+            1,
+            res.message or f"{res.status.value} (code={res.raw_code})",
+        )
+
+    if res.status == ErrorClass.SUCCESS and res.rows:
+        queried_windows.add(window_key)
+        _merge_candle_rows(dedup_rows, res.rows)
+        del res
+        return ErrorClass.SUCCESS, 1, None
+
+    if res.status == ErrorClass.NO_DATA or (res.status == ErrorClass.SUCCESS and not res.rows):
+        queried_windows.add(window_key)
+        return ErrorClass.NO_DATA, 1, res.message
+
+    if not (res.is_timeout and splittable):
+        queried_windows.add(window_key)
+        return (
+            ErrorClass.TRANSIENT,
+            1,
+            res.message or f"{res.status.value} (code={res.raw_code})",
+        )
+
+    mid = win_start + timedelta(days=(win_end - win_start).days // 2)
+    newer_start = mid + timedelta(days=1)
+    older_end = mid
+    logger.warning(
+        "Splitting timeout chunk for %s [%s..%s] (%dd) into newer=[%s..%s] older=[%s..%s].",
+        contract.contract_symbol,
+        win_start.isoformat(),
+        win_end.isoformat(),
+        span_days,
+        newer_start.isoformat(),
+        win_end.isoformat(),
+        win_start.isoformat(),
+        older_end.isoformat(),
+    )
+
+    fetched_total = 1
+    newer_status, newer_calls, newer_msg = await _fetch_1m_window_adaptive(
+        client,
+        contract,
+        newer_start,
+        win_end,
+        include_greeks=include_greeks,
+        dedup_rows=dedup_rows,
+        queried_windows=queried_windows,
+        stop_event=stop_event,
+    )
+    fetched_total += newer_calls
+    if newer_status in (ErrorClass.PERMANENT_INVALID, ErrorClass.RATE_LIMITED, ErrorClass.TRANSIENT):
+        return newer_status, fetched_total, newer_msg
+
+    older_status, older_calls, older_msg = await _fetch_1m_window_adaptive(
+        client,
+        contract,
+        win_start,
+        older_end,
+        include_greeks=include_greeks,
+        dedup_rows=dedup_rows,
+        queried_windows=queried_windows,
+        stop_event=stop_event,
+    )
+    fetched_total += older_calls
+    if older_status in (ErrorClass.PERMANENT_INVALID, ErrorClass.RATE_LIMITED, ErrorClass.TRANSIENT):
+        return older_status, fetched_total, older_msg
+
+    if newer_status == ErrorClass.SUCCESS or older_status == ErrorClass.SUCCESS:
+        return ErrorClass.SUCCESS, fetched_total, None
+    return ErrorClass.NO_DATA, fetched_total, older_msg or newer_msg
 
 
 async def _fetch_1m_span(
@@ -288,29 +571,23 @@ async def _fetch_1m_span(
             return ContractStatus.PENDING, fetched, "Stopped by shutdown event"
         if (sub_start, sub_end) in queried_windows:
             continue
-        queried_windows.add((sub_start, sub_end))
-        res = await client.get_expired_candles(
-            contract.contract_symbol,
-            sub_start.isoformat(),
-            sub_end.isoformat(),
+        status, calls_used, err_msg = await _fetch_1m_window_adaptive(
+            client,
+            contract,
+            sub_start,
+            sub_end,
             include_greeks=include_greeks,
-            resolution="1",
+            dedup_rows=dedup_rows,
+            queried_windows=queried_windows,
+            stop_event=stop_event,
         )
-        fetched += 1
-        if res.status == ErrorClass.PERMANENT_INVALID:
-            return (
-                ContractStatus.INVALID_PARAM,
-                fetched,
-                res.message or f"PERMANENT_INVALID (code={res.raw_code})",
-            )
-        if res.status in (ErrorClass.TRANSIENT, ErrorClass.RATE_LIMITED):
-            return (
-                ContractStatus.FAILED,
-                fetched,
-                res.message or f"{res.status.value} (code={res.raw_code})",
-            )
-        if res.status == ErrorClass.SUCCESS and res.rows:
-            _merge_candle_rows(dedup_rows, res.rows)
+        fetched += calls_used
+        if stop_event is not None and stop_event.is_set():
+            return ContractStatus.PENDING, fetched, "Stopped by shutdown event"
+        if status == ErrorClass.PERMANENT_INVALID:
+            return ContractStatus.INVALID_PARAM, fetched, err_msg
+        if status in (ErrorClass.TRANSIENT, ErrorClass.RATE_LIMITED):
+            return ContractStatus.FAILED, fetched, err_msg
     return None, fetched, None
 
 
@@ -363,65 +640,61 @@ async def fetch_single_contract(
         if (cur_start, cur_end) in queried_windows:
             idx += 1
             continue
-        queried_windows.add((cur_start, cur_end))
 
-        res = await client.get_expired_candles(
-            contract.contract_symbol,
-            cur_start.isoformat(),
-            cur_end.isoformat(),
+        chunk_status, calls_used, chunk_msg = await _fetch_1m_window_adaptive(
+            client,
+            contract,
+            cur_start,
+            cur_end,
             include_greeks=include_greeks,
-            resolution="1",
+            dedup_rows=dedup_rows,
+            queried_windows=queried_windows,
+            stop_event=stop_event,
         )
-        chunks_fetched += 1
+        chunks_fetched += calls_used
+        if stop_event is not None and stop_event.is_set():
+            return ContractStatus.PENDING, [], chunks_fetched, "Stopped by shutdown event"
 
-        if res.status == ErrorClass.PERMANENT_INVALID:
-            return (
-                ContractStatus.INVALID_PARAM,
-                [],
-                chunks_fetched,
-                res.message or f"PERMANENT_INVALID (code={res.raw_code})",
-            )
+        if chunk_status == ErrorClass.PERMANENT_INVALID:
+            return ContractStatus.INVALID_PARAM, [], chunks_fetched, chunk_msg
 
-        if res.status in (ErrorClass.TRANSIENT, ErrorClass.RATE_LIMITED):
-            return (
-                ContractStatus.FAILED,
-                [],
-                chunks_fetched,
-                res.message or f"{res.status.value} (code={res.raw_code})",
-            )
+        if chunk_status in (ErrorClass.TRANSIENT, ErrorClass.RATE_LIMITED):
+            return ContractStatus.FAILED, [], chunks_fetched, chunk_msg
 
-        if res.status == ErrorClass.SUCCESS and res.rows:
-            _merge_candle_rows(dedup_rows, res.rows)
+        if chunk_status == ErrorClass.SUCCESS:
             idx += 1
             continue
 
-        # res.status is NO_DATA (or SUCCESS with 0 rows)
+        # chunk_status is NO_DATA (every sub-chunk returned NO_DATA)
         if idx == 0:
             if not probe_gap_eligible:
                 return (
                     ContractStatus.NO_DATA,
                     [],
                     chunks_fetched,
-                    res.message or "NO_DATA on weekly option",
+                    chunk_msg or "NO_DATA on weekly option",
                 )
             probe_start = max(floor_date, expiry_date - timedelta(days=_PROBE_1D_MAX_DAYS))
             probe_end = expiry_date
         else:
-            # Already have recent candles from chunks[0..idx-1]. If cur_start == floor_date,
-            # there is no earlier history to probe.
             if cur_start <= floor_date:
                 break
             probe_end = cur_start - timedelta(days=1)
             probe_start = max(floor_date, probe_end - timedelta(days=_PROBE_1D_MAX_DAYS - 1))
 
-        probe = await client.get_expired_candles(
-            contract.contract_symbol,
-            probe_start.isoformat(),
-            probe_end.isoformat(),
-            include_greeks=False,
-            resolution="1D",
-        )
+        try:
+            probe = await client.get_expired_candles(
+                contract.contract_symbol,
+                probe_start.isoformat(),
+                probe_end.isoformat(),
+                include_greeks=False,
+                resolution="1D",
+            )
+        except UpstreamShutdownError:
+            return ContractStatus.PENDING, [], chunks_fetched, "Stopped by shutdown event"
         chunks_fetched += 1
+        if stop_event is not None and stop_event.is_set():
+            return ContractStatus.PENDING, [], chunks_fetched, "Stopped by shutdown event"
 
         if probe.status == ErrorClass.PERMANENT_INVALID:
             return (
@@ -443,11 +716,12 @@ async def fetch_single_contract(
                     ContractStatus.NO_DATA,
                     [],
                     chunks_fetched,
-                    probe.message or res.message or "NO_DATA after 1D probe",
+                    probe.message or chunk_msg or "NO_DATA after 1D probe",
                 )
             break
 
         daily_dates = [_ist_date_from_epoch(row[0]) for row in probe.rows if row]
+        del probe
         if not daily_dates:
             if idx == 0:
                 return ContractStatus.NO_DATA, [], chunks_fetched, "NO_DATA (empty daily bars)"
@@ -489,6 +763,7 @@ async def fetch_single_contract(
         return ContractStatus.NO_DATA, [], chunks_fetched, "NO_DATA (zero candles across contract span)"
 
     sorted_rows = [dedup_rows[ts] for ts in sorted(dedup_rows.keys())]
+    dedup_rows.clear()
     return ContractStatus.DONE, sorted_rows, chunks_fetched, None
 
 
@@ -499,6 +774,9 @@ async def process_expiry(
     underlying: UnderlyingRecord,
     expiry: ExpiryRecord,
     stop_event: asyncio.Event,
+    *,
+    tier_done_expiries: int = 0,
+    tier_total_expiries: int = 0,
 ) -> ExpiryStatus:
     """Download pending contracts for ``expiry`` and finalize via dedicated 1-worker executor."""
     if expiry.expiry_id is None:
@@ -510,168 +788,312 @@ async def process_expiry(
     expiry_date = date.fromisoformat(expiry.expiry_date)
     floor_date = exchange_floor_date(underlying.exchange)
     limiter = client._limiter
+    if client._stop_event is None:
+        client.bind_runtime(stop_event=stop_event)
     sdir = expiry_staging_dir(config.staging_dir, expiry_id)
+    exp_start_mono = limiter._monotonic()
 
     _check_runtime_guards(config, limiter)
     if stop_event.is_set():
         db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
         return ExpiryStatus.PENDING
 
-    pending_contracts = db.get_contracts_for_expiry(
+    existing_contracts = db.get_contracts_for_expiry(expiry_id, list(ContractStatus))
+    total_contracts = len(existing_contracts)
+    pre_done = sum(1 for c in existing_contracts if c.status == ContractStatus.DONE)
+    pre_no_data = sum(1 for c in existing_contracts if c.status == ContractStatus.NO_DATA)
+    pre_invalid = sum(1 for c in existing_contracts if c.status == ContractStatus.INVALID_PARAM)
+    pre_rows = sum(int(c.row_count) for c in existing_contracts if c.status == ContractStatus.DONE)
+    pending_contracts = _order_contracts_interleaved(
         expiry_id,
-        [ContractStatus.PENDING, ContractStatus.FAILED],
+        [c for c in existing_contracts if c.status in (ContractStatus.PENDING, ContractStatus.FAILED)],
     )
 
-    if pending_contracts:
-        db.update_expiry_status(expiry_id, ExpiryStatus.IN_PROGRESS)
-        eff_concurrency = (
-            min(config.max_concurrency, config.mcx_max_concurrency)
-            if underlying.exchange == Exchange.MCX
-            else config.max_concurrency
+    progress_state: dict[str, Any] = {
+        "done": pre_done,
+        "no_data": pre_no_data,
+        "invalid": pre_invalid,
+        "failed": 0,
+        "rows": pre_rows,
+        "phase": "download",
+    }
+    eta_estimator = RollingContractEtaEstimator(exp_start_mono)
+    heartbeat_stop = asyncio.Event()
+    log_interval = int(config.progress_log_interval_sec)
+
+    async def _progress_heartbeat() -> None:
+        if log_interval <= 0:
+            return
+        target_label = f"{underlying.exchange.value}:{underlying.root_name}:{expiry.expiry_date}"
+        exp_label = (
+            f"{tier_done_expiries + 1}/{tier_total_expiries}"
+            if tier_total_expiries > 0
+            else f"id={expiry_id}"
         )
-        sem = asyncio.Semaphore(max(1, int(eff_concurrency)))
+        while not heartbeat_stop.is_set() and not stop_event.is_set():
+            try:
+                await asyncio.wait_for(heartbeat_stop.wait(), timeout=float(log_interval))
+                return
+            except asyncio.TimeoutError:
+                pass
+            if stop_event.is_set():
+                return
+            done_c = int(progress_state["done"])
+            empty_c = int(progress_state["no_data"]) + int(progress_state["invalid"])
+            fail_c = int(progress_state["failed"])
+            finished_total = done_c + empty_c + fail_c
+            rem_c = max(0, total_contracts - finished_total)
+            pct = (
+                min(100.0, (100.0 * float(finished_total)) / float(total_contracts))
+                if total_contracts > 0
+                else 100.0
+            )
+            _, eta_str = eta_estimator.update_and_estimate(
+                limiter._monotonic(),
+                rem_c,
+                phase=str(progress_state["phase"]),
+            )
+            rstats = limiter.get_rate_stats()
+            logger.info(
+                "[PROGRESS] tier=%d target=%s exp=%s contracts=%d/%d(%.1f%% data=%d empty=%d fail=%d) "
+                "rows=%d req/s=%.2f req/min=%d day=%d/%d hits_429=%d/%d mem=%s eta_exp=%s",
+                underlying.priority_tier,
+                target_label,
+                exp_label,
+                finished_total,
+                total_contracts,
+                pct,
+                done_c,
+                empty_c,
+                fail_c,
+                int(progress_state["rows"]),
+                rstats["req_per_sec"],
+                rstats["req_per_min"],
+                rstats["daily_used"],
+                rstats["daily_cap"],
+                rstats["hits_429"],
+                rstats["max_hits"],
+                format_memory_usage(),
+                eta_str,
+            )
 
-        async def _run_one_contract(contract: ContractRecord) -> Optional[ContractStatus]:
-            if contract.contract_id is None:
-                raise ValueError(f"Contract {contract.contract_symbol!r} is missing contract_id")
-            contract_id = int(contract.contract_id)
+    hb_task: Optional[asyncio.Task[None]] = (
+        asyncio.create_task(_progress_heartbeat()) if log_interval > 0 else None
+    )
 
-            async with sem:
-                if stop_event.is_set():
-                    return None
-                _check_runtime_guards(config, limiter)
+    try:
+        if pending_contracts:
+            db.update_expiry_status(expiry_id, ExpiryStatus.IN_PROGRESS)
+            eff_concurrency = (
+                min(config.max_concurrency, config.mcx_max_concurrency)
+                if underlying.exchange == Exchange.MCX
+                else config.max_concurrency
+            )
+            sem = asyncio.Semaphore(max(1, int(eff_concurrency)))
 
-                db.update_contract_status(contract_id, ContractStatus.IN_PROGRESS)
-                committed = False
-                try:
-                    status, rows, chunks_fetched, err_msg = await fetch_single_contract(
-                        client,
-                        contract,
-                        underlying,
-                        expiry_date,
-                        floor_date,
-                        config,
-                        stop_event=stop_event,
-                    )
+            async def _run_one_contract(contract: ContractRecord) -> Optional[ContractStatus]:
+                if contract.contract_id is None:
+                    raise ValueError(f"Contract {contract.contract_symbol!r} is missing contract_id")
+                contract_id = int(contract.contract_id)
 
-                    if status == ContractStatus.PENDING:
+                async with sem:
+                    if stop_event.is_set():
                         return None
+                    _check_runtime_guards(config, limiter)
 
-                    if status == ContractStatus.DONE:
-                        try:
-                            _, row_count, min_ts, max_ts = write_contract_staging_shard(
-                                sdir,
-                                contract,
-                                rows,
-                            )
-                        except InvalidCandleDataError as exc:
-                            bad_msg = f"Invalid candle data: {exc}"
-                            logger.error("Corrupt candles in %s: %s", contract.contract_symbol, exc)
+                    db.update_contract_status(contract_id, ContractStatus.IN_PROGRESS)
+                    committed = False
+                    try:
+                        status, rows, chunks_fetched, err_msg = await fetch_single_contract(
+                            client,
+                            contract,
+                            underlying,
+                            expiry_date,
+                            floor_date,
+                            config,
+                            stop_event=stop_event,
+                        )
+
+                        if status == ContractStatus.PENDING:
+                            del rows
+                            return None
+
+                        if status == ContractStatus.DONE:
+                            try:
+                                _, row_count, min_ts, max_ts = write_contract_staging_shard(
+                                    sdir,
+                                    contract,
+                                    rows,
+                                )
+                            except InvalidCandleDataError as exc:
+                                del rows
+                                bad_msg = f"Invalid candle data: {exc}"
+                                logger.error("Corrupt candles in %s: %s", contract.contract_symbol, exc)
+                                db.update_contract_status(
+                                    contract_id,
+                                    ContractStatus.FAILED,
+                                    row_count=0,
+                                    chunks_fetched=chunks_fetched,
+                                    error=bad_msg,
+                                )
+                                _append_missing_log(
+                                    config.missing_log_path,
+                                    underlying,
+                                    expiry,
+                                    contract,
+                                    ContractStatus.FAILED,
+                                    bad_msg,
+                                    limiter.now_ist(),
+                                )
+                                progress_state["failed"] += 1
+                                eta_estimator.record_completion(limiter._monotonic())
+                                committed = True
+                                return ContractStatus.FAILED
+                            del rows
+
                             db.update_contract_status(
                                 contract_id,
-                                ContractStatus.FAILED,
-                                row_count=0,
+                                ContractStatus.DONE,
+                                row_count=row_count,
+                                min_ts=min_ts,
+                                max_ts=max_ts,
                                 chunks_fetched=chunks_fetched,
-                                error=bad_msg,
+                                error=None,
                             )
-                            _append_missing_log(
-                                config.missing_log_path,
-                                underlying,
-                                expiry,
-                                contract,
-                                ContractStatus.FAILED,
-                                bad_msg,
-                                limiter.now_ist(),
-                            )
+                            progress_state["done"] += 1
+                            progress_state["rows"] += int(row_count)
+                            eta_estimator.record_completion(limiter._monotonic())
                             committed = True
-                            return ContractStatus.FAILED
+                            return ContractStatus.DONE
 
+                        del rows
                         db.update_contract_status(
                             contract_id,
-                            ContractStatus.DONE,
-                            row_count=row_count,
-                            min_ts=min_ts,
-                            max_ts=max_ts,
+                            status,
+                            row_count=0,
+                            min_ts=None,
+                            max_ts=None,
                             chunks_fetched=chunks_fetched,
-                            error=None,
+                            error=err_msg,
                         )
+                        _append_missing_log(
+                            config.missing_log_path,
+                            underlying,
+                            expiry,
+                            contract,
+                            status,
+                            err_msg,
+                            limiter.now_ist(),
+                        )
+                        if status == ContractStatus.NO_DATA:
+                            progress_state["no_data"] += 1
+                        elif status == ContractStatus.INVALID_PARAM:
+                            progress_state["invalid"] += 1
+                        elif status == ContractStatus.FAILED:
+                            progress_state["failed"] += 1
+                        eta_estimator.record_completion(limiter._monotonic())
                         committed = True
-                        return ContractStatus.DONE
+                        return status
+                    finally:
+                        if not committed:
+                            # Reset interrupted IN_PROGRESS contract cleanly back to PENDING.
+                            db.update_contract_status(
+                                contract_id,
+                                ContractStatus.PENDING,
+                                error="Interrupted prior to contract completion",
+                            )
 
-                    db.update_contract_status(
-                        contract_id,
-                        status,
-                        row_count=0,
-                        min_ts=None,
-                        max_ts=None,
-                        chunks_fetched=chunks_fetched,
-                        error=err_msg,
-                    )
-                    _append_missing_log(
-                        config.missing_log_path,
-                        underlying,
-                        expiry,
-                        contract,
-                        status,
-                        err_msg,
-                        limiter.now_ist(),
-                    )
-                    committed = True
-                    return status
-                finally:
-                    if not committed:
-                        # Reset interrupted IN_PROGRESS contract cleanly back to PENDING.
-                        db.update_contract_status(
-                            contract_id,
-                            ContractStatus.PENDING,
-                            error="Interrupted prior to contract completion",
-                        )
+            tasks = [asyncio.create_task(_run_one_contract(c)) for c in pending_contracts]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
+                raise
 
-        tasks = [asyncio.create_task(_run_one_contract(c)) for c in pending_contracts]
-        try:
-            await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
-            raise
-
-    remaining = db.get_contracts_for_expiry(
-        expiry_id,
-        [ContractStatus.PENDING, ContractStatus.IN_PROGRESS],
-    )
-    if stop_event.is_set() or remaining:
-        db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
-        return ExpiryStatus.PENDING
-
-    failed = db.get_contracts_for_expiry(expiry_id, [ContractStatus.FAILED])
-    if failed:
-        db.update_expiry_status(expiry_id, ExpiryStatus.FAILED)
-        logger.warning(
-            "Expiry %s (%s, expiry_id=%d) marked FAILED due to %d failed contract(s); shards preserved.",
-            underlying.root_name,
-            expiry.expiry_date,
+        remaining = db.get_contracts_for_expiry(
             expiry_id,
-            len(failed),
+            [ContractStatus.PENDING, ContractStatus.IN_PROGRESS],
         )
-        return ExpiryStatus.FAILED
+        if stop_event.is_set() or remaining:
+            db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
+            return ExpiryStatus.PENDING
 
-    loop = asyncio.get_running_loop()
-    executor = get_finalization_executor()
-    finalized = await loop.run_in_executor(
-        executor,
-        lambda: finalize_expiry(db, config, underlying, expiry),
-    )
-    if not finalized:
-        db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
-        return ExpiryStatus.PENDING
+        failed = db.get_contracts_for_expiry(expiry_id, [ContractStatus.FAILED])
+        if failed:
+            db.update_expiry_status(expiry_id, ExpiryStatus.FAILED)
+            logger.warning(
+                "Expiry %s (%s, expiry_id=%d) marked FAILED due to %d failed contract(s); shards preserved.",
+                underlying.root_name,
+                expiry.expiry_date,
+                expiry_id,
+                len(failed),
+            )
+            return ExpiryStatus.FAILED
 
-    refreshed = db.get_expiry_by_id(expiry_id)
-    if refreshed is not None:
-        return refreshed.status
-    return ExpiryStatus.FINALIZED
+        progress_state["phase"] = "finalizing"
+        loop = asyncio.get_running_loop()
+        executor = get_finalization_executor()
+        finalized = await loop.run_in_executor(
+            executor,
+            lambda: finalize_expiry(db, config, underlying, expiry),
+        )
+        if not finalized:
+            db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
+            return ExpiryStatus.PENDING
+
+        refreshed = db.get_expiry_by_id(expiry_id)
+        final_status = refreshed.status if refreshed is not None else ExpiryStatus.FINALIZED
+        elapsed = max(0.0, limiter._monotonic() - exp_start_mono)
+        c_counts = _count_expiry_contract_outcomes(db, expiry_id)
+        if final_status == ExpiryStatus.FINALIZED and refreshed is not None:
+            size_mib = float(refreshed.file_size_bytes) / (1024.0 * 1024.0)
+            b_per_row = (
+                float(refreshed.file_size_bytes) / float(refreshed.total_rows)
+                if refreshed.total_rows > 0
+                else 0.0
+            )
+            sha_short = (refreshed.sha256 or "")[:12]
+            logger.info(
+                "[FINALIZED] tier=%d target=%s:%s:%s done=%d no_data=%d invalid=%d "
+                "rows=%d size=%.2fMiB b_per_row=%.3f zstd=%d elapsed=%.1fs crc32=OK sha256=OK(%s) mem=%s",
+                underlying.priority_tier,
+                underlying.exchange.value,
+                underlying.root_name,
+                expiry.expiry_date,
+                c_counts["contracts_done"],
+                c_counts["contracts_no_data"],
+                c_counts["contracts_invalid_param"],
+                refreshed.total_rows,
+                size_mib,
+                b_per_row,
+                config.parquet_zstd_level,
+                elapsed,
+                sha_short,
+                format_memory_usage(),
+            )
+        elif final_status == ExpiryStatus.EMPTY:
+            logger.info(
+                "[FINALIZED] tier=%d target=%s:%s:%s status=EMPTY done=0 no_data=%d invalid=%d "
+                "rows=0 elapsed=%.1fs mem=%s",
+                underlying.priority_tier,
+                underlying.exchange.value,
+                underlying.root_name,
+                expiry.expiry_date,
+                c_counts["contracts_no_data"],
+                c_counts["contracts_invalid_param"],
+                elapsed,
+                format_memory_usage(),
+            )
+        return final_status
+    finally:
+        heartbeat_stop.set()
+        if hb_task is not None:
+            hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
 
 
 async def canary_wakeup_probe(
@@ -707,20 +1129,42 @@ async def _idle_until_pause_cleared(
     poll_interval: float,
     sleep_fn: Optional[Callable[[float], Awaitable[None]]],
     config: Optional[AppConfig] = None,
+    auth: Optional[Any] = None,
 ) -> None:
+    log_interval = (
+        int(config.progress_log_interval_sec)
+        if config is not None
+        else int(limiter._config.progress_log_interval_sec)
+    )
+    last_log_mono: Optional[float] = None
     while not stop_event.is_set():
-        if limiter.pause_file_reason() is None:
+        pause_reason = limiter.pause_file_reason()
+        if pause_reason is None:
+            if auth is not None and hasattr(auth, "clear_fatal_error"):
+                auth.clear_fatal_error()
             if config is None:
                 return
             try:
                 _check_runtime_guards(config, limiter, check_disk=True)
                 return
-            except DiskSpaceLowError:
-                pass
+            except DiskSpaceLowError as exc:
+                pause_reason = str(exc)
+
+        now_mono = limiter._monotonic()
+        if log_interval > 0 and (
+            last_log_mono is None or (now_mono - last_log_mono) >= float(log_interval)
+        ):
+            last_log_mono = now_mono
+            logger.warning(
+                "[PAUSED] reason=%s check_every=%.0fs mem=%s",
+                pause_reason or "PAUSE active",
+                float(poll_interval),
+                format_memory_usage(),
+            )
         await _sleep_interruptible(
             poll_interval,
             stop_event,
-            poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+            poll_interval=poll_interval if sleep_fn is not None else _SIGTERM_STEP_SEC,
             sleep_fn=sleep_fn,
         )
 
@@ -783,6 +1227,14 @@ async def run_download_loop(
     target_tiers = _normalize_target_tiers(tiers)
     effective_stop = stop_event if stop_event is not None else asyncio.Event()
     limiter = client._limiter
+    client.bind_runtime(
+        stop_event=effective_stop,
+        ignore_market_hours=ignore_market_hours,
+        proactive_auth_check_fn=lambda: (
+            db.get_meta("proactive_refresh_ist_date") != limiter.now_ist().date().isoformat()
+            and getattr(client._auth, "proactive_refresh_ist_date", None) != limiter.now_ist().date().isoformat()
+        ),
+    )
 
     configure_arrow_runtime()
     sweep_orphan_tmp_files(config.parquet_dir, config.staging_dir)
@@ -793,6 +1245,7 @@ async def run_download_loop(
             stale_contracts,
             stale_expiries,
         )
+    cleanup_stale_staging_dirs(db, config.staging_dir)
 
     stats: dict[str, int] = {
         "expiries_finalized": 0,
@@ -826,34 +1279,67 @@ async def run_download_loop(
                             return stats
 
                         today_str = limiter.now_ist().date().isoformat()
+                        maint_status = f"OK({today_str})" if last_backup_ist_date == today_str else "PENDING"
                         if last_backup_ist_date != today_str:
+                            _check_runtime_guards(config, limiter, check_disk=True)
                             try:
-                                db.backup_gzip(config.backups_dir, keep_last=3)
-                                last_backup_ist_date = today_str
+                                if not db.quick_check():
+                                    logger.critical(
+                                        "CRITICAL: PRAGMA quick_check failed before blackout backup; refusing backup."
+                                    )
+                                    maint_status = "QUICK_CHECK_FAILED"
+                                else:
+                                    db.backup_gzip(config.backups_dir, keep_last=3)
+                                    db.checkpoint_wal_truncate()
+                                    last_backup_ist_date = today_str
+                                    maint_status = f"OK({today_str})"
                             except Exception as exc:
                                 logger.error("Pre-blackout SQLite backup failed: %s", exc)
+                                maint_status = "FAILED"
                         wait_sec = limiter.seconds_until_window_open()
-                        logger.info("Market-hours blackout active; idling for %.0fs until open window.", wait_sec)
-                        await _sleep_interruptible(
+                        resume_str = config.market_pause_end_ist.strftime("%H:%M IST")
+                        await _sleep_with_heartbeat(
                             wait_sec,
                             effective_stop,
+                            heartbeat_interval_sec=config.progress_log_interval_sec,
+                            heartbeat_fn=lambda rem: (
+                                f"[BLACKOUT] resume={resume_str} remaining={rem:.0f}s "
+                                f"maintenance={maint_status} mem={format_memory_usage()}"
+                            ),
                             poll_interval=_PAUSE_POLL_INTERVAL_SEC,
                             sleep_fn=sleep_fn,
+                            log_immediately=True,
                         )
                         continue
 
                     if not ignore_market_hours and limiter.is_auth_window_now():
                         if idle_on_guards:
-                            auth_wait = limiter.seconds_until_auth_window_ends()
-                            logger.info("Proactive auth refresh window active; idling %.0fs.", auth_wait)
-                            await _sleep_interruptible(
-                                auth_wait,
-                                effective_stop,
-                                poll_interval=_PAUSE_POLL_INTERVAL_SEC,
-                                sleep_fn=sleep_fn,
+                            today_str = limiter.now_ist().date().isoformat()
+                            auth_done_today = (
+                                db.get_meta("proactive_refresh_ist_date") == today_str
+                                or client._auth.proactive_refresh_ist_date == today_str
                             )
-                            await client._auth.refresh_access_token(client.http_client)
-                            continue
+                            if not auth_done_today:
+                                auth_wait = limiter.seconds_until_auth_window_ends()
+                                logger.info(
+                                    "[AUTH] Proactive refresh window active; idling %.0fs before TOTP refresh.",
+                                    auth_wait,
+                                )
+                                await _sleep_interruptible(
+                                    auth_wait,
+                                    effective_stop,
+                                    poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+                                    sleep_fn=sleep_fn,
+                                )
+                                if effective_stop.is_set():
+                                    return stats
+                                await client._auth.refresh_access_token(
+                                    client.http_client,
+                                    failed_token=client._auth.current_access_token,
+                                )
+                                db.set_meta("proactive_refresh_ist_date", today_str)
+                                client._auth.mark_proactive_refresh_done(today_str)
+                                continue
 
                     pending = db.get_next_pending_expiries(tier=tier_val, limit=1)
                     if not pending:
@@ -869,6 +1355,7 @@ async def run_download_loop(
                             f"Underlying id={expiry.underlying_id} missing for expiry_id={expiry.expiry_id}"
                         )
 
+                    tier_done_exp, tier_total_exp = db.get_tier_expiry_progress(tier=tier_val)
                     outcome = await process_expiry(
                         client,
                         db,
@@ -876,6 +1363,8 @@ async def run_download_loop(
                         underlying,
                         expiry,
                         effective_stop,
+                        tier_done_expiries=tier_done_exp,
+                        tier_total_expiries=tier_total_exp,
                     )
 
                     if outcome == ExpiryStatus.PENDING:
@@ -904,6 +1393,13 @@ async def run_download_loop(
 
                     expiries_completed += 1
 
+                except (UpstreamWindowYieldError, UpstreamShutdownError) as win_exc:
+                    limiter.flush_daily_counter()
+                    if isinstance(win_exc, UpstreamShutdownError) or effective_stop.is_set():
+                        return stats
+                    logger.info("[UPSTREAM_WAIT] Yielding cleanly to active IST window: %s", win_exc)
+                    continue
+
                 except AuthFatalError as exc:
                     reason = f"FATAL AUTH ERROR: {exc}"
                     logger.critical("ANTI-LOCKOUT HALT (never restarting): %s", reason)
@@ -916,6 +1412,8 @@ async def run_download_loop(
                         effective_stop,
                         poll_interval=_FATAL_IDLE_INTERVAL_SEC,
                         sleep_fn=sleep_fn,
+                        config=config,
+                        auth=client._auth,
                     )
 
                 except DiskSpaceLowError:
@@ -928,6 +1426,7 @@ async def run_download_loop(
                         poll_interval=_FATAL_IDLE_INTERVAL_SEC,
                         sleep_fn=sleep_fn,
                         config=config,
+                        auth=client._auth,
                     )
 
                 except PipelinePausedError:
@@ -939,6 +1438,8 @@ async def run_download_loop(
                         effective_stop,
                         poll_interval=_PAUSE_POLL_INTERVAL_SEC,
                         sleep_fn=sleep_fn,
+                        config=config,
+                        auth=client._auth,
                     )
 
                 except DailyQuotaExhaustedError as exc:
