@@ -371,9 +371,9 @@ async def _idle_until_pause_cleared(
     auth: Optional[Any] = None,
 ) -> None:
     log_interval = (
-        int(config.progress_log_interval_sec)
+        int(config.idle_log_interval_sec)
         if config is not None
-        else int(limiter._config.progress_log_interval_sec)
+        else int(limiter._config.idle_log_interval_sec)
     )
     last_log_mono: Optional[float] = None
     while not stop_event.is_set():
@@ -382,16 +382,20 @@ async def _idle_until_pause_cleared(
             if auth is not None and hasattr(auth, "clear_fatal_error"):
                 auth.clear_fatal_error()
             if config is None:
+                if last_log_mono is not None:
+                    logger.info("[PAUSED] exited reason=pause_cleared mem=%s", format_memory_usage())
                 return
             try:
                 _check_run_guards(config, limiter)
+                if last_log_mono is not None:
+                    logger.info("[PAUSED] exited reason=pause_cleared mem=%s", format_memory_usage())
                 return
             except DiskSpaceLowError as exc:
                 pause_reason = str(exc)
 
         now_mono = limiter._monotonic()
-        if log_interval > 0 and (
-            last_log_mono is None or (now_mono - last_log_mono) >= float(log_interval)
+        if last_log_mono is None or (
+            log_interval > 0 and (now_mono - last_log_mono) >= float(log_interval)
         ):
             last_log_mono = now_mono
             logger.warning(
@@ -454,11 +458,11 @@ def _handle_guard_sleep_failure(
         reason = f"FATAL AUTH ERROR: {safe_msg}"
         logger.critical("ANTI-LOCKOUT HALT (never restarting): %s", reason)
         limiter.write_pause_file(reason)
-        return reason, _FATAL_IDLE_INTERVAL_SEC, None
+        return reason, pause_recheck_sec, None
     if isinstance(exc, DiskSpaceLowError):
         if limiter.pause_file_reason() is None:
             limiter.write_pause_file(str(exc))
-        return str(exc), _FATAL_IDLE_INTERVAL_SEC, limiter._config
+        return str(exc), pause_recheck_sec, limiter._config
     reason = str(exc)
     logger.warning("Pipeline paused via PAUSE file: %s", reason)
     return reason, pause_recheck_sec, None
@@ -480,6 +484,7 @@ async def run_continuous_loop(
     idle_poll_interval_sec: float = _DEFAULT_CONTINUOUS_POLL_SEC,
     redactor: Optional[SecretRedactingFilter] = None,
     run_startup_recovery: bool = True,
+    enable_crash_watchdog: bool = False,
 ) -> dict[str, int]:
     """Run strict tier-by-tier discover -> download orchestrator loop with anti-lockout guards."""
     if max_expiries is not None and max_expiries < 0:
@@ -527,6 +532,45 @@ async def run_continuous_loop(
     cycle_incremental = incremental
     expiries_completed = 0
     log_interval = int(config.progress_log_interval_sec)
+    idle_log_interval = int(config.idle_log_interval_sec)
+
+    boot_streak = 0
+    max_worker_override: Optional[int] = None
+    contracts_committed_since_boot = 0
+    if enable_crash_watchdog:
+        prev_in_flight = db.get_meta("unclean_boot_in_flight") == "1"
+        try:
+            prev_streak = int(db.get_meta("unclean_boot_streak") or "0")
+        except ValueError:
+            prev_streak = 0
+        boot_streak = (prev_streak + 1) if prev_in_flight else prev_streak
+        db.set_meta("unclean_boot_in_flight", "1")
+        db.set_meta("unclean_boot_streak", str(boot_streak))
+        if boot_streak >= 2:
+            divisor = 2 ** max(1, boot_streak - 1)
+            max_worker_override = max(1, int(config.max_concurrency) // divisor)
+            if boot_streak < 4:
+                logger.warning(
+                    "[WATCHDOG] Detected %d consecutive unclean restarts; throttling concurrency cap to %d.",
+                    boot_streak,
+                    max_worker_override,
+                )
+
+    def _reset_watchdog_streak() -> None:
+        nonlocal boot_streak, max_worker_override
+        if not enable_crash_watchdog:
+            return
+        if boot_streak > 0 or max_worker_override is not None:
+            logger.info("[WATCHDOG] Sustained progress observed; clearing unclean_boot_streak=%d.", boot_streak)
+        boot_streak = 0
+        max_worker_override = None
+        db.set_meta("unclean_boot_streak", "0")
+
+    def _on_contract_committed() -> None:
+        nonlocal contracts_committed_since_boot
+        contracts_committed_since_boot += 1
+        if enable_crash_watchdog and contracts_committed_since_boot >= 25 and boot_streak > 0:
+            _reset_watchdog_streak()
 
     async def _sleep_blackout_window() -> None:
         nonlocal last_backup_ist_date
@@ -538,10 +582,13 @@ async def run_continuous_loop(
         await _sleep_with_heartbeat(
             wait_sec,
             effective_stop,
-            heartbeat_interval_sec=log_interval,
+            heartbeat_interval_sec=idle_log_interval,
             heartbeat_fn=lambda rem: (
                 f"[BLACKOUT] resume={resume_str} remaining={rem:.0f}s "
                 f"maintenance={maint_status} mem={format_memory_usage()}"
+            ),
+            exit_log_fn=lambda: (
+                f"[BLACKOUT] exited resume={resume_str} mem={format_memory_usage()}"
             ),
             poll_interval=30.0 if live_mode else _PAUSE_POLL_INTERVAL_SEC,
             sleep_fn=sleep_fn,
@@ -589,10 +636,13 @@ async def run_continuous_loop(
         await _sleep_with_heartbeat(
             sleep_sec,
             effective_stop,
-            heartbeat_interval_sec=log_interval,
+            heartbeat_interval_sec=idle_log_interval,
             heartbeat_fn=lambda rem: (
                 f"[IDLE] reason=DAILY_QUOTA_EXHAUSTED next_check=midnight_canary "
                 f"remaining={rem:.0f}s mem={format_memory_usage()}"
+            ),
+            exit_log_fn=lambda: (
+                f"[IDLE] exited reason=DAILY_QUOTA_EXHAUSTED mem={format_memory_usage()}"
             ),
             poll_interval=30.0 if live_mode else _PAUSE_POLL_INTERVAL_SEC,
             sleep_fn=sleep_fn,
@@ -638,6 +688,24 @@ async def run_continuous_loop(
             )
 
     try:
+        if enable_crash_watchdog and boot_streak >= 4:
+            crash_reason = (
+                f"CRASH-LOOP GUARD: {boot_streak} consecutive unclean exits without progress; "
+                "halting to protect API quota & host (remove data/state/PAUSE to resume)"
+            )
+            logger.critical("CRASH-LOOP GUARD: %s", crash_reason)
+            if limiter.pause_file_reason() is None:
+                limiter.write_pause_file(crash_reason)
+            await _idle_until_pause_cleared(
+                limiter,
+                effective_stop,
+                poll_interval=30.0 if live_mode else _PAUSE_POLL_INTERVAL_SEC,
+                sleep_fn=sleep_fn,
+                config=config,
+                auth=client._auth,
+            )
+            _reset_watchdog_streak()
+
         while not effective_stop.is_set():
             if max_expiries is not None and expiries_completed >= max_expiries:
                 break
@@ -657,6 +725,8 @@ async def run_continuous_loop(
 
                     if await _run_proactive_auth_window():
                         continue
+
+                    await client.ensure_fresh_token_if_stale()
 
                     tier_val = target_tiers[tier_idx]
                     try:
@@ -703,6 +773,8 @@ async def run_continuous_loop(
                         stop_event=effective_stop,
                         idle_on_guards=True,
                         sleep_fn=sleep_fn,
+                        max_worker_override=max_worker_override,
+                        on_contract_committed=_on_contract_committed,
                     )
                     done_this_tier = (
                         int(dl_stats.get("expiries_finalized", 0))
@@ -710,6 +782,8 @@ async def run_continuous_loop(
                         + int(dl_stats.get("expiries_failed", 0))
                     )
                     expiries_completed += done_this_tier
+                    if enable_crash_watchdog and done_this_tier > 0 and boot_streak > 0:
+                        _reset_watchdog_streak()
                     for key in (
                         "expiries_finalized",
                         "expiries_empty",
@@ -745,8 +819,12 @@ async def run_continuous_loop(
                         if not ignore_market_hours and limiter.is_market_blackout_now():
                             await _sleep_blackout_window()
                             if limiter.now_ist().date().isoformat() != completed_ist_date:
+                                if last_idle_log_mono is not None:
+                                    logger.info("[IDLE] exited reason=midnight_rollover mem=%s", format_memory_usage())
                                 break
                             if target_tiers and db.has_pending_work(max_tier=max_idle_tier):
+                                if last_idle_log_mono is not None:
+                                    logger.info("[IDLE] exited reason=pending_work mem=%s", format_memory_usage())
                                 break
                             continue
 
@@ -754,14 +832,18 @@ async def run_continuous_loop(
                             continue
 
                         if limiter.now_ist().date().isoformat() != completed_ist_date:
+                            if last_idle_log_mono is not None:
+                                logger.info("[IDLE] exited reason=midnight_rollover mem=%s", format_memory_usage())
                             break
                         if target_tiers and db.has_pending_work(max_tier=max_idle_tier):
+                            if last_idle_log_mono is not None:
+                                logger.info("[IDLE] exited reason=pending_work mem=%s", format_memory_usage())
                             break
 
                         now_mono = limiter._monotonic()
-                        if log_interval > 0 and (
-                            last_idle_log_mono is None
-                            or (now_mono - last_idle_log_mono) >= float(log_interval)
+                        if last_idle_log_mono is None or (
+                            idle_log_interval > 0
+                            and (now_mono - last_idle_log_mono) >= float(idle_log_interval)
                         ):
                             last_idle_log_mono = now_mono
                             logger.info(
@@ -846,6 +928,12 @@ async def run_continuous_loop(
                 )
     finally:
         limiter.flush_daily_counter()
+        if enable_crash_watchdog:
+            try:
+                db.set_meta("unclean_boot_in_flight", "0")
+                db.set_meta("unclean_boot_streak", "0")
+            except Exception as exc:
+                logger.debug("Skipping unclean_boot watchdog cleanup on closed DB: %s", exc)
 
     return stats
 
@@ -1210,6 +1298,7 @@ async def _run_pipeline_async(
                 logger.warning("Market-hours blackout active (IST); skipping discover (use --ignore-market-hours to override).")
                 return 0
             try:
+                await client.ensure_fresh_token_if_stale()
                 active_task = asyncio.create_task(
                     run_discovery_pipeline(
                         client,
@@ -1289,6 +1378,9 @@ async def _run_pipeline_async(
             sweep_orphan_tmp_files(config.parquet_dir, config.staging_dir)
             db.reset_stale_in_progress()
             cleanup_stale_staging_dirs(db, config.staging_dir)
+            effective_inc = bool(getattr(args, "incremental", False) or config.run_incremental_boot)
+            effective_once = bool(getattr(args, "once", False))
+            effective_max_exp = getattr(args, "max_expiries", None)
             active_task = asyncio.create_task(
                 run_continuous_loop(
                     client,
@@ -1296,13 +1388,14 @@ async def _run_pipeline_async(
                     config,
                     tiers=tiers,
                     include_cm_probe=not getattr(args, "no_cm_probe", False),
-                    incremental=getattr(args, "incremental", False),
-                    max_expiries=getattr(args, "max_expiries", None),
+                    incremental=effective_inc,
+                    max_expiries=effective_max_exp,
                     ignore_market_hours=getattr(args, "ignore_market_hours", False),
-                    once=getattr(args, "once", False),
+                    once=effective_once,
                     stop_event=stop_event,
                     redactor=redactor,
                     run_startup_recovery=False,
+                    enable_crash_watchdog=(not effective_once and effective_max_exp is None),
                 )
             )
             stats = await active_task

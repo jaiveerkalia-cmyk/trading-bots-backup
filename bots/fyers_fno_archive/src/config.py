@@ -8,7 +8,7 @@ from enum import IntEnum
 import math
 import os
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from dotenv import dotenv_values
 
@@ -74,6 +74,7 @@ MIN_SAFE_FREE_DISK_GB = 5.0
 DEFAULT_MAX_CONCURRENCY = 10
 DEFAULT_MCX_MAX_CONCURRENCY = 6
 DEFAULT_MCX_CHUNK_DAYS = 45
+DEFAULT_NSE_BSE_CHUNK_DAYS = 45
 DEFAULT_RATE_LIMIT_PER_SEC = 8
 DEFAULT_RATE_LIMIT_PER_MIN = 460
 DEFAULT_RATE_LIMIT_PER_DAY = 485_000
@@ -81,14 +82,16 @@ DEFAULT_COOLDOWN_ON_429_SEC = 65
 DEFAULT_MIN_FREE_DISK_GB = 15.0
 DEFAULT_MARKET_PAUSE_START = time(8, 50)
 DEFAULT_MARKET_PAUSE_END = time(16, 10)
-DEFAULT_AUTH_REFRESH_START = time(6, 28)
-DEFAULT_AUTH_REFRESH_END = time(6, 33)
+DEFAULT_AUTH_REFRESH_START = time(6, 32)
+DEFAULT_AUTH_REFRESH_END = time(6, 37)
 DEFAULT_PARQUET_ZSTD_LEVEL = 9
 DEFAULT_PARQUET_ROW_GROUP_SIZE = 131_072
 DEFAULT_MAX_TIER = 5
 DEFAULT_PROGRESS_LOG_INTERVAL_SEC = 60
+DEFAULT_IDLE_LOG_INTERVAL_SEC = 1800
 DEFAULT_HTTP_READ_TIMEOUT_SEC = 45.0
 MIN_SAFE_HTTP_READ_TIMEOUT_SEC = 10.0
+DEFAULT_RUN_INCREMENTAL_BOOT = False
 
 _BYTES_PER_MIB = 1024.0 * 1024.0
 _DEFAULT_CGROUP_V2_CURRENT = Path("/sys/fs/cgroup/memory.current")
@@ -224,6 +227,36 @@ def format_memory_usage() -> str:
     return base
 
 
+_LIBC_MALLOC_TRIM: Any = None
+_LIBC_MALLOC_TRIM_PROBED = False
+
+
+def trim_glibc_heap() -> bool:
+    """Ask glibc to release freed arena pages back to the OS on Linux (no-op elsewhere)."""
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_PROBED
+    if os.name != "posix":
+        return False
+    if not _LIBC_MALLOC_TRIM_PROBED:
+        _LIBC_MALLOC_TRIM_PROBED = True
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            fn = getattr(libc, "malloc_trim", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _LIBC_MALLOC_TRIM = fn
+        except Exception:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is None:
+        return False
+    try:
+        return bool(_LIBC_MALLOC_TRIM(0))
+    except Exception:
+        return False
+
+
 def exchange_floor_date(exchange: Exchange | str) -> date:
     """Return the earliest valid expired F&O history date for the exchange."""
     ex = exchange if isinstance(exchange, Exchange) else Exchange(str(exchange).upper())
@@ -286,6 +319,7 @@ class AppConfig:
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
     mcx_max_concurrency: int = DEFAULT_MCX_MAX_CONCURRENCY
     mcx_chunk_days: int = DEFAULT_MCX_CHUNK_DAYS
+    nse_bse_chunk_days: int = DEFAULT_NSE_BSE_CHUNK_DAYS
     rate_limit_per_sec: int = DEFAULT_RATE_LIMIT_PER_SEC
     rate_limit_per_min: int = DEFAULT_RATE_LIMIT_PER_MIN
     rate_limit_per_day: int = DEFAULT_RATE_LIMIT_PER_DAY
@@ -301,7 +335,9 @@ class AppConfig:
     use_http2: bool = True
     max_tier: int = DEFAULT_MAX_TIER
     progress_log_interval_sec: int = DEFAULT_PROGRESS_LOG_INTERVAL_SEC
+    idle_log_interval_sec: int = DEFAULT_IDLE_LOG_INTERVAL_SEC
     http_read_timeout_sec: float = DEFAULT_HTTP_READ_TIMEOUT_SEC
+    run_incremental_boot: bool = DEFAULT_RUN_INCREMENTAL_BOOT
 
     def __post_init__(self) -> None:
         if not isinstance(self.data_root, Path):
@@ -337,6 +373,8 @@ class AppConfig:
             raise ValueError(f"mcx_max_concurrency must be >= 1, got {self.mcx_max_concurrency}")
         if self.mcx_chunk_days < 1:
             raise ValueError(f"mcx_chunk_days must be >= 1, got {self.mcx_chunk_days}")
+        if self.nse_bse_chunk_days < 1:
+            raise ValueError(f"nse_bse_chunk_days must be >= 1, got {self.nse_bse_chunk_days}")
         if self.cooldown_on_429_sec < 1:
             raise ValueError(f"cooldown_on_429_sec must be >= 1, got {self.cooldown_on_429_sec}")
         if not 1 <= self.parquet_zstd_level <= 22:
@@ -348,6 +386,10 @@ class AppConfig:
         if self.progress_log_interval_sec < 0:
             raise ValueError(
                 f"progress_log_interval_sec must be >= 0, got {self.progress_log_interval_sec}"
+            )
+        if self.idle_log_interval_sec < 0:
+            raise ValueError(
+                f"idle_log_interval_sec must be >= 0, got {self.idle_log_interval_sec}"
             )
         if (
             not math.isfinite(self.http_read_timeout_sec)
@@ -468,6 +510,9 @@ def load_config(env_path: Optional[Path] = None, ensure_dirs: bool = False) -> A
             env.get("MCX_MAX_CONCURRENCY"), DEFAULT_MCX_MAX_CONCURRENCY, "MCX_MAX_CONCURRENCY"
         ),
         mcx_chunk_days=_parse_int(env.get("MCX_CHUNK_DAYS"), DEFAULT_MCX_CHUNK_DAYS, "MCX_CHUNK_DAYS"),
+        nse_bse_chunk_days=_parse_int(
+            env.get("NSE_BSE_CHUNK_DAYS"), DEFAULT_NSE_BSE_CHUNK_DAYS, "NSE_BSE_CHUNK_DAYS"
+        ),
         rate_limit_per_sec=_parse_int(env.get("RATE_LIMIT_PER_SEC"), DEFAULT_RATE_LIMIT_PER_SEC, "RATE_LIMIT_PER_SEC"),
         rate_limit_per_min=_parse_int(env.get("RATE_LIMIT_PER_MIN"), DEFAULT_RATE_LIMIT_PER_MIN, "RATE_LIMIT_PER_MIN"),
         rate_limit_per_day=_parse_int(env.get("RATE_LIMIT_PER_DAY"), DEFAULT_RATE_LIMIT_PER_DAY, "RATE_LIMIT_PER_DAY"),
@@ -501,10 +546,19 @@ def load_config(env_path: Optional[Path] = None, ensure_dirs: bool = False) -> A
             DEFAULT_PROGRESS_LOG_INTERVAL_SEC,
             "PROGRESS_LOG_INTERVAL_SEC",
         ),
+        idle_log_interval_sec=_parse_int(
+            env.get("IDLE_LOG_INTERVAL_SEC"),
+            DEFAULT_IDLE_LOG_INTERVAL_SEC,
+            "IDLE_LOG_INTERVAL_SEC",
+        ),
         http_read_timeout_sec=_parse_float(
             env.get("HTTP_READ_TIMEOUT_SEC"),
             DEFAULT_HTTP_READ_TIMEOUT_SEC,
             "HTTP_READ_TIMEOUT_SEC",
+        ),
+        run_incremental_boot=_parse_bool(
+            env.get("RUN_INCREMENTAL_BOOT"),
+            DEFAULT_RUN_INCREMENTAL_BOOT,
         ),
     )
 

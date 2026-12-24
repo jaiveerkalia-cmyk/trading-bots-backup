@@ -8,7 +8,7 @@ from datetime import date
 import logging
 import math
 import random
-from typing import Any, Awaitable, Callable, Iterable, Optional
+from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
 import httpx
 
@@ -31,6 +31,12 @@ DEFAULT_CLIENT_ROTATION_COOLDOWN_SEC = 15.0
 UPSTREAM_FAILURE_THRESHOLD = 3
 UPSTREAM_BACKOFF_TIERS_SEC: tuple[float, ...] = (60.0, 180.0, 300.0)
 UPSTREAM_SLICE_SEC = 1.5
+PRIME_PROBE_SYMBOL = "NSE:NIFTY23DECFUT"
+PRIME_PROBE_DATE = "2023-12-28"
+PLAN_WAIT_BACKOFF_TIERS_SEC: tuple[float, ...] = (600.0, 1200.0, 1800.0, 3600.0, 3600.0, 3600.0)
+_STANDARD_PLAN_MARKERS: tuple[str, ...] = ("standard plan limit", "upgrade to fyers prime")
+_STANDARD_DAILY_MARKERS: tuple[str, ...] = ("requests/day", "per day", "daily limit")
+_STANDARD_MINUTE_MARKERS: tuple[str, ...] = ("requests/minute", "per minute")
 
 _STALE_POOL_ERRORS = (
     httpx.RemoteProtocolError,
@@ -38,6 +44,7 @@ _STALE_POOL_ERRORS = (
     httpx.ConnectTimeout,
     httpx.ReadError,
     httpx.CloseError,
+    httpx.StreamError,
 )
 _TIMEOUT_HTTP_CODES = frozenset((504, 524))
 
@@ -130,10 +137,38 @@ def _find_col_index(col_lower: list[str], aliases: frozenset[str], fallback: Opt
     return fallback
 
 
-def _extract_value(row: list[Any], idx: Optional[int]) -> Any:
+def _extract_value(row: list[Any] | tuple[Any, ...], idx: Optional[int]) -> Any:
     if idx is None or idx < 0 or idx >= len(row):
         return None
     return row[idx]
+
+
+def is_standard_plan_fallback(
+    raw_code: Optional[int],
+    message: str,
+    *,
+    status_code: Optional[int] = None,
+) -> bool:
+    """Return True for FYERS Standard-plan limit/upgrade fallbacks on codes -360/-429/-50."""
+    if status_code != 429 and raw_code not in (-360, -429, -50):
+        return False
+    msg_low = (message or "").lower()
+    return any(marker in msg_low for marker in _STANDARD_PLAN_MARKERS)
+
+
+def is_standard_daily_limit_message(message: str) -> bool:
+    msg_low = (message or "").lower()
+    return any(marker in msg_low for marker in _STANDARD_DAILY_MARKERS)
+
+
+def is_standard_minute_limit_message(message: str) -> bool:
+    msg_low = (message or "").lower()
+    return any(marker in msg_low for marker in _STANDARD_MINUTE_MARKERS)
+
+
+def _compact_plan_reason(message: str, limit: int = 120) -> str:
+    clean = " ".join((message or "standard_plan_limit").split())
+    return clean if len(clean) <= limit else (clean[: limit - 3] + "...")
 
 
 def classify_fyers_response(
@@ -162,7 +197,11 @@ def classify_fyers_response(
     if status_code == 401 or raw_code in TOKEN_EXPIRED_CODES:
         return ErrorClass.TOKEN_EXPIRED, raw_code, safe_msg
 
-    if status_code == 429 or raw_code in RATE_LIMITED_CODES:
+    if (
+        status_code == 429
+        or raw_code in RATE_LIMITED_CODES
+        or is_standard_plan_fallback(raw_code, safe_msg, status_code=status_code)
+    ):
         return ErrorClass.RATE_LIMITED, raw_code, safe_msg
 
     if status_code >= 500 or status_code == 408:
@@ -209,6 +248,9 @@ class FyersDataClient:
         ignore_market_hours: bool = False,
         proactive_auth_check_fn: Optional[Callable[[], bool]] = None,
         rotation_cooldown_sec: float = DEFAULT_CLIENT_ROTATION_COOLDOWN_SEC,
+        plan_probe_symbol: str = PRIME_PROBE_SYMBOL,
+        plan_probe_date: str = PRIME_PROBE_DATE,
+        plan_backoff_tiers_sec: Sequence[float] = PLAN_WAIT_BACKOFF_TIERS_SEC,
     ) -> None:
         if max_retries < 0:
             raise ValueError(f"max_retries must be >= 0, got {max_retries}")
@@ -252,6 +294,21 @@ class FyersDataClient:
         self._breaker_reason: str = ""
         self._breaker_last_log_mono: Optional[float] = None
 
+        # Shared Standard-plan [PLAN_WAIT] gate (10m..60m single-flight Prime-only probe recovery)
+        tiers = tuple(float(x) for x in plan_backoff_tiers_sec)
+        if not tiers:
+            raise ValueError("plan_backoff_tiers_sec must not be empty")
+        self._plan_probe_symbol = str(plan_probe_symbol or PRIME_PROBE_SYMBOL).strip()
+        self._plan_probe_date = str(plan_probe_date or PRIME_PROBE_DATE).strip()
+        self._plan_backoff_tiers_sec = tiers
+        self._plan_lock: Optional[asyncio.Lock] = None
+        self._plan_state: str = "CLOSED"  # CLOSED | OPEN | PROBING
+        self._plan_tier: int = 0
+        self._plan_cooldown_until: Optional[float] = None
+        self._plan_probe_in_flight: bool = False
+        self._plan_reason: str = ""
+        self._plan_last_log_mono: Optional[float] = None
+
     def bind_runtime(
         self,
         *,
@@ -276,6 +333,11 @@ class FyersDataClient:
         if self._breaker_lock is None:
             self._breaker_lock = asyncio.Lock()
         return self._breaker_lock
+
+    def _get_plan_lock(self) -> asyncio.Lock:
+        if self._plan_lock is None:
+            self._plan_lock = asyncio.Lock()
+        return self._plan_lock
 
     @property
     def http_client(self) -> httpx.AsyncClient:
@@ -417,22 +479,333 @@ class FyersDataClient:
         today_str = self._limiter.now_ist().date().isoformat()
         return getattr(self._auth, "proactive_refresh_ist_date", None) != today_str
 
-    def _check_upstream_interrupts(self) -> None:
+    def _check_gate_interrupts(self, gate_label: str = "upstream outage") -> None:
         if self._stop_event is not None and self._stop_event.is_set():
-            raise UpstreamShutdownError("Shutdown requested during upstream wait")
+            raise UpstreamShutdownError(f"Shutdown requested during {gate_label} wait")
         pause_reason = self._limiter.pause_file_reason()
         if pause_reason is not None:
             raise PipelinePausedError(f"Pipeline paused: {pause_reason}")
         if not self._ignore_market_hours and self._limiter.is_market_blackout_now():
-            raise UpstreamWindowYieldError("Market-hours blackout started during upstream outage wait")
+            raise UpstreamWindowYieldError(f"Market-hours blackout started during {gate_label} wait")
         if (
             not self._ignore_market_hours
             and self._limiter.is_auth_window_now()
             and self._needs_proactive_auth()
         ):
             raise UpstreamWindowYieldError(
-                "Proactive 06:28-06:33 IST auth window active during upstream outage wait"
+                f"Proactive 06:32-06:37 IST auth window active during {gate_label} wait"
             )
+
+    def _check_upstream_interrupts(self) -> None:
+        self._check_gate_interrupts("upstream outage")
+
+    def _trip_auth_pause(self, exc: AuthFatalError) -> None:
+        safe_reason = _redact_secrets(str(exc), self._secrets(self._auth.current_access_token))
+        self._limiter.write_pause_file(f"FATAL AUTH ERROR: {safe_reason}")
+
+    async def ensure_fresh_token_if_stale(self) -> Optional[str]:
+        """Refresh token single-flight if cached token crossed 06:30 IST, IST date, or JWT exp."""
+        stale, _ = self._auth.is_token_stale()
+        if not stale:
+            return self._auth.current_access_token
+        active_client, client_gen = await self._checkout_client()
+        try:
+            return await self._auth.ensure_fresh_token_if_stale(active_client)
+        except AuthFatalError as exc:
+            self._trip_auth_pause(exc)
+            raise
+        finally:
+            await self._checkin_client(client_gen)
+
+    async def _release_aborted_plan_probe(self) -> None:
+        async with self._get_plan_lock():
+            if self._plan_state == "PROBING" and self._plan_probe_in_flight:
+                self._plan_probe_in_flight = False
+                self._plan_state = "OPEN"
+                if self._plan_cooldown_until is None:
+                    self._plan_cooldown_until = self._limiter._monotonic()
+
+    async def _handle_standard_plan_limit(self, message: str) -> None:
+        """Coalesce workers into shared [PLAN_WAIT]; count only initial requests/minute wave as 1 strike."""
+        entered_log: Optional[str] = None
+        coalesced_log: Optional[str] = None
+        async with self._get_plan_lock():
+            now_mono = self._limiter._monotonic()
+            reason_summary = _compact_plan_reason(message)
+            if self._plan_state == "CLOSED":
+                is_minute_wave = (
+                    is_standard_minute_limit_message(message)
+                    and not is_standard_daily_limit_message(message)
+                )
+                if is_minute_wave:
+                    self._limiter.record_rate_limit_strike_once(reason=reason_summary)
+
+                first_sleep = self._plan_backoff_tiers_sec[0]
+                self._plan_state = "OPEN"
+                self._plan_tier = 0
+                self._plan_cooldown_until = now_mono + first_sleep
+                self._plan_probe_in_flight = False
+                self._plan_reason = reason_summary
+                self._plan_last_log_mono = now_mono
+                rstats = self._limiter.get_rate_stats()
+                entered_log = (
+                    f"[PLAN_WAIT] tier=1/{len(self._plan_backoff_tiers_sec)} sleep={first_sleep:.0f}s "
+                    f"reason={reason_summary} strikes={rstats['hits_429']}/{rstats['max_hits']} "
+                    f"day={rstats['daily_used']}/{rstats['daily_cap']} mem={format_memory_usage()}"
+                )
+            else:
+                coalesced_log = (
+                    f"[PLAN_WAIT] Coalesced worker into active tier={self._plan_tier + 1}/"
+                    f"{len(self._plan_backoff_tiers_sec)} (0 additional strikes)"
+                )
+
+        if entered_log is not None:
+            logger.warning("%s", entered_log)
+        elif coalesced_log is not None:
+            logger.info("%s", coalesced_log)
+
+    async def _execute_single_flight_plan_probe(self) -> None:
+        """Fire strictly 1 >2yr expired NSE F&O candle probe to verify Prime restoration."""
+        probe_succeeded = False
+        candles_count = 0
+        fail_summary = "probe_rejected"
+
+        async def _fire_probe_once() -> tuple[Optional[httpx.Response], Optional[Exception]]:
+            headers = self._auth.get_auth_header()
+            active_client, client_gen = await self._checkout_client()
+            probe_params: dict[str, Any] = {
+                "symbol": self._plan_probe_symbol,
+                "resolution": "1",
+                "date_format": 1,
+                "range_from": self._plan_probe_date,
+                "range_to": self._plan_probe_date,
+                "include_oi": 1,
+            }
+            try:
+                resp = await active_client.get(URL_EXPIRED_CANDLES, params=probe_params, headers=headers)
+                return resp, None
+            except (httpx.TransportError, httpx.DecodingError, httpx.StreamError) as exc:
+                if isinstance(exc, _STALE_POOL_ERRORS):
+                    await self._rotate_client(f"plan probe {type(exc).__name__}")
+                return None, exc
+            finally:
+                await self._checkin_client(client_gen)
+
+        try:
+            self._check_gate_interrupts("[PLAN_WAIT]")
+            await self.ensure_fresh_token_if_stale()
+            try:
+                self._auth.get_auth_header()
+            except AuthFatalError:
+                auth_client, auth_gen = await self._checkout_client()
+                try:
+                    await self._auth.refresh_access_token(auth_client)
+                except AuthFatalError as exc:
+                    self._trip_auth_pause(exc)
+                    raise
+                finally:
+                    await self._checkin_client(auth_gen)
+
+            self._check_gate_interrupts("[PLAN_WAIT]")
+            await self._limiter.acquire()
+            self._check_gate_interrupts("[PLAN_WAIT]")
+
+            resp, transport_exc = await _fire_probe_once()
+            refreshed_during_probe = False
+            if resp is not None:
+                used_tok = self._extract_token(self._auth.get_auth_header())
+                secrets = self._secrets(used_tok)
+                pre_payload: Optional[dict[str, Any]] = None
+                try:
+                    decoded_pre = resp.json()
+                    if isinstance(decoded_pre, dict):
+                        pre_payload = decoded_pre
+                except ValueError:
+                    pre_payload = None
+                pre_status, _, pre_msg = classify_fyers_response(
+                    int(resp.status_code), pre_payload, secrets=secrets
+                )
+                if pre_status == ErrorClass.TOKEN_EXPIRED:
+                    logger.warning(
+                        "[PLAN_WAIT] Probe hit expired token (%s); refreshing once before retrying probe.",
+                        pre_msg or f"HTTP {resp.status_code}",
+                    )
+                    ref_client, ref_gen = await self._checkout_client()
+                    try:
+                        await self._auth.refresh_access_token(ref_client, failed_token=used_tok)
+                    except AuthFatalError as exc:
+                        self._trip_auth_pause(exc)
+                        raise
+                    finally:
+                        await self._checkin_client(ref_gen)
+                    refreshed_during_probe = True
+                    await self._limiter.acquire()
+                    self._check_gate_interrupts("[PLAN_WAIT]")
+                    resp, transport_exc = await _fire_probe_once()
+
+            if transport_exc is not None:
+                fail_summary = _compact_plan_reason(
+                    _redact_secrets(
+                        f"{type(transport_exc).__name__}: {transport_exc}",
+                        self._secrets(self._auth.current_access_token),
+                    )
+                )
+            elif resp is not None:
+                resp_status = int(resp.status_code)
+                secrets = self._secrets(self._auth.current_access_token)
+                payload: Optional[dict[str, Any]] = None
+                default_msg = ""
+                try:
+                    decoded = resp.json()
+                    if isinstance(decoded, dict):
+                        payload = decoded
+                    else:
+                        default_msg = f"Unexpected JSON type {type(decoded).__name__}"
+                except ValueError:
+                    default_msg = f"Invalid JSON (HTTP {resp_status})"
+
+                status, raw_code, message = classify_fyers_response(
+                    resp_status,
+                    payload,
+                    secrets=secrets,
+                    default_message=default_msg,
+                )
+                if status == ErrorClass.TOKEN_EXPIRED and refreshed_during_probe:
+                    fatal = AuthFatalError(
+                        "FYERS Prime probe still rejected after TOTP token refresh "
+                        f"({message or f'HTTP {resp_status}'})."
+                    )
+                    self._trip_auth_pause(fatal)
+                    raise fatal
+                if (
+                    resp_status == 200
+                    and isinstance(payload, dict)
+                    and status == ErrorClass.SUCCESS
+                    and not is_standard_plan_fallback(raw_code, message, status_code=resp_status)
+                ):
+                    parsed = self.parse_candle_payload(payload, consume=True)
+                    payload.clear()
+                    if parsed.status == ErrorClass.SUCCESS and len(parsed.rows) > 0:
+                        probe_succeeded = True
+                        candles_count = len(parsed.rows)
+                    else:
+                        fail_summary = parsed.message or f"Probe returned empty candles ({parsed.status.value})"
+                else:
+                    fail_summary = _compact_plan_reason(
+                        message or f"HTTP {resp_status} code={raw_code} ({status.value})"
+                    )
+        except BaseException:
+            await self._release_aborted_plan_probe()
+            raise
+
+        recover_log: Optional[str] = None
+        next_sleep_log: Optional[str] = None
+        exhausted_pause_msg: Optional[str] = None
+
+        async with self._get_plan_lock():
+            probe_num = self._plan_tier + 1
+            total_probes = len(self._plan_backoff_tiers_sec)
+            now_mono = self._limiter._monotonic()
+            rstats = self._limiter.get_rate_stats()
+            if probe_succeeded:
+                self._plan_state = "CLOSED"
+                self._plan_tier = 0
+                self._plan_cooldown_until = None
+                self._plan_probe_in_flight = False
+                self._plan_reason = ""
+                self._plan_last_log_mono = None
+                recover_log = (
+                    f"[PLAN_RECOVERED] probe={probe_num}/{total_probes} "
+                    f"symbol={self._plan_probe_symbol} date={self._plan_probe_date} candles={candles_count} "
+                    f"strikes={rstats['hits_429']}/{rstats['max_hits']} mem={format_memory_usage()}"
+                )
+            else:
+                next_tier = self._plan_tier + 1
+                if next_tier >= total_probes:
+                    self._plan_state = "CLOSED"
+                    self._plan_tier = 0
+                    self._plan_cooldown_until = None
+                    self._plan_probe_in_flight = False
+                    self._plan_reason = ""
+                    self._plan_last_log_mono = None
+                    exhausted_pause_msg = (
+                        f"FYERS Prime not restored after {total_probes} [PLAN_WAIT] probes (~4h): {fail_summary}"
+                    )
+                else:
+                    next_sleep = self._plan_backoff_tiers_sec[next_tier]
+                    self._plan_tier = next_tier
+                    self._plan_state = "OPEN"
+                    self._plan_cooldown_until = now_mono + next_sleep
+                    self._plan_probe_in_flight = False
+                    self._plan_reason = fail_summary
+                    self._plan_last_log_mono = now_mono
+                    next_sleep_log = (
+                        f"[PLAN_WAIT] probe={probe_num}/{total_probes} rejected ({fail_summary}); "
+                        f"tier={next_tier + 1}/{total_probes} sleep={next_sleep:.0f}s "
+                        f"strikes={rstats['hits_429']}/{rstats['max_hits']} mem={format_memory_usage()}"
+                    )
+
+        if recover_log is not None:
+            async with self._get_breaker_lock():
+                self._consecutive_upstream_failures = 0
+            logger.info("%s", recover_log)
+            return
+
+        if exhausted_pause_msg is not None:
+            self._limiter.write_pause_file(exhausted_pause_msg)
+            logger.critical("[PLAN_EXHAUSTED] %s", exhausted_pause_msg)
+            raise PipelinePausedError(f"Pipeline paused: {exhausted_pause_msg}")
+
+        if next_sleep_log is not None:
+            logger.warning("%s", next_sleep_log)
+
+    async def _enter_plan_gate(self) -> None:
+        """Sleep during [PLAN_WAIT] in <= 1.5s slices and run single-flight Prime probes."""
+        while True:
+            self._check_gate_interrupts("[PLAN_WAIT]")
+            sleep_for = 0.0
+            run_probe = False
+            periodic_log: Optional[str] = None
+            idle_log_interval = int(self._config.idle_log_interval_sec)
+
+            async with self._get_plan_lock():
+                if self._plan_state == "CLOSED":
+                    return
+                now_mono = self._limiter._monotonic()
+                if self._plan_state == "OPEN":
+                    until = self._plan_cooldown_until if self._plan_cooldown_until is not None else now_mono
+                    rem = until - now_mono
+                    if rem > 1e-6:
+                        sleep_for = min(rem, UPSTREAM_SLICE_SEC)
+                        if idle_log_interval > 0 and (
+                            self._plan_last_log_mono is None
+                            or (now_mono - self._plan_last_log_mono) >= float(idle_log_interval)
+                        ):
+                            self._plan_last_log_mono = now_mono
+                            rstats = self._limiter.get_rate_stats()
+                            periodic_log = (
+                                f"[PLAN_WAIT] tier={self._plan_tier + 1}/{len(self._plan_backoff_tiers_sec)} "
+                                f"remaining={rem:.0f}s reason={self._plan_reason or 'standard_plan'} "
+                                f"strikes={rstats['hits_429']}/{rstats['max_hits']} mem={format_memory_usage()}"
+                            )
+                    else:
+                        self._plan_state = "PROBING"
+                        self._plan_probe_in_flight = True
+                        run_probe = True
+                elif self._plan_state == "PROBING":
+                    if not self._plan_probe_in_flight:
+                        self._plan_probe_in_flight = True
+                        run_probe = True
+                    else:
+                        sleep_for = min(0.25, UPSTREAM_SLICE_SEC)
+
+            if run_probe:
+                await self._execute_single_flight_plan_probe()
+                continue
+
+            if periodic_log is not None:
+                logger.warning("%s", periodic_log)
+            await self._sleep(sleep_for)
 
     def _format_upstream_wait_log(
         self,
@@ -672,10 +1045,6 @@ class FyersDataClient:
             else self._max_retries
         )
 
-        def _trip_auth_pause(exc: AuthFatalError) -> None:
-            safe_reason = _redact_secrets(str(exc), self._secrets(self._auth.current_access_token))
-            self._limiter.write_pause_file(f"FATAL AUTH ERROR: {safe_reason}")
-
         try:
             self._auth.get_auth_header()
         except AuthFatalError:
@@ -683,7 +1052,7 @@ class FyersDataClient:
             try:
                 await self._auth.refresh_access_token(active_client)
             except AuthFatalError as exc:
-                _trip_auth_pause(exc)
+                self._trip_auth_pause(exc)
                 raise
             finally:
                 await self._checkin_client(client_gen)
@@ -692,11 +1061,12 @@ class FyersDataClient:
         retry_attempt = 0
         timeout_failures = 0
         while True:
+            await self._enter_plan_gate()
             is_probe = await self._enter_upstream_gate()
             probe_active = is_probe
             try:
                 await self._limiter.acquire()
-                if not is_probe and self._breaker_state != "CLOSED":
+                if self._plan_state != "CLOSED" or (not is_probe and self._breaker_state != "CLOSED"):
                     continue
 
                 headers = self._auth.get_auth_header()
@@ -708,7 +1078,7 @@ class FyersDataClient:
                 response: Optional[httpx.Response] = None
                 try:
                     response = await active_client.get(url, params=params, headers=headers)
-                except (httpx.TransportError, httpx.DecodingError) as exc:
+                except (httpx.TransportError, httpx.DecodingError, httpx.StreamError) as exc:
                     transport_exc = exc
                 finally:
                     await self._checkin_client(client_gen)
@@ -740,13 +1110,21 @@ class FyersDataClient:
                             if (is_timeout_err and max_read_timeout_retries is not None)
                             else self._max_retries
                         )
-                        logger.error(
-                            "HTTP transport error exhausted retries (%d/%d) for %s: %s",
-                            retry_attempt if max_read_timeout_retries is None else cap,
-                            cap,
-                            url,
-                            safe_exc,
-                        )
+                        if is_timeout_err and max_read_timeout_retries is not None:
+                            logger.warning(
+                                "HTTP ReadTimeout reached fast split threshold (%d/%d) for %s; yielding for split.",
+                                cap,
+                                cap,
+                                url,
+                            )
+                        else:
+                            logger.error(
+                                "HTTP transport error exhausted retries (%d/%d) for %s: %s",
+                                retry_attempt if max_read_timeout_retries is None else cap,
+                                cap,
+                                url,
+                                safe_exc,
+                            )
                         return ErrorClass.TRANSIENT, None, None, safe_exc, None, is_timeout_err
                     if delay is not None:
                         cap = (
@@ -838,7 +1216,7 @@ class FyersDataClient:
                             "FYERS request still rejected after TOTP token refresh "
                             f"({message or f'HTTP {resp_status}'})."
                         )
-                        _trip_auth_pause(fatal)
+                        self._trip_auth_pause(fatal)
                         raise fatal
                     logger.warning(
                         "FYERS token expired/rejected (%s); acquiring single-flight refresh.",
@@ -848,7 +1226,7 @@ class FyersDataClient:
                     try:
                         await self._auth.refresh_access_token(refresh_client, failed_token=used_token)
                     except AuthFatalError as exc:
-                        _trip_auth_pause(exc)
+                        self._trip_auth_pause(exc)
                         raise
                     finally:
                         await self._checkin_client(refresh_gen)
@@ -856,6 +1234,9 @@ class FyersDataClient:
                     continue
 
                 if status == ErrorClass.RATE_LIMITED:
+                    if is_standard_plan_fallback(raw_code, message, status_code=resp_status):
+                        await self._handle_standard_plan_limit(message)
+                        continue
                     if raw_code == -360:
                         logger.warning(
                             "FYERS Prime-plan rate/concurrency limit hit (code=-360): %s",
@@ -996,7 +1377,8 @@ class FyersDataClient:
                 is_timeout=is_timeout,
             )
 
-        parsed = self.parse_candle_payload(payload)
+        parsed = self.parse_candle_payload(payload, consume=True)
+        payload.clear()
         del payload
         return ParsedCandles(
             status=parsed.status,
@@ -1008,14 +1390,18 @@ class FyersDataClient:
         )
 
     @staticmethod
-    def parse_candle_payload(payload: dict[str, Any]) -> ParsedCandles:
+    def parse_candle_payload(payload: dict[str, Any], *, consume: bool = False) -> ParsedCandles:
         """Parse FYERS candle JSON dynamically by ``columns[]`` name into canonical 12-tuples."""
         status, raw_code, message = classify_fyers_response(200, payload)
         if status != ErrorClass.SUCCESS:
+            if consume:
+                payload.clear()
             return ParsedCandles(status=status, rows=[], raw_code=raw_code, message=message)
 
-        raw_candles = payload.get("candles")
+        raw_candles = payload.pop("candles", None) if consume else payload.get("candles")
         if not isinstance(raw_candles, list) or len(raw_candles) == 0:
+            if consume:
+                payload.clear()
             return ParsedCandles(
                 status=ErrorClass.NO_DATA,
                 rows=[],
@@ -1036,6 +1422,8 @@ class FyersDataClient:
         v_idx = _find_col_index(col_lower, _VOLUME_ALIASES, 5 if not has_columns else None)
 
         if any(idx is None for idx in (ts_idx, o_idx, h_idx, l_idx, c_idx, v_idx)):
+            if consume:
+                payload.clear()
             return ParsedCandles(
                 status=ErrorClass.PERMANENT_INVALID,
                 rows=[],
@@ -1051,37 +1439,37 @@ class FyersDataClient:
         theta_idx = _find_col_index(col_lower, frozenset(("theta",)), None)
         vega_idx = _find_col_index(col_lower, frozenset(("vega",)), None)
 
+        assert (
+            ts_idx is not None
+            and o_idx is not None
+            and h_idx is not None
+            and l_idx is not None
+            and c_idx is not None
+            and v_idx is not None
+        )
+        max_base_idx = max(ts_idx, o_idx, h_idx, l_idx, c_idx, v_idx)
+
         rows: list[tuple[Any, ...]] = []
-        for candle in raw_candles:
-            if not isinstance(candle, (list, tuple)):
-                continue
-            row_list = list(candle)
-            assert (
-                ts_idx is not None
-                and o_idx is not None
-                and h_idx is not None
-                and l_idx is not None
-                and c_idx is not None
-                and v_idx is not None
-            )
-            max_base_idx = max(ts_idx, o_idx, h_idx, l_idx, c_idx, v_idx)
-            if len(row_list) <= max_base_idx:
+        for idx, candle in enumerate(raw_candles):
+            if consume:
+                raw_candles[idx] = None
+            if not isinstance(candle, (list, tuple)) or len(candle) <= max_base_idx:
                 continue
 
-            epoch_s = _parse_timestamp_sec(row_list[ts_idx])
-            o_val = float(row_list[o_idx])
-            h_val = float(row_list[h_idx])
-            l_val = float(row_list[l_idx])
-            c_val = float(row_list[c_idx])
-            vol_raw = _parse_nullable_int(row_list[v_idx])
+            epoch_s = _parse_timestamp_sec(candle[ts_idx])
+            o_val = float(candle[o_idx])
+            h_val = float(candle[h_idx])
+            l_val = float(candle[l_idx])
+            c_val = float(candle[c_idx])
+            vol_raw = _parse_nullable_int(candle[v_idx])
             vol_val = vol_raw if vol_raw is not None else 0
 
-            oi_val = _parse_nullable_int(_extract_value(row_list, oi_idx))
-            iv_val = _parse_nullable_float(_extract_value(row_list, iv_idx))
-            delta_val = _parse_nullable_float(_extract_value(row_list, delta_idx))
-            gamma_val = _parse_nullable_float(_extract_value(row_list, gamma_idx))
-            theta_val = _parse_nullable_float(_extract_value(row_list, theta_idx))
-            vega_val = _parse_nullable_float(_extract_value(row_list, vega_idx))
+            oi_val = _parse_nullable_int(_extract_value(candle, oi_idx))
+            iv_val = _parse_nullable_float(_extract_value(candle, iv_idx))
+            delta_val = _parse_nullable_float(_extract_value(candle, delta_idx))
+            gamma_val = _parse_nullable_float(_extract_value(candle, gamma_idx))
+            theta_val = _parse_nullable_float(_extract_value(candle, theta_idx))
+            vega_val = _parse_nullable_float(_extract_value(candle, vega_idx))
 
             rows.append(
                 (
@@ -1099,6 +1487,10 @@ class FyersDataClient:
                     vega_val,
                 )
             )
+
+        if consume:
+            raw_candles.clear()
+            payload.clear()
 
         if not rows:
             return ParsedCandles(

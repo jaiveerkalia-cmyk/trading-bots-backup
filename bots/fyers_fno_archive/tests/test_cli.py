@@ -586,7 +586,7 @@ async def test_run_loop_proactive_auth_refresh_window(
     cfg = _make_config(tmp_path, ensure_dirs=True)
     db = StateDB(cfg.db_path)
     db.init_schema()
-    clock = _FakeClock(datetime(2024, 3, 28, 6, 30, tzinfo=_IST))
+    clock = _FakeClock(datetime(2024, 3, 28, 6, 34, tzinfo=_IST))
     auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.now, sleep_fn=clock.sleep)
     limiter = ThreeTierRateLimiter(
         cfg,
@@ -981,6 +981,8 @@ def test_bench_zstd_levels_and_dockerfile_exec_form_audit(tmp_path: Path) -> Non
     assert "stop_grace_period: 45s" in compose_text
     assert "HOST_UID:-1001" in compose_text
     assert "HOST_GID:-1001" in compose_text
+    assert "MALLOC_ARENA_MAX=2" in compose_text
+    assert (repo_root / ".dockerignore").is_file()
 
 
 async def test_run_mode_strict_tier1_before_tier2_max_tier_idle_and_zero_crash_loop(
@@ -1407,6 +1409,7 @@ async def test_run_loop_0001_ist_startup_then_0628_ist_proactive_refresh_once_pe
         login_log.append((datetime.fromtimestamp(clock.now(), tz=_IST).strftime("%H:%M"), failed_token))
         self_auth._access_token = tok
         self_auth._token_ist_date = "2026-12-23"
+        self_auth._token_issued_at_utc = clock.now()
         self_auth._token_generation += 1
         return tok
 
@@ -1416,8 +1419,8 @@ async def test_run_loop_0001_ist_startup_then_0628_ist_proactive_refresh_once_pe
         return {}
 
     async def _fake_download(*_a: Any, **_kw: Any) -> dict[str, int]:
-        # After Cycle 1 finishes at 00:01, jump to 06:29 IST before entering [IDLE]
-        clock.wall_sec = datetime(2026, 12, 23, 6, 29, 0, tzinfo=_IST).timestamp()
+        # After Cycle 1 finishes at 00:01, jump to 06:34 IST before entering [IDLE]
+        clock.wall_sec = datetime(2026, 12, 23, 6, 34, 0, tzinfo=_IST).timestamp()
         return {"expiries_finalized": 0, "expiries_empty": 0, "expiries_failed": 0}
 
     idle_ticks = 0
@@ -1425,11 +1428,11 @@ async def test_run_loop_0001_ist_startup_then_0628_ist_proactive_refresh_once_pe
     async def _test_sleep(sec: float) -> None:
         nonlocal idle_ticks
         await clock.sleep(sec)
-        # Wait until 06:33 proactive login has executed, then simulate re-checking inside 06:30 window & exit.
+        # Wait until 06:37 proactive login has executed, then simulate re-checking inside 06:35 window & exit.
         if len(login_log) >= 2:
             idle_ticks += 1
             if idle_ticks == 1:
-                clock.wall_sec = datetime(2026, 12, 23, 6, 30, 0, tzinfo=_IST).timestamp()
+                clock.wall_sec = datetime(2026, 12, 23, 6, 35, 0, tzinfo=_IST).timestamp()
             else:
                 stop_event.set()
 
@@ -1449,7 +1452,7 @@ async def test_run_loop_0001_ist_startup_then_0628_ist_proactive_refresh_once_pe
     )
     assert len(login_log) == 2
     assert login_log[0] == ("00:01", None)
-    assert login_log[1] == ("06:33", "TOK_1")
+    assert login_log[1] == ("06:37", "TOK_1")
     assert db.get_meta("proactive_refresh_ist_date") == "2026-12-23"
     await client.aclose()
     db.close()
@@ -1496,3 +1499,315 @@ def test_retry_failed_preserves_done_shards_and_survives_cleanup_stale_staging_d
         assert shard_path.is_file()
         assert shard_path.read_bytes() == shard_bytes_before
         assert shard_path_for_contract(sdir, c_done) == shard_path
+
+
+@pytest.mark.asyncio
+async def test_unclean_boot_crash_loop_watchdog_throttles_and_pauses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = AppConfig(
+        fyers_client_id="XX99999",
+        fyers_app_id="APP123456-100",
+        fyers_secret_key="SUPER_SECRET_KEY_VALUE",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="4321",
+        fyers_totp_key="JBSWY3DPEHPK3PXP",
+        data_root=tmp_path / "data",
+        max_concurrency=8,
+        use_http2=False,
+    )
+    cfg.ensure_directories()
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    clock = _FakeClock(datetime(2026, 12, 23, 18, 0, tzinfo=_IST))
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.now, sleep_fn=clock.sleep)
+    auth.set_manual_token("VALID_TOK")
+    limiter = ThreeTierRateLimiter(
+        cfg,
+        db,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        sleep_fn=clock.sleep,
+        disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+    )
+    client = FyersDataClient(cfg, auth, limiter)
+    seen_overrides: list[int | None] = []
+
+    class _SimulatedOomKill(BaseException):
+        pass
+
+    async def _fake_disc(*_a: Any, **_kw: Any) -> dict[str, int]:
+        return {"expiries_upserted": 0}
+
+    async def _oom_dl(*_a: Any, **kw: Any) -> dict[str, int]:
+        seen_overrides.append(kw.get("max_worker_override"))
+        raise _SimulatedOomKill()
+
+    monkeypatch.setattr(cli, "run_discovery_pipeline", _fake_disc)
+    monkeypatch.setattr(cli, "run_download_loop", _oom_dl)
+
+    # Simulate 3 unclean boots without progress:
+    # Boot 1: streak=0 (unclean_boot_in_flight was not set) -> override None
+    # Boot 2: streak=1 -> override None
+    # Boot 3: streak=2 -> override = 8 // 2 = 4 ([WATCHDOG])
+    # Boot 4: streak=3 -> override = 8 // 4 = 2
+    for boot_idx in range(4):
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(_SimulatedOomKill):
+                await cli.run_continuous_loop(
+                    client,
+                    db,
+                    cfg,
+                    tiers=[1],
+                    ignore_market_hours=True,
+                    sleep_fn=clock.sleep,
+                    enable_crash_watchdog=True,
+                )
+        # Restore in_flight="1" just as a real kernel SIGKILL (137) bypasses Python finally blocks
+        db.set_meta("unclean_boot_in_flight", "1")
+        db.set_meta("unclean_boot_streak", str(boot_idx))
+
+    assert seen_overrides == [None, None, 4, 2]
+    assert any("[WATCHDOG]" in r.message and "throttling concurrency cap to 4" in r.message for r in caplog.records)
+
+    # Boot 5 (streak becomes 4): halts safely with PAUSE file and zero download API calls until PAUSE cleared!
+    stop_ev = asyncio.Event()
+    pause_waits = 0
+
+    async def _unpause_sleep(sec: float) -> None:
+        nonlocal pause_waits
+        await clock.sleep(sec)
+        pause_waits += 1
+        if pause_waits == 2:
+            assert limiter.pause_file_reason() is not None
+            assert "CRASH-LOOP GUARD" in (limiter.pause_file_reason() or "")
+            limiter.clear_pause_file()
+
+    async def _healthy_dl(*_a: Any, **kw: Any) -> dict[str, int]:
+        seen_overrides.append(kw.get("max_worker_override"))
+        stop_ev.set()
+        return {"expiries_finalized": 1, "expiries_empty": 0, "expiries_failed": 0}
+
+    monkeypatch.setattr(cli, "run_download_loop", _healthy_dl)
+    await cli.run_continuous_loop(
+        client,
+        db,
+        cfg,
+        tiers=[1],
+        ignore_market_hours=True,
+        stop_event=stop_ev,
+        sleep_fn=_unpause_sleep,
+        enable_crash_watchdog=True,
+    )
+    assert pause_waits >= 2
+    assert seen_overrides[-1] is None  # streak reset cleanly after PAUSE cleared!
+    assert db.get_meta("unclean_boot_in_flight") == "0"
+    assert db.get_meta("unclean_boot_streak") == "0"
+    await client.aclose()
+    db.close()
+
+
+async def test_idle_log_interval_throttling_and_missed_0630_refresh_on_resume_and_blackout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Part 1: IDLE_LOG_INTERVAL_SEC=1800 and 0 throttle [PAUSED]/[BLACKOUT]/[IDLE] while keeping fast PAUSE checks
+    for idle_sec in (1800, 0):
+        sub_dir = tmp_path / f"idle_{idle_sec}"
+        cfg = AppConfig(
+            fyers_client_id="XX99999",
+            fyers_app_id="APP123456-100",
+            fyers_secret_key="SUPER_SECRET_KEY_VALUE",
+            fyers_redirect_uri="http://127.0.0.1:8080/callback",
+            fyers_pin="4321",
+            fyers_totp_key="JBSWY3DPEHPK3PXP",
+            data_root=sub_dir / "data",
+            progress_log_interval_sec=60,
+            idle_log_interval_sec=idle_sec,
+            use_http2=False,
+        )
+        cfg.ensure_directories()
+        db = StateDB(cfg.db_path)
+        db.init_schema()
+        clock = _FakeClock(datetime(2026, 12, 24, 15, 30, 0, tzinfo=_IST))  # 40m = 2400s before 16:10 IST
+        auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.now, sleep_fn=clock.sleep)
+        limiter = ThreeTierRateLimiter(
+            cfg,
+            db,
+            now_fn=clock.now,
+            monotonic_fn=clock.monotonic,
+            sleep_fn=clock.sleep,
+            disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+        )
+        limiter.write_pause_file("Hold for check")
+        stop_ev = asyncio.Event()
+        pause_sleeps = 0
+
+        async def _fast_pause_sleep(sec: float) -> None:
+            nonlocal pause_sleeps
+            pause_sleeps += 1
+            await clock.sleep(sec)
+            if pause_sleeps >= 5:
+                limiter.clear_pause_file()
+
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            await cli._idle_until_pause_cleared(
+                limiter, stop_ev, poll_interval=30.0, sleep_fn=_fast_pause_sleep, config=cfg, auth=auth
+            )
+            blackout_stop = asyncio.Event()
+            await cli._sleep_with_heartbeat(
+                2400.0,
+                blackout_stop,
+                heartbeat_interval_sec=idle_sec,
+                heartbeat_fn=lambda rem: f"[BLACKOUT] resume=16:10 IST remaining={rem:.0f}s",
+                exit_log_fn=lambda: "[BLACKOUT] exited resume=16:10 IST",
+                poll_interval=30.0,
+                sleep_fn=clock.sleep,
+                log_immediately=True,
+            )
+
+        paused_entries = [r.message for r in caplog.records if "[PAUSED] reason=" in r.message]
+        paused_exits = [r.message for r in caplog.records if "[PAUSED] exited" in r.message]
+        blk_logs = [r.message for r in caplog.records if "[BLACKOUT]" in r.message]
+        assert len(paused_entries) == 1  # Never spammed every 30s/60s!
+        assert len(paused_exits) == 1
+        assert pause_sleeps == 5  # PAUSE removal still detected promptly on 5th 30s tick!
+        if idle_sec == 1800:
+            # Initial (2400s), 1 heartbeat at 1800s elapsed, plus clean exit log -> 3 total (not 40!)
+            assert len(blk_logs) == 3
+        else:
+            # Transitions only: entry + exit
+            assert len(blk_logs) == 2
+
+        # Also verify [IDLE] throttling under MAX_TIER=1 / ALL_DONE across multiple 60s sleep ticks
+        async def _fake_disc_idle(*_a: Any, **_kw: Any) -> dict[str, int]:
+            return {}
+
+        async def _fake_dl_idle(*_a: Any, **_kw: Any) -> dict[str, int]:
+            return {"expiries_finalized": 0, "expiries_empty": 0, "expiries_failed": 0}
+
+        idle_ticks = 0
+        stop_idle = asyncio.Event()
+
+        async def _idle_step(sec: float) -> None:
+            nonlocal idle_ticks
+            idle_ticks += 1
+            await clock.sleep(sec)
+            if idle_ticks >= 5:
+                stop_idle.set()
+
+        monkeypatch.setattr(cli, "run_discovery_pipeline", _fake_disc_idle)
+        monkeypatch.setattr(cli, "run_download_loop", _fake_dl_idle)
+        idle_client = FyersDataClient(cfg, auth, limiter)
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            await cli.run_continuous_loop(
+                idle_client,
+                db,
+                cfg,
+                tiers=[1],
+                ignore_market_hours=True,
+                stop_event=stop_idle,
+                sleep_fn=_idle_step,
+                idle_poll_interval_sec=60.0,
+            )
+        await idle_client.aclose()
+        idle_msgs = [r.message for r in caplog.records if "[IDLE]" in r.message]
+        assert len(idle_msgs) == 1
+        assert "ALL_DONE" in idle_msgs[0]
+        db.close()
+
+    # Part 2: Post-06:30 IST startup, PAUSE removal, and blackout exit with a pre-06:30 cached token
+    cfg_tok = _make_config(tmp_path / "tok_resume", ensure_dirs=True)
+    issued_0003 = datetime(2026, 12, 24, 0, 3, 0, tzinfo=_IST)
+    cfg_tok.token_cache_path.write_text(
+        json.dumps(
+            {
+                "access_token": "STALE_0003_TOK",
+                "ist_date": "2026-12-24",
+                "updated_at_utc": issued_0003.astimezone(timezone.utc).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    db_tok = StateDB(cfg_tok.db_path)
+    db_tok.init_schema()
+    # Keep 1 pending expiry in DB so Cycle 1 -> [IDLE] sees pending work and transitions into Cycle 2 blackout!
+    _seed_sample_expiry(db_tok, tier=1, expiry_date="2026-12-22")
+    clock_tok = _FakeClock(datetime(2026, 12, 24, 16, 15, 0, tzinfo=_IST))
+    auth_tok = AuthManager(cfg_tok, cfg_tok.token_cache_path, now_fn=clock_tok.now, sleep_fn=clock_tok.sleep)
+    lim_tok = ThreeTierRateLimiter(
+        cfg_tok,
+        db_tok,
+        now_fn=clock_tok.now,
+        monotonic_fn=clock_tok.monotonic,
+        sleep_fn=clock_tok.sleep,
+        disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+    )
+    lim_tok.write_pause_file("Standard plan pause")
+    client_tok = FyersDataClient(cfg_tok, auth_tok, lim_tok)
+    stop_tok = asyncio.Event()
+    refreshed_on: list[tuple[str, str | None]] = []
+
+    async def _spy_totp(self_auth: AuthManager, _hc: Any, failed_token: str | None = None) -> str:
+        refreshed_on.append(("refresh", failed_token))
+        new_tok = f"FRESH_POST_0630_{len(refreshed_on)}"
+        self_auth._access_token = new_tok
+        self_auth._token_ist_date = datetime.fromtimestamp(clock_tok.now(), tz=_IST).date().isoformat()
+        self_auth._token_issued_at_utc = clock_tok.now()
+        self_auth._token_generation += 1
+        return new_tok
+
+    cycles = 0
+
+    async def _fake_disc(*_a: Any, **_kw: Any) -> dict[str, int]:
+        refreshed_on.append(("discover", auth_tok.current_access_token))
+        return {}
+
+    async def _fake_dl(*_a: Any, **_kw: Any) -> dict[str, int]:
+        nonlocal cycles
+        cycles += 1
+        refreshed_on.append(("download", auth_tok.current_access_token))
+        if cycles == 1:
+            # Next day 2026-12-25: jump into 16:09 blackout holding a 00:05 pre-06:30 token -> exits at 16:10 -> refreshes!
+            clock_tok.wall_sec = datetime(2026, 12, 25, 16, 9, 0, tzinfo=_IST).timestamp()
+            auth_tok._access_token = "PRE_0630_DAY2"
+            auth_tok._token_ist_date = "2026-12-25"
+            auth_tok._token_issued_at_utc = datetime(2026, 12, 25, 0, 5, 0, tzinfo=_IST).timestamp()
+        else:
+            stop_tok.set()
+        return {"expiries_finalized": 1, "expiries_empty": 0, "expiries_failed": 0}
+
+    async def _clear_pause_on_first_sleep(sec: float) -> None:
+        await clock_tok.sleep(sec)
+        if lim_tok.pause_file_reason() is not None:
+            lim_tok.clear_pause_file()
+
+    monkeypatch.setattr(AuthManager, "refresh_access_token", _spy_totp)
+    monkeypatch.setattr(cli, "run_discovery_pipeline", _fake_disc)
+    monkeypatch.setattr(cli, "run_download_loop", _fake_dl)
+
+    await cli.run_continuous_loop(
+        client_tok,
+        db_tok,
+        cfg_tok,
+        tiers=[1],
+        stop_event=stop_tok,
+        sleep_fn=_clear_pause_on_first_sleep,
+        idle_poll_interval_sec=10.0,
+    )
+
+    assert refreshed_on == [
+        ("refresh", "STALE_0003_TOK"),
+        ("discover", "FRESH_POST_0630_1"),
+        ("download", "FRESH_POST_0630_1"),
+        ("refresh", "PRE_0630_DAY2"),
+        ("discover", "FRESH_POST_0630_4"),
+        ("download", "FRESH_POST_0630_4"),
+    ]
+    await client_tok.aclose()
+    db_tok.close()

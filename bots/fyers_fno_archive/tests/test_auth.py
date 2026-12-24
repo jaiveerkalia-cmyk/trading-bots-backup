@@ -724,3 +724,73 @@ async def test_post_midnight_totp_login_does_not_skip_0628_proactive_refresh(tmp
     assert tok_morning == "MORNING_0633_TOK"
     auth.mark_proactive_refresh_done("2026-12-23")
     assert auth.proactive_refresh_ist_date == "2026-12-23"
+
+
+def _make_fake_jwt(claims: dict[str, Any]) -> str:
+    hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).decode("ascii").rstrip("=")
+    return f"{hdr}.{body}.sig"
+
+
+async def test_token_staleness_post_0630_and_jwt_exp_single_flight(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    cache_path = tmp_path / "state" / "token_cache.json"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+
+    # 1. Token issued at 00:03 IST on 2026-12-24; checked at 10:55 IST (>= 06:30 IST) -> single-flight refresh
+    issued_0003 = datetime(2026, 12, 24, 0, 3, 4, tzinfo=ist_tz)
+    now_1055 = datetime(2026, 12, 24, 10, 55, 0, tzinfo=ist_tz)
+    cache_path.write_text(
+        json.dumps(
+            {
+                "access_token": "PRE_0630_TOK",
+                "ist_date": "2026-12-24",
+                "updated_at_utc": issued_0003.astimezone(timezone.utc).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    clock = {"now": now_1055.timestamp()}
+    auth = AuthManager(config, cache_path, now_fn=lambda: clock["now"])
+    assert auth.is_token_stale() == (True, "issued_before_0630_ist")
+
+    fresh_jwt = _make_fake_jwt(
+        {
+            "iat": int(now_1055.timestamp()),
+            "exp": int((now_1055 + timedelta(hours=8)).timestamp()),
+        }
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        routes = _mock_success_flow(mock, access_token=fresh_jwt, delay_sec=0.02)
+        send_route = mock.routes[0]
+        async with httpx.AsyncClient() as client:
+            res = await asyncio.gather(*(auth.ensure_fresh_token_if_stale(client) for _ in range(6)))
+        assert mock.calls and len([c for c in mock.calls if str(c.request.url) == URL_SEND_LOGIN_OTP]) == 1
+    assert res == [fresh_jwt] * 6
+    assert send_route.call_count == 1
+    assert auth.is_token_stale() == (False, None)
+
+    # 2. Token issued at 06:35 IST stays valid at 10:55 IST -> zero HTTP calls
+    with respx.mock() as mock2:
+        async with httpx.AsyncClient() as client2:
+            reused = await auth.ensure_fresh_token_if_stale(client2)
+        assert len(mock2.calls) == 0
+    assert reused == fresh_jwt
+
+    # 3. JWT within 5 minutes of expiry triggers single-flight refresh even when issued after 06:30
+    exp_soon = _make_fake_jwt(
+        {
+            "iat": int(now_1055.timestamp()),
+            "exp": int(now_1055.timestamp()) + 240,  # 4m <= 5m leeway
+        }
+    )
+    auth.set_manual_token(exp_soon)
+    assert auth.is_token_stale() == (True, "jwt_exp_expired_or_within_5m")
+    with respx.mock(assert_all_called=True) as mock3:
+        _mock_success_flow(mock3, access_token=fresh_jwt)
+        send_route3 = mock3.routes[0]
+        async with httpx.AsyncClient() as client3:
+            assert await auth.ensure_fresh_token_if_stale(client3) == fresh_jwt
+    assert send_route3.call_count == 1
+    assert routes is not None

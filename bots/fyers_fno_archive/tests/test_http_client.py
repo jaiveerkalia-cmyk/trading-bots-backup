@@ -8,6 +8,7 @@ import logging
 import math
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock
 
 import httpx
@@ -26,6 +27,9 @@ from src.auth import (
 )
 from src.config import AppConfig
 from src.http_client import (
+    PLAN_WAIT_BACKOFF_TIERS_SEC,
+    PRIME_PROBE_DATE,
+    PRIME_PROBE_SYMBOL,
     URL_EXPIRED_CANDLES,
     URL_EXPIRED_CONTRACTS,
     URL_EXPIRY_DATES,
@@ -34,6 +38,7 @@ from src.http_client import (
     UpstreamShutdownError,
     UpstreamWindowYieldError,
     classify_fyers_response,
+    is_standard_plan_fallback,
 )
 from src.models import ErrorClass
 from src.rate_limiter import (
@@ -1138,3 +1143,315 @@ async def test_upstream_outage_circuit_breaker_escalation_half_open_and_interrup
             with pytest.raises(expected_exc):
                 await cli_m.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31")
             await cli_m.aclose()
+
+
+@pytest.mark.asyncio
+async def test_stream_error_rotates_pool_presplit_logs_warning_and_consume_clears_payload(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _make_config(tmp_path, max_concurrency=4, rate_limit_per_sec=8, rate_limit_per_min=400)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    clk = FakeClock(datetime(2026, 12, 23, 18, 0, tzinfo=IST_TZ))
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clk.wall_time, sleep_fn=clk.backoff_sleep)
+    auth.set_manual_token("TOK_STREAM")
+    lim = ThreeTierRateLimiter(cfg, db, monotonic_fn=clk.monotonic, now_fn=clk.wall_time, sleep_fn=clk.limiter_sleep)
+
+    with db:
+        client = FyersDataClient(
+            cfg,
+            auth,
+            lim,
+            sleep_fn=clk.backoff_sleep,
+            jitter_fn=lambda a, b: 0.0,
+            max_retries=2,
+            rotation_cooldown_sec=0.0,
+        )
+        attempts = 0
+        with respx.mock(assert_all_called=False) as mock:
+            def _handle_stream(request: httpx.Request) -> httpx.Response:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise httpx.StreamClosed()
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+                        "candles": [[1700000000, 100.0, 101.0, 99.0, 100.5, 50]],
+                    },
+                )
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handle_stream)
+            async with client:
+                res = await client.get_expired_candles(
+                    "NSE:NIFTY25DEC22000CE", "2025-12-01", "2025-12-30", include_greeks=False
+                )
+                assert res.status == ErrorClass.SUCCESS
+                assert len(res.rows) == 1
+                assert client._rotation_count == 1
+
+        # Pre-split max_read_timeout_retries=1 logs WARNING (never ERROR) when timing out
+        client2 = FyersDataClient(
+            cfg,
+            auth,
+            lim,
+            sleep_fn=clk.backoff_sleep,
+            jitter_fn=lambda a, b: 0.0,
+            max_retries=2,
+        )
+        with respx.mock(assert_all_called=False) as mock2:
+            mock2.get(URL_EXPIRED_CANDLES).mock(side_effect=httpx.ReadTimeout("slow chunk"))
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                async with client2:
+                    t_res = await client2.get_expired_candles(
+                        "NSE:NIFTY25DEC22000CE",
+                        "2025-11-16",
+                        "2025-12-30",
+                        include_greeks=False,
+                        max_read_timeout_retries=1,
+                    )
+            assert t_res.status == ErrorClass.TRANSIENT and t_res.is_timeout is True
+            assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+            assert any("fast split threshold" in r.message for r in caplog.records)
+
+        # consume=True clears raw candle payload while returning canonical tuple rows
+        raw_payload = {
+            "s": "ok",
+            "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+            "candles": [(1700000000, 10.0, 11.0, 9.0, 10.5, 25)],
+        }
+        # Test with list-based raw payload (standard JSON output)
+        json_payload = {
+            "s": "ok",
+            "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+            "candles": [[1700000000, 10.0, 11.0, 9.0, 10.5, 25]],
+        }
+        parsed = FyersDataClient.parse_candle_payload(json_payload, consume=True)
+        assert parsed.status == ErrorClass.SUCCESS and len(parsed.rows) == 1
+        assert json_payload == {}
+        assert raw_payload["candles"]  # unused untouched fixture check
+
+
+def test_standard_plan_classifier_boundaries() -> None:
+    assert is_standard_plan_fallback(-360, "You've reached the Standard plan limit of 50 requests/minute.")
+    assert is_standard_plan_fallback(-429, "Upgrade to FYERS Prime for higher API limits")
+    assert is_standard_plan_fallback(-50, "Standard plan limit exceeded; upgrade to FYERS Prime", status_code=400)
+    assert is_standard_plan_fallback(None, "Standard plan limit reached", status_code=429)
+
+    assert classify_fyers_response(
+        400,
+        {"s": "error", "code": -50, "message": "Upgrade to FYERS Prime to access >2 years"},
+    )[0] == ErrorClass.RATE_LIMITED
+
+    # Genuine Prime rate-limit / genuine -50 invalid symbol stay on existing paths
+    assert not is_standard_plan_fallback(-360, "Prime plan limit exceeded")
+    assert not is_standard_plan_fallback(-429, "Too many requests")
+    assert not is_standard_plan_fallback(-50, "Invalid symbol requested")
+    assert classify_fyers_response(422, {"s": "error", "code": -50, "message": "Invalid symbol"})[0] == ErrorClass.PERMANENT_INVALID
+
+
+@pytest.mark.asyncio
+async def test_plan_wait_coalescing_backoff_single_flight_probe_recovery_and_exhaustion(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import tests.test_rate_limiter as rl_test_mod
+
+    # Verify canonical schedule constants match 10m -> 20m -> 30m -> 60m -> 60m -> 60m
+    assert PLAN_WAIT_BACKOFF_TIERS_SEC == (600.0, 1200.0, 1800.0, 3600.0, 3600.0, 3600.0)
+    assert PRIME_PROBE_SYMBOL == "NSE:NIFTY23DECFUT"
+    assert PRIME_PROBE_DATE == "2023-12-28"
+
+    # Case A: 6 concurrent workers hit Standard limit (5 minute-limit + 1 daily-limit) ->
+    # only 1 strike recorded, sleep 600s -> 1200s -> 1800s in <=1.5s slices, 3 single-flight probes
+    # (first 2 rejected with 0 strikes, 3rd returns 200 OK), then smooth rate-limited release!
+    clk = rl_test_mod.FakeClock(datetime(2026, 12, 24, 2, 41, 0, tzinfo=IST_TZ))
+    cfg = _make_config(tmp_path / "rec", max_concurrency=6, rate_limit_per_sec=4, rate_limit_per_min=200)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clk.wall_time, sleep_fn=clk.sleep)
+    auth.set_manual_token("TOK_0003")
+    lim = ThreeTierRateLimiter(cfg, db, monotonic_fn=clk.monotonic, now_fn=clk.wall_time, sleep_fn=clk.sleep)
+
+    sleeps_seen: list[float] = []
+
+    async def _tracked_sleep(sec: float) -> None:
+        sleeps_seen.append(sec)
+        await clk.sleep(sec)
+
+    probe_calls: list[tuple[dict[str, str], float]] = []
+    worker_resume_times: list[float] = []
+    in_flight_ready = asyncio.Event()
+    in_flight_count = 0
+    prime_restored = False
+
+    with db, caplog.at_level(logging.INFO), respx.mock(assert_all_called=False) as mock:
+        def _candles_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal prime_restored
+            qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+            assert qs.get("symbol") == PRIME_PROBE_SYMBOL
+            assert "include_greeks" not in qs
+            assert qs["range_from"] == PRIME_PROBE_DATE and qs["range_to"] == PRIME_PROBE_DATE
+            assert qs["resolution"] == "1"
+            probe_calls.append((qs, clk.monotonic()))
+            idx = len(probe_calls)
+            if idx == 1:
+                return httpx.Response(
+                    400,
+                    json={"s": "error", "code": -50, "message": "Upgrade to FYERS Prime for >2y history"},
+                )
+            if idx == 2:
+                return httpx.Response(
+                    400,
+                    json={"s": "error", "code": -360, "message": "You've reached the Standard plan limit of 5,000 requests/day."},
+                )
+            prime_restored = True
+            return httpx.Response(
+                200,
+                json={
+                    "s": "ok",
+                    "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                    "candles": [[1703735100, 21700.0, 21710.0, 21695.0, 21705.0, 500, 12000]],
+                },
+            )
+
+        async def _exp_handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight_count
+            if prime_restored:
+                worker_resume_times.append(clk.monotonic())
+                return httpx.Response(200, json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-31"], "options": []}}})
+            in_flight_count += 1
+            my_slot = in_flight_count
+            if my_slot >= 6:
+                in_flight_ready.set()
+            await in_flight_ready.wait()
+            if my_slot <= 5:
+                return httpx.Response(
+                    400,
+                    json={"s": "error", "code": -360, "message": "You've reached the Standard plan limit of 50 requests/minute. Upgrade to FYERS Prime."},
+                )
+            await asyncio.sleep(0)
+            return httpx.Response(
+                400,
+                json={"s": "error", "code": -360, "message": "You've reached the Standard plan limit of 5,000 requests/day. Upgrade to FYERS Prime."},
+            )
+
+        mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_candles_handler)
+        mock.get(URL_EXPIRY_DATES).mock(side_effect=_exp_handler)
+
+        t0 = clk.monotonic()
+        async with FyersDataClient(cfg, auth, lim, sleep_fn=_tracked_sleep, ignore_market_hours=True) as client:
+            results = await asyncio.gather(
+                *(client.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31") for _ in range(6))
+            )
+            elapsed = clk.monotonic() - t0
+
+    assert all(r[0] == ErrorClass.SUCCESS and r[1] == ["2026-12-31"] for r in results)
+    assert lim.daily_rate_limit_hits == 1
+    assert lim.pause_file_reason() is None
+    assert len(probe_calls) == 3
+    assert len(worker_resume_times) == 6
+    assert all((worker_resume_times[i] - worker_resume_times[i - 1]) >= (1.0 / 4.0) - 1e-9 for i in range(1, 6))
+    # Sleeps strictly <= 1.5s per slice, totaling at least 600 + 1200 + 1800 = 3600s before recovery!
+    assert sleeps_seen and all(s <= 1.5 + 1e-9 for s in sleeps_seen)
+    assert elapsed >= 600.0 + 1200.0 + 1800.0 - 1e-6
+    assert any("[PLAN_WAIT]" in r.message for r in caplog.records)
+    assert any("[PLAN_RECOVERED]" in r.message for r in caplog.records)
+
+    # Case B: All 6 probes rejected (10m+20m+30m+60m+60m+60m = 14,400s) -> writes PAUSE cleanly, 1 strike total
+    clk_ex = rl_test_mod.FakeClock(datetime(2026, 12, 24, 1, 0, 0, tzinfo=IST_TZ))
+    cfg_ex = _make_config(tmp_path / "ex", max_concurrency=3, rate_limit_per_sec=4, rate_limit_per_min=200)
+    db_ex = StateDB(cfg_ex.db_path)
+    db_ex.init_schema()
+    auth_ex = AuthManager(cfg_ex, cfg_ex.token_cache_path, now_fn=clk_ex.wall_time, sleep_fn=clk_ex.sleep)
+    auth_ex.set_manual_token("TOK_EX")
+    lim_ex = ThreeTierRateLimiter(cfg_ex, db_ex, monotonic_fn=clk_ex.monotonic, now_fn=clk_ex.wall_time, sleep_fn=clk_ex.sleep)
+
+    with db_ex, respx.mock(assert_all_called=False) as mock_ex:
+        mock_ex.get(URL_EXPIRY_DATES).mock(
+            return_value=httpx.Response(
+                400,
+                json={"s": "error", "code": -360, "message": "You've reached the Standard plan limit of 50 requests/minute. Upgrade to FYERS Prime."},
+            )
+        )
+        probe_ex = mock_ex.get(URL_EXPIRED_CANDLES).mock(
+            return_value=httpx.Response(
+                400,
+                json={"s": "error", "code": -360, "message": "Standard plan limit of 5,000 requests/day. Upgrade to FYERS Prime."},
+            )
+        )
+        async with FyersDataClient(cfg_ex, auth_ex, lim_ex, sleep_fn=clk_ex.sleep, ignore_market_hours=True) as cli_ex:
+            t_start_ex = clk_ex.monotonic()
+            outcomes_ex = await asyncio.gather(
+                *(cli_ex.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31") for _ in range(3)),
+                return_exceptions=True,
+            )
+            elapsed_ex = clk_ex.monotonic() - t_start_ex
+
+    assert all(isinstance(o, PipelinePausedError) for o in outcomes_ex)
+    assert probe_ex.call_count == 6
+    assert lim_ex.daily_rate_limit_hits == 1
+    assert elapsed_ex >= 14400.0 - 1e-6
+    assert "FYERS Prime not restored after 6" in (lim_ex.pause_file_reason() or "")
+
+    # Case C: Pre-probe 06:30 IST token staleness refresh + blackout / SIGTERM interrupt respect inside [PLAN_WAIT]
+    clk_tok = rl_test_mod.FakeClock(datetime(2026, 12, 24, 6, 25, 0, tzinfo=IST_TZ))
+    cfg_tok = _make_config(tmp_path / "tok_probe", max_concurrency=2, rate_limit_per_sec=4, rate_limit_per_min=200)
+    db_tok = StateDB(cfg_tok.db_path)
+    db_tok.init_schema()
+    auth_tok = AuthManager(cfg_tok, cfg_tok.token_cache_path, now_fn=clk_tok.wall_time, sleep_fn=clk_tok.sleep)
+    auth_tok.set_manual_token("PRE_0630_MANUAL")
+    lim_tok = ThreeTierRateLimiter(cfg_tok, db_tok, monotonic_fn=clk_tok.monotonic, now_fn=clk_tok.wall_time, sleep_fn=clk_tok.sleep)
+
+    with db_tok, respx.mock(assert_all_called=False) as mock_tok:
+        _register_totp_routes(mock_tok, cfg_tok, "POST_0630_FRESH")
+        saw_auth_hdrs: list[str] = []
+
+        def _exp_tok(req: httpx.Request) -> httpx.Response:
+            tok_used = req.headers.get("Authorization", "")
+            saw_auth_hdrs.append(tok_used)
+            if "PRE_0630_MANUAL" in tok_used:
+                return httpx.Response(
+                    400,
+                    json={"s": "error", "code": -360, "message": "Standard plan limit of 50 requests/minute."},
+                )
+            return httpx.Response(200, json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-31"], "options": []}}})
+
+        def _probe_tok(req: httpx.Request) -> httpx.Response:
+            saw_auth_hdrs.append(req.headers.get("Authorization", ""))
+            return httpx.Response(
+                200,
+                json={
+                    "s": "ok",
+                    "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+                    "candles": [[1703735100, 21700.0, 21710.0, 21695.0, 21705.0, 500]],
+                },
+            )
+
+        mock_tok.get(URL_EXPIRY_DATES).mock(side_effect=_exp_tok)
+        mock_tok.get(URL_EXPIRED_CANDLES).mock(side_effect=_probe_tok)
+
+        # After 10m sleep (06:25 -> 06:35 IST >= 06:30 IST), probe MUST refresh stale token before probing!
+        async with FyersDataClient(cfg_tok, auth_tok, lim_tok, sleep_fn=clk_tok.sleep, ignore_market_hours=True) as cli_tok:
+            res_tok = await cli_tok.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31")
+            assert res_tok[0] == ErrorClass.SUCCESS
+            assert any("POST_0630_FRESH" in h for h in saw_auth_hdrs)
+
+            # Blackout & SIGTERM yield respect inside [PLAN_WAIT]
+            clk_tok.wall = datetime(2026, 12, 24, 8, 50, 5, tzinfo=IST_TZ).timestamp()
+            cli_tok._ignore_market_hours = False
+            cli_tok._plan_state = "OPEN"
+            cli_tok._plan_cooldown_until = clk_tok.monotonic() + 600.0
+            with pytest.raises(UpstreamWindowYieldError):
+                await cli_tok._enter_plan_gate()
+
+            stop_ev = asyncio.Event()
+            cli_tok.bind_runtime(stop_event=stop_ev, ignore_market_hours=True)
+            stop_ev.set()
+            with pytest.raises(UpstreamShutdownError):
+                await cli_tok._enter_plan_gate()
+

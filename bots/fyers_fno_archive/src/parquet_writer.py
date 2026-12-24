@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from array import array
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import gc
 import hashlib
@@ -12,15 +14,16 @@ from pathlib import Path
 import re
 import shutil
 import time
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Iterator, Optional, Sequence
 import uuid
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.feather as feather
+import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 
-from src.config import AppConfig
+from src.config import AppConfig, trim_glibc_heap
 from src.models import ContractRecord, ContractStatus, ExpiryRecord, ExpiryStatus, UnderlyingRecord
 from src.state_db import StateDB
 
@@ -78,6 +81,9 @@ SORT_ORDER: list[tuple[str, str]] = [
 _FLOAT_NON_NULL_CHECK_COLS: tuple[str, ...] = ("strike", "open", "high", "low", "close")
 _SORT_COL_NAMES: tuple[str, ...] = ("instrument_type", "right", "strike", "contract_symbol", "timestamp")
 _HALF_HOUR_MS = 1_800_000
+_STAGING_BATCH_ROWS = 65_536
+_DEFAULT_CHUNK_SPILL_ROWS = 32_768
+_LZ4_IPC_OPTIONS = ipc.IpcWriteOptions(compression="lz4")
 _FLOAT32_MAX = 3.4028234663852886e38
 _NTFS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WINDOWS_RESERVED_NAMES = frozenset(
@@ -341,6 +347,123 @@ def _optional_float32(value: Any) -> Optional[float]:
     return num
 
 
+def _release_arrow_memory(*, trim_heap: bool = False) -> None:
+    pa.default_memory_pool().release_unused()
+    if trim_heap:
+        trim_glibc_heap()
+
+
+def _dedup_sort_table_by_ts(table: pa.Table) -> pa.Table:
+    """Validate OHLC/nulls and ensure strictly ascending unique timestamps."""
+    _validate_batch_nulls_and_ohlc(table)
+    if table.num_rows <= 1:
+        return table
+
+    ts_i64 = table["timestamp"].cast(pa.int64()).combine_chunks()
+    prev = ts_i64.slice(0, len(ts_i64) - 1)
+    curr = ts_i64.slice(1, len(ts_i64) - 1)
+    if pc.all(pc.greater(curr, prev)).as_py():
+        return table
+
+    # Keep last row per timestamp, sorted ascending.
+    last_idx_by_ts: dict[int, int] = {}
+    for idx, ts_val in enumerate(ts_i64.to_pylist()):
+        last_idx_by_ts[int(ts_val)] = idx
+    take_indices = [last_idx_by_ts[k] for k in sorted(last_idx_by_ts.keys())]
+    return table.take(take_indices)
+
+
+def _write_ipc_table_atomically(
+    target_path: Path,
+    table: pa.Table,
+    *,
+    batch_size: int = _STAGING_BATCH_ROWS,
+) -> None:
+    """Atomically write ``table`` as LZ4 Arrow IPC/Feather V2 in bounded batches."""
+    dst = Path(target_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.parent / f".{dst.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with pa.OSFile(str(tmp_path), "w") as fh:
+            with ipc.new_file(fh, PARQUET_SCHEMA, options=_LZ4_IPC_OPTIONS) as writer:
+                for batch in table.to_batches(max_chunksize=max(1, int(batch_size))):
+                    writer.write_batch(batch)
+            fh.flush()
+        _fsync_file(tmp_path)
+        atomic_replace_with_retry(tmp_path, dst)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _iter_shard_batches(
+    shard_path: Path,
+    *,
+    batch_size: int = _STAGING_BATCH_ROWS,
+) -> Iterator[pa.RecordBatch]:
+    """Stream ``shard_path`` (Feather V2 / Arrow IPC) in bounded ``<= batch_size`` batches."""
+    step = max(1, int(batch_size))
+    with pa.OSFile(str(shard_path), "r") as fh:
+        reader = ipc.open_file(fh)
+        try:
+            if not reader.schema.equals(PARQUET_SCHEMA):
+                raise ParquetVerificationError(
+                    f"Staging shard schema mismatch in {shard_path}: {reader.schema!r}"
+                )
+            num_batches = int(reader.num_record_batches)
+            for idx in range(num_batches):
+                batch = reader.get_batch(idx)
+                n = int(batch.num_rows)
+                if n <= step:
+                    yield batch
+                else:
+                    for offset in range(0, n, step):
+                        yield batch.slice(offset, min(step, n - offset))
+                del batch
+        finally:
+            del reader
+
+
+def _shard_is_sorted_and_valid(
+    shard_path: Path,
+    *,
+    expected_rows: Optional[int] = None,
+    expected_symbol: Optional[str] = None,
+) -> bool:
+    """Stream-check shard schema, OHLC finiteness, row parity, and strict ascending timestamps."""
+    total_rows = 0
+    prev_last_ts: Optional[int] = None
+    for batch in _iter_shard_batches(shard_path):
+        n = int(batch.num_rows)
+        if n == 0:
+            continue
+        _validate_batch_nulls_and_ohlc(batch)
+        if expected_symbol is not None:
+            if not pc.all(pc.equal(batch["contract_symbol"], expected_symbol)).as_py():
+                del batch
+                return False
+        ts_i64 = batch["timestamp"].cast(pa.int64())
+        first_ts = int(ts_i64[0].as_py())
+        if prev_last_ts is not None and first_ts <= prev_last_ts:
+            del ts_i64, batch
+            return False
+        if n > 1:
+            prev_t = ts_i64.slice(0, n - 1)
+            curr_t = ts_i64.slice(1, n - 1)
+            if not pc.all(pc.greater(curr_t, prev_t)).as_py():
+                del prev_t, curr_t, ts_i64, batch
+                return False
+            del prev_t, curr_t
+        prev_last_ts = int(ts_i64[n - 1].as_py())
+        total_rows += n
+        del ts_i64, batch
+
+    if total_rows <= 0:
+        return False
+    if expected_rows is not None and total_rows != int(expected_rows):
+        return False
+    return True
+
+
 def _build_contract_arrow_table(contract: ContractRecord, rows: Sequence[tuple[Any, ...]]) -> tuple[pa.Table, int, int]:
     if not rows:
         raise InvalidCandleDataError(f"Cannot build shard for {contract.contract_symbol}: empty rows")
@@ -349,19 +472,19 @@ def _build_contract_arrow_table(contract: ContractRecord, rows: Sequence[tuple[A
     for raw in rows:
         if not isinstance(raw, (tuple, list)) or len(raw) < 6 or len(raw) > 12:
             raise InvalidCandleDataError(f"Expected 6..12-tuple candle row, got {raw!r}")
-        padded = list(raw) + [None] * (12 - len(raw))
-        epoch_s = _require_epoch_sec(padded[0])
-        o_val = _require_finite_float(padded[1], "open")
-        h_val = _require_finite_float(padded[2], "high")
-        l_val = _require_finite_float(padded[3], "low")
-        c_val = _require_finite_float(padded[4], "close")
-        vol_val = _require_int(padded[5], "volume")
-        oi_val = _optional_int(padded[6])
-        iv_val = _optional_float32(padded[7])
-        delta_val = _optional_float32(padded[8])
-        gamma_val = _optional_float32(padded[9])
-        theta_val = _optional_float32(padded[10])
-        vega_val = _optional_float32(padded[11])
+        raw_len = len(raw)
+        epoch_s = _require_epoch_sec(raw[0])
+        o_val = _require_finite_float(raw[1], "open")
+        h_val = _require_finite_float(raw[2], "high")
+        l_val = _require_finite_float(raw[3], "low")
+        c_val = _require_finite_float(raw[4], "close")
+        vol_val = _require_int(raw[5], "volume")
+        oi_val = _optional_int(raw[6]) if raw_len > 6 else None
+        iv_val = _optional_float32(raw[7]) if raw_len > 7 else None
+        delta_val = _optional_float32(raw[8]) if raw_len > 8 else None
+        gamma_val = _optional_float32(raw[9]) if raw_len > 9 else None
+        theta_val = _optional_float32(raw[10]) if raw_len > 10 else None
+        vega_val = _optional_float32(raw[11]) if raw_len > 11 else None
 
         dedup[epoch_s] = (
             o_val,
@@ -382,38 +505,55 @@ def _build_contract_arrow_table(contract: ContractRecord, rows: Sequence[tuple[A
     if n == 0:
         raise InvalidCandleDataError(f"Cannot build shard for {contract.contract_symbol}: empty rows")
 
-    # Convert strictly from UTC epoch seconds to Asia/Kolkata milliseconds (zero +19800 math).
-    ts_array = pa.array(sorted_ts, type=pa.timestamp("s", tz="UTC")).cast(TS_ARROW_TYPE)
-    strike_val = _require_finite_float(contract.strike, "strike")
-
-    opens = [dedup[ts][0] for ts in sorted_ts]
-    highs = [dedup[ts][1] for ts in sorted_ts]
-    lows = [dedup[ts][2] for ts in sorted_ts]
-    closes = [dedup[ts][3] for ts in sorted_ts]
-    volumes = [dedup[ts][4] for ts in sorted_ts]
-    ois = [dedup[ts][5] for ts in sorted_ts]
-    ivs = [dedup[ts][6] for ts in sorted_ts]
-    deltas = [dedup[ts][7] for ts in sorted_ts]
-    gammas = [dedup[ts][8] for ts in sorted_ts]
-    thetas = [dedup[ts][9] for ts in sorted_ts]
-    vegas = [dedup[ts][10] for ts in sorted_ts]
     min_ts_sec = int(sorted_ts[0])
     max_ts_sec = int(sorted_ts[-1])
-    dedup.clear()
-    del sorted_ts
+    strike_val = _require_finite_float(contract.strike, "strike")
 
+    # Compact unboxed C arrays avoid 6x Python float/int object lists on large chunks.
+    ts_buf = array("q", sorted_ts)
+    opens_buf = array("d")
+    highs_buf = array("d")
+    lows_buf = array("d")
+    closes_buf = array("d")
+    volumes_buf = array("q")
+    ois: list[Optional[int]] = []
+    ivs: list[Optional[float]] = []
+    deltas: list[Optional[float]] = []
+    gammas: list[Optional[float]] = []
+    thetas: list[Optional[float]] = []
+    vegas: list[Optional[float]] = []
+
+    for ts in sorted_ts:
+        rec = dedup.pop(ts)
+        opens_buf.append(rec[0])
+        highs_buf.append(rec[1])
+        lows_buf.append(rec[2])
+        closes_buf.append(rec[3])
+        volumes_buf.append(rec[4])
+        ois.append(rec[5])
+        ivs.append(rec[6])
+        deltas.append(rec[7])
+        gammas.append(rec[8])
+        thetas.append(rec[9])
+        vegas.append(rec[10])
+
+    dedup.clear()
+    sorted_ts.clear()
+
+    # Convert strictly from UTC epoch seconds to Asia/Kolkata milliseconds (zero +19800 math).
+    ts_array = pa.array(ts_buf, type=pa.timestamp("s", tz="UTC")).cast(TS_ARROW_TYPE)
     table = pa.table(
         {
-            "contract_symbol": pa.array([contract.contract_symbol] * n, type=pa.string()),
-            "instrument_type": pa.array([contract.instrument_type.value] * n, type=pa.string()),
-            "right": pa.array([contract.right.value] * n, type=pa.string()),
-            "strike": pa.array([strike_val] * n, type=pa.float64()),
+            "contract_symbol": pa.repeat(pa.scalar(contract.contract_symbol, type=pa.string()), n),
+            "instrument_type": pa.repeat(pa.scalar(contract.instrument_type.value, type=pa.string()), n),
+            "right": pa.repeat(pa.scalar(contract.right.value, type=pa.string()), n),
+            "strike": pa.repeat(pa.scalar(strike_val, type=pa.float64()), n),
             "timestamp": ts_array,
-            "open": pa.array(opens, type=pa.float64()),
-            "high": pa.array(highs, type=pa.float64()),
-            "low": pa.array(lows, type=pa.float64()),
-            "close": pa.array(closes, type=pa.float64()),
-            "volume": pa.array(volumes, type=pa.int64()),
+            "open": pa.array(opens_buf, type=pa.float64()),
+            "high": pa.array(highs_buf, type=pa.float64()),
+            "low": pa.array(lows_buf, type=pa.float64()),
+            "close": pa.array(closes_buf, type=pa.float64()),
+            "volume": pa.array(volumes_buf, type=pa.int64()),
             "open_interest": pa.array(ois, type=pa.int64()),
             "implied_volatility": pa.array(ivs, type=pa.float32()),
             "delta": pa.array(deltas, type=pa.float32()),
@@ -423,8 +563,260 @@ def _build_contract_arrow_table(contract: ContractRecord, rows: Sequence[tuple[A
         },
         schema=PARQUET_SCHEMA,
     )
-    del ts_array, opens, highs, lows, closes, volumes, ois, ivs, deltas, gammas, thetas, vegas
+    del ts_array, ts_buf, opens_buf, highs_buf, lows_buf, closes_buf, volumes_buf
+    del ois, ivs, deltas, gammas, thetas, vegas
     return table, min_ts_sec, max_ts_sec
+
+
+@dataclass(frozen=True)
+class _SpilledPart:
+    min_ts_ms: int
+    max_ts_ms: int
+    part_idx: int
+    path: Path
+    row_count: int
+
+
+def _write_table_slices(
+    writer: ipc.RecordBatchFileWriter,
+    table: pa.Table,
+    *,
+    batch_size: int = _STAGING_BATCH_ROWS,
+) -> tuple[int, Optional[int], Optional[int]]:
+    n = int(table.num_rows)
+    if n <= 0:
+        return 0, None, None
+    ts_i64 = table["timestamp"].cast(pa.int64()).combine_chunks()
+    min_ms = int(ts_i64[0].as_py())
+    max_ms = int(ts_i64[n - 1].as_py())
+    del ts_i64
+    for batch in table.to_batches(max_chunksize=max(1, int(batch_size))):
+        writer.write_batch(batch)
+    return n, min_ms, max_ms
+
+
+class ContractStagingAccumulator:
+    """Bounded-memory chunk accumulator spilling multi-chunk contracts cleanly to `.part.*.tmp`."""
+
+    def __init__(
+        self,
+        staging_dir: Path,
+        contract: ContractRecord,
+        *,
+        spill_threshold_rows: int = _DEFAULT_CHUNK_SPILL_ROWS,
+        batch_size: int = _STAGING_BATCH_ROWS,
+    ) -> None:
+        self._staging_dir = Path(staging_dir)
+        self._contract = contract
+        self._spill_threshold = max(1, int(spill_threshold_rows))
+        self._batch_size = max(1, int(batch_size))
+        self._run_tag = uuid.uuid4().hex[:8]
+        self._safe_prefix = shard_path_for_contract(self._staging_dir, contract).stem[:32]
+        self._buffered_table: Optional[pa.Table] = None
+        self._buffered_bounds: Optional[tuple[int, int]] = None
+        self._parts: list[_SpilledPart] = []
+        self._part_seq = 0
+
+    def _spill_table(self, table: pa.Table) -> None:
+        self._staging_dir.mkdir(parents=True, exist_ok=True)
+        part_idx = self._part_seq
+        self._part_seq += 1
+        part_path = self._staging_dir / f".part_{self._safe_prefix}_{self._run_tag}_{part_idx:04d}.feather.tmp"
+        ts_i64 = table["timestamp"].cast(pa.int64()).combine_chunks()
+        min_ms = int(ts_i64[0].as_py())
+        max_ms = int(ts_i64[len(ts_i64) - 1].as_py())
+        row_cnt = int(table.num_rows)
+        del ts_i64
+        _write_ipc_table_atomically(part_path, table, batch_size=self._batch_size)
+        self._parts.append(
+            _SpilledPart(
+                min_ts_ms=min_ms,
+                max_ts_ms=max_ms,
+                part_idx=part_idx,
+                path=part_path,
+                row_count=row_cnt,
+            )
+        )
+
+    def add_rows(self, rows: Sequence[tuple[Any, ...]]) -> None:
+        """Validate one downloaded chunk and keep at most 1 small table in RAM before spilling."""
+        if not rows:
+            return
+        table, min_s, max_s = _build_contract_arrow_table(self._contract, rows)
+        num_rows = int(table.num_rows)
+        if not self._parts and self._buffered_table is None and num_rows <= self._spill_threshold:
+            self._buffered_table = table
+            self._buffered_bounds = (min_s, max_s)
+            return
+
+        if self._buffered_table is not None:
+            buffered = self._buffered_table
+            self._buffered_table = None
+            self._buffered_bounds = None
+            self._spill_table(buffered)
+            del buffered
+
+        self._spill_table(table)
+        del table
+        _release_arrow_memory(trim_heap=False)
+
+    @property
+    def has_data(self) -> bool:
+        return self._buffered_table is not None or len(self._parts) > 0
+
+    def finalize(self) -> tuple[Path, int, int, int]:
+        """Stream-merge accumulated chunks into the final sorted, deduplicated `.feather` shard."""
+        if not self.has_data:
+            raise InvalidCandleDataError(
+                f"Cannot finalize staging shard for {self._contract.contract_symbol}: zero rows"
+            )
+
+        self._staging_dir.mkdir(parents=True, exist_ok=True)
+        shard_path = shard_path_for_contract(self._staging_dir, self._contract)
+
+        try:
+            if self._buffered_table is not None and not self._parts:
+                assert self._buffered_bounds is not None
+                min_s, max_s = self._buffered_bounds
+                row_cnt = int(self._buffered_table.num_rows)
+                _write_ipc_table_atomically(shard_path, self._buffered_table, batch_size=self._batch_size)
+                self._buffered_table = None
+                self._buffered_bounds = None
+                return shard_path, row_cnt, min_s, max_s
+
+            if self._buffered_table is not None:
+                self._spill_table(self._buffered_table)
+                self._buffered_table = None
+                self._buffered_bounds = None
+
+            if len(self._parts) == 1:
+                only = self._parts[0]
+                _fsync_file(only.path)
+                atomic_replace_with_retry(only.path, shard_path)
+                return shard_path, only.row_count, only.min_ts_ms // 1000, only.max_ts_ms // 1000
+
+            ordered_parts = sorted(self._parts, key=lambda p: (p.min_ts_ms, p.max_ts_ms, p.part_idx))
+            tmp_out = self._staging_dir / f".{shard_path.name}.{self._run_tag}.merge.tmp"
+            total_written = 0
+            overall_min_ms: Optional[int] = None
+            overall_max_ms: Optional[int] = None
+            pending_overlap: Optional[pa.Table] = None
+            last_emitted_ms: Optional[int] = None
+
+            try:
+                with pa.OSFile(str(tmp_out), "w") as fh:
+                    with ipc.new_file(fh, PARQUET_SCHEMA, options=_LZ4_IPC_OPTIONS) as writer:
+                        for idx, part in enumerate(ordered_parts):
+                            future_min_ms: Optional[int] = (
+                                min(p.min_ts_ms for p in ordered_parts[idx + 1 :])
+                                if idx + 1 < len(ordered_parts)
+                                else None
+                            )
+                            batch_iter = _iter_shard_batches(part.path, batch_size=self._batch_size)
+                            prev_batch: Optional[pa.RecordBatch] = next(batch_iter, None)
+                            while prev_batch is not None:
+                                next_batch = next(batch_iter, None)
+                                is_last_batch_of_part = next_batch is None
+
+                                cur_table = pa.Table.from_batches([prev_batch], schema=PARQUET_SCHEMA)
+                                del prev_batch
+
+                                if last_emitted_ms is not None:
+                                    cur_ts = cur_table["timestamp"].cast(pa.int64()).combine_chunks()
+                                    cur_table = cur_table.filter(pc.greater(cur_ts, last_emitted_ms))
+                                    del cur_ts
+
+                                if cur_table.num_rows > 0 and pending_overlap is not None:
+                                    cur_ts = cur_table["timestamp"].cast(pa.int64()).combine_chunks()
+                                    cur_max = int(cur_ts[cur_table.num_rows - 1].as_py())
+                                    del cur_ts
+                                    ov_ts = pending_overlap["timestamp"].cast(pa.int64()).combine_chunks()
+                                    if is_last_batch_of_part:
+                                        merged_parts = [pending_overlap, cur_table]
+                                        pending_overlap = None
+                                    else:
+                                        ov_head = pending_overlap.filter(pc.less_equal(ov_ts, cur_max))
+                                        ov_tail = pending_overlap.filter(pc.greater(ov_ts, cur_max))
+                                        merged_parts = [ov_head, cur_table] if ov_head.num_rows > 0 else [cur_table]
+                                        pending_overlap = ov_tail if ov_tail.num_rows > 0 else None
+                                        del ov_head, ov_tail
+                                    del ov_ts
+                                    cur_table = _dedup_sort_table_by_ts(
+                                        pa.concat_tables(merged_parts) if len(merged_parts) > 1 else merged_parts[0]
+                                    )
+                                    del merged_parts
+                                elif cur_table.num_rows == 0 and is_last_batch_of_part and pending_overlap is not None:
+                                    cur_table = pending_overlap
+                                    pending_overlap = None
+
+                                if cur_table.num_rows > 0:
+                                    if future_min_ms is not None:
+                                        ts_col = cur_table["timestamp"].cast(pa.int64()).combine_chunks()
+                                        ready = cur_table.filter(pc.less(ts_col, future_min_ms))
+                                        hold = cur_table.filter(pc.greater_equal(ts_col, future_min_ms))
+                                        del ts_col
+                                        if hold.num_rows > 0:
+                                            pending_overlap = _dedup_sort_table_by_ts(
+                                                pa.concat_tables([pending_overlap, hold])
+                                                if pending_overlap is not None
+                                                else hold
+                                            )
+                                        del hold
+                                        cur_table = ready
+
+                                    if cur_table.num_rows > 0:
+                                        cnt, bmin, bmax = _write_table_slices(
+                                            writer, cur_table, batch_size=self._batch_size
+                                        )
+                                        total_written += cnt
+                                        if overall_min_ms is None and bmin is not None:
+                                            overall_min_ms = bmin
+                                        if bmax is not None:
+                                            overall_max_ms = bmax
+                                            last_emitted_ms = bmax
+
+                                del cur_table
+                                prev_batch = next_batch
+
+                            if (idx + 1) % 4 == 0:
+                                _release_arrow_memory(trim_heap=False)
+
+                        if pending_overlap is not None and pending_overlap.num_rows > 0:
+                            if last_emitted_ms is not None:
+                                ov_ts = pending_overlap["timestamp"].cast(pa.int64()).combine_chunks()
+                                pending_overlap = pending_overlap.filter(pc.greater(ov_ts, last_emitted_ms))
+                                del ov_ts
+                            if pending_overlap.num_rows > 0:
+                                final_ov = _dedup_sort_table_by_ts(pending_overlap)
+                                cnt, bmin, bmax = _write_table_slices(
+                                    writer, final_ov, batch_size=self._batch_size
+                                )
+                                total_written += cnt
+                                if overall_min_ms is None and bmin is not None:
+                                    overall_min_ms = bmin
+                                if bmax is not None:
+                                    overall_max_ms = bmax
+                                del final_ov
+                            pending_overlap = None
+                    fh.flush()
+                _fsync_file(tmp_out)
+                atomic_replace_with_retry(tmp_out, shard_path)
+            finally:
+                tmp_out.unlink(missing_ok=True)
+
+            assert total_written > 0 and overall_min_ms is not None and overall_max_ms is not None
+            return shard_path, total_written, overall_min_ms // 1000, overall_max_ms // 1000
+        finally:
+            self.cleanup()
+            _release_arrow_memory(trim_heap=True)
+
+    def cleanup(self) -> None:
+        """Delete any buffered state or spilled temporary ``.part`` files."""
+        self._buffered_table = None
+        self._buffered_bounds = None
+        for part in self._parts:
+            part.path.unlink(missing_ok=True)
+        self._parts.clear()
 
 
 def write_contract_staging_shard(
@@ -438,24 +830,12 @@ def write_contract_staging_shard(
     """
     table, min_ts, max_ts = _build_contract_arrow_table(contract, rows)
     row_count = int(table.num_rows)
-    staging_root = Path(staging_dir)
-    staging_root.mkdir(parents=True, exist_ok=True)
-
-    shard_path = shard_path_for_contract(staging_root, contract)
-    tmp_path = staging_root / f".{shard_path.name}.{uuid.uuid4().hex[:8]}.tmp"
-
+    shard_path = shard_path_for_contract(staging_dir, contract)
     try:
-        with open(tmp_path, "wb") as fh:
-            feather.write_feather(table, fh, compression="lz4")
-            fh.flush()
-            os.fsync(fh.fileno())
-        del table
-        atomic_replace_with_retry(tmp_path, shard_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        _write_ipc_table_atomically(shard_path, table)
     finally:
-        pa.default_memory_pool().release_unused()
+        del table
+        _release_arrow_memory(trim_heap=False)
 
     return shard_path, row_count, min_ts, max_ts
 
@@ -476,23 +856,7 @@ def _validate_batch_nulls_and_ohlc(batch: pa.RecordBatch | pa.Table) -> None:
 
 def _normalize_shard_for_merge(table: pa.Table) -> pa.Table:
     """Validate shard content and ensure strictly ascending unique timestamps."""
-    _validate_batch_nulls_and_ohlc(table)
-    if table.num_rows <= 1:
-        return table
-
-    ts_i64 = table["timestamp"].cast(pa.int64()).combine_chunks()
-    prev = ts_i64.slice(0, len(ts_i64) - 1)
-    curr = ts_i64.slice(1, len(ts_i64) - 1)
-    is_strictly_sorted = pc.all(pc.greater(curr, prev)).as_py()
-    if is_strictly_sorted:
-        return table
-
-    # Keep last row per timestamp, sorted ascending.
-    last_idx_by_ts: dict[int, int] = {}
-    for idx, ts_val in enumerate(ts_i64.to_pylist()):
-        last_idx_by_ts[int(ts_val)] = idx
-    take_indices = [last_idx_by_ts[k] for k in sorted(last_idx_by_ts.keys())]
-    return table.take(take_indices)
+    return _dedup_sort_table_by_ts(table)
 
 
 def verify_staging_shards_complete(
@@ -513,28 +877,21 @@ def verify_staging_shards_complete(
             bad_contract_ids.append(int(contract.contract_id))
             continue
 
-        table: Optional[pa.Table] = None
         try:
-            table = feather.read_table(shard_path)
-            if not table.schema.equals(PARQUET_SCHEMA):
-                bad_contract_ids.append(int(contract.contract_id))
-                continue
-            if table.num_rows != int(contract.row_count) or table.num_rows == 0:
-                bad_contract_ids.append(int(contract.contract_id))
-                continue
-            _validate_batch_nulls_and_ohlc(table)
-            sym_ok = pc.all(pc.equal(table["contract_symbol"], contract.contract_symbol)).as_py()
-            if not sym_ok:
+            ok = _shard_is_sorted_and_valid(
+                shard_path,
+                expected_rows=int(contract.row_count),
+                expected_symbol=contract.contract_symbol,
+            )
+            if not ok:
                 bad_contract_ids.append(int(contract.contract_id))
         except Exception:
             bad_contract_ids.append(int(contract.contract_id))
         finally:
-            if table is not None:
-                del table
-            if (idx + 1) % 32 == 0:
-                pa.default_memory_pool().release_unused()
+            if (idx + 1) % 8 == 0:
+                _release_arrow_memory(trim_heap=True)
 
-    pa.default_memory_pool().release_unused()
+    _release_arrow_memory(trim_heap=True)
     return bad_contract_ids
 
 
@@ -621,7 +978,7 @@ def verify_parquet_streaming(
             format_version = str(pf.metadata.format_version)
             num_row_groups = int(pf.metadata.num_row_groups)
 
-            for batch in pf.iter_batches(batch_size=65_536, use_threads=False):
+            for batch_idx, batch in enumerate(pf.iter_batches(batch_size=65_536, use_threads=False)):
                 if batch.num_rows == 0:
                     continue
 
@@ -666,8 +1023,9 @@ def verify_parquet_streaming(
                 bucket_set.update(int(b) for b in buckets if b is not None)
                 total_rows += int(batch.num_rows)
                 del ts_i64, sym_col, batch
-                if total_rows % (65_536 * 16) == 0:
-                    pa.default_memory_pool().release_unused()
+                if (batch_idx + 1) % 8 == 0:
+                    _release_arrow_memory(trim_heap=False)
+        _release_arrow_memory(trim_heap=True)
     except ParquetVerificationError:
         raise
     except (OSError, pa.ArrowException, ValueError) as exc:
@@ -777,56 +1135,71 @@ def finalize_expiry_parquet_streaming(
                 if not shard_path.is_file():
                     raise FileNotFoundError(f"Missing staging shard for {contract.contract_symbol!r}: {shard_path}")
 
-                shard_table = feather.read_table(shard_path)
-                if not shard_table.schema.equals(PARQUET_SCHEMA):
-                    raise ParquetVerificationError(
-                        f"Staging shard schema mismatch for {contract.contract_symbol!r}"
+                exp_rows = (
+                    int(contract.row_count)
+                    if contract.status == ContractStatus.DONE and contract.row_count > 0
+                    else None
+                )
+                is_clean_stream = _shard_is_sorted_and_valid(shard_path, expected_rows=exp_rows)
+                if is_clean_stream:
+                    chunk_iter: Iterable[pa.RecordBatch] = _iter_shard_batches(
+                        shard_path, batch_size=_STAGING_BATCH_ROWS
                     )
-                if contract.status == ContractStatus.DONE and contract.row_count > 0:
-                    if shard_table.num_rows != int(contract.row_count):
+                else:
+                    shard_table = feather.read_table(shard_path)
+                    if not shard_table.schema.equals(PARQUET_SCHEMA):
+                        raise ParquetVerificationError(
+                            f"Staging shard schema mismatch for {contract.contract_symbol!r}"
+                        )
+                    if exp_rows is not None and shard_table.num_rows != exp_rows:
                         raise ParquetVerificationError(
                             f"Staging shard row_count mismatch for {contract.contract_symbol!r}: "
                             f"shard={shard_table.num_rows}, db={contract.row_count}"
                         )
+                    normalized = _normalize_shard_for_merge(shard_table)
+                    del shard_table
+                    chunk_iter = normalized.to_batches(max_chunksize=_STAGING_BATCH_ROWS)
+                    del normalized
 
-                normalized = _normalize_shard_for_merge(shard_table)
-                del shard_table
+                for batch in chunk_iter:
+                    batch_tbl = pa.Table.from_batches([batch], schema=PARQUET_SCHEMA)
+                    del batch
+                    norm_offset = 0
+                    norm_total = int(batch_tbl.num_rows)
 
-                norm_offset = 0
-                norm_total = int(normalized.num_rows)
+                    # Fill exact single row_group_size boundary before slicing remaining full row groups directly.
+                    if buffer_rows > 0 and buffer_rows + norm_total >= row_group_size:
+                        take_n = row_group_size - buffer_rows
+                        head_slice = batch_tbl.slice(0, take_n)
+                        buffer_tables.append(head_slice)
+                        rg_table = pa.concat_tables(buffer_tables)
+                        buffer_tables.clear()
+                        buffer_rows = 0
+                        writer.write_table(rg_table, row_group_size=row_group_size)
+                        written_rows += int(rg_table.num_rows)
+                        del head_slice, rg_table
+                        norm_offset = take_n
+                        _release_arrow_memory(trim_heap=False)
 
-                # Fill exact single row_group_size boundary before slicing remaining full row groups directly.
-                if buffer_rows > 0 and buffer_rows + norm_total >= row_group_size:
-                    take_n = row_group_size - buffer_rows
-                    head_slice = normalized.slice(0, take_n)
-                    buffer_tables.append(head_slice)
-                    rg_table = pa.concat_tables(buffer_tables)
-                    buffer_tables.clear()
-                    buffer_rows = 0
-                    writer.write_table(rg_table, row_group_size=row_group_size)
-                    written_rows += int(rg_table.num_rows)
-                    del head_slice, rg_table
-                    norm_offset = take_n
-                    pa.default_memory_pool().release_unused()
+                    while norm_total - norm_offset >= row_group_size:
+                        rg_slice = batch_tbl.slice(norm_offset, row_group_size)
+                        writer.write_table(rg_slice, row_group_size=row_group_size)
+                        written_rows += int(rg_slice.num_rows)
+                        del rg_slice
+                        norm_offset += row_group_size
+                        _release_arrow_memory(trim_heap=False)
 
-                while norm_total - norm_offset >= row_group_size:
-                    rg_slice = normalized.slice(norm_offset, row_group_size)
-                    writer.write_table(rg_slice, row_group_size=row_group_size)
-                    written_rows += int(rg_slice.num_rows)
-                    del rg_slice
-                    norm_offset += row_group_size
-                    pa.default_memory_pool().release_unused()
+                    if norm_offset < norm_total:
+                        rem_slice = batch_tbl.slice(norm_offset, norm_total - norm_offset)
+                        buffer_tables.append(rem_slice)
+                        buffer_rows += int(rem_slice.num_rows)
+                        del rem_slice
 
-                if norm_offset < norm_total:
-                    rem_slice = normalized.slice(norm_offset, norm_total - norm_offset)
-                    buffer_tables.append(rem_slice)
-                    buffer_rows += int(rem_slice.num_rows)
-                    del rem_slice
+                    del batch_tbl
 
-                del normalized
-                if (shard_idx + 1) % 32 == 0:
+                if (shard_idx + 1) % 8 == 0:
                     gc.collect()
-                    pa.default_memory_pool().release_unused()
+                    _release_arrow_memory(trim_heap=True)
 
             if buffer_rows > 0:
                 tail = pa.concat_tables(buffer_tables) if len(buffer_tables) > 1 else buffer_tables[0]
@@ -835,7 +1208,7 @@ def finalize_expiry_parquet_streaming(
                 written_rows += int(tail.num_rows)
                 del tail
                 gc.collect()
-                pa.default_memory_pool().release_unused()
+                _release_arrow_memory(trim_heap=True)
 
         verify_info = verify_parquet_streaming(
             tmp_path,
@@ -936,5 +1309,5 @@ def finalize_expiry(
     shutil.rmtree(sdir, ignore_errors=True)
     db.checkpoint_wal_truncate()
     gc.collect()
-    pa.default_memory_pool().release_unused()
+    _release_arrow_memory(trim_heap=True)
     return True

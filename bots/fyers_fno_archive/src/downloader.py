@@ -7,6 +7,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import date, datetime, timedelta, timezone
+import gc
 import hashlib
 import inspect
 import logging
@@ -16,8 +17,17 @@ import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
+import pyarrow as pa
+
 from src.auth import AuthFatalError
-from src.config import AppConfig, PriorityTier, exchange_floor_date, format_memory_usage
+from src.config import (
+    AppConfig,
+    PriorityTier,
+    exchange_floor_date,
+    format_memory_usage,
+    get_container_memory_breakdown_mb,
+    trim_glibc_heap,
+)
 from src.http_client import FyersDataClient, UpstreamShutdownError, UpstreamWindowYieldError
 from src.models import (
     ContractRecord,
@@ -31,6 +41,7 @@ from src.models import (
     UnderlyingRecord,
 )
 from src.parquet_writer import (
+    ContractStagingAccumulator,
     InvalidCandleDataError,
     cleanup_stale_staging_dirs,
     configure_arrow_runtime,
@@ -57,15 +68,20 @@ except Exception:  # pragma: no cover - fallback when OS/PyPI tzdata is unavaila
 
 logger = logging.getLogger(__name__)
 
-_NSE_BSE_CHUNK_DAYS = 99
+_NSE_BSE_CHUNK_DAYS = 45
 _CHUNKS_OVERLAP_DAYS = 1
 _MIN_SPLIT_SPAN_DAYS = 7
 _SPLIT_READ_TIMEOUT_RETRIES = 1
 _PROBE_1D_MAX_DAYS = 365
 _PAUSE_POLL_INTERVAL_SEC = 5.0
+_LIVE_PAUSE_POLL_INTERVAL_SEC = 30.0
 _FATAL_IDLE_INTERVAL_SEC = 60.0
 _CANARY_429_SLEEP_SEC = 1800.0
 _SIGTERM_STEP_SEC = 1.5
+_MEM_SOFT_FRACTION = 0.60
+_MEM_HARD_FRACTION = 0.78
+_MEM_BACKPRESSURE_POLL_SEC = 0.35
+_MEM_BACKPRESSURE_MAX_WAIT_SEC = 20.0
 _ETA_WARMUP_MIN_CONTRACTS = 10
 _ETA_WARMUP_MIN_SEC = 30.0
 _ETA_WINDOW_SEC = 180.0
@@ -392,10 +408,12 @@ async def _sleep_with_heartbeat(
     poll_interval: float = _PAUSE_POLL_INTERVAL_SEC,
     sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
     log_immediately: bool = False,
+    exit_log_fn: Optional[Callable[[], str]] = None,
 ) -> None:
     """Sleep interruptibly across long windows while emitting single-line IST heartbeats."""
     remaining = max(0.0, float(seconds))
-    if log_immediately and heartbeat_fn is not None and heartbeat_interval_sec > 0 and remaining > 0.0:
+    had_wait = remaining > 0.0
+    if log_immediately and heartbeat_fn is not None and remaining > 0.0:
         logger.info("%s", heartbeat_fn(remaining))
 
     if remaining <= 0.0:
@@ -425,6 +443,34 @@ async def _sleep_with_heartbeat(
             logger.info("%s", heartbeat_fn(remaining))
             since_last_log = 0.0
 
+    if had_wait and exit_log_fn is not None and not stop_event.is_set():
+        logger.info("%s", exit_log_fn())
+
+
+class _InMemoryRowSink:
+    """In-memory row deduplicator preserving ``fetch_single_contract`` return semantics."""
+
+    def __init__(self) -> None:
+        self.dedup_rows: dict[int, tuple[Any, ...]] = {}
+        self.has_data: bool = False
+
+    def add_rows(self, rows: Sequence[tuple[Any, ...]]) -> None:
+        if not rows:
+            return
+        _merge_candle_rows(self.dedup_rows, rows)
+        if self.dedup_rows:
+            self.has_data = True
+
+    def finalize_rows(self) -> list[tuple[Any, ...]]:
+        if not self.dedup_rows:
+            return []
+        sorted_rows = [self.dedup_rows[ts] for ts in sorted(self.dedup_rows.keys())]
+        self.dedup_rows.clear()
+        return sorted_rows
+
+    def cleanup(self) -> None:
+        self.dedup_rows.clear()
+
 
 async def _fetch_1m_window_adaptive(
     client: FyersDataClient,
@@ -433,7 +479,7 @@ async def _fetch_1m_window_adaptive(
     win_end: date,
     *,
     include_greeks: bool,
-    dedup_rows: dict[int, tuple[Any, ...]],
+    sink: Any,
     queried_windows: set[tuple[date, date]],
     stop_event: Optional[asyncio.Event] = None,
 ) -> tuple[ErrorClass, int, Optional[str]]:
@@ -481,7 +527,9 @@ async def _fetch_1m_window_adaptive(
 
     if res.status == ErrorClass.SUCCESS and res.rows:
         queried_windows.add(window_key)
-        _merge_candle_rows(dedup_rows, res.rows)
+        sink.add_rows(res.rows)
+        if isinstance(res.rows, list):
+            res.rows.clear()
         del res
         return ErrorClass.SUCCESS, 1, None
 
@@ -519,7 +567,7 @@ async def _fetch_1m_window_adaptive(
         newer_start,
         win_end,
         include_greeks=include_greeks,
-        dedup_rows=dedup_rows,
+        sink=sink,
         queried_windows=queried_windows,
         stop_event=stop_event,
     )
@@ -533,7 +581,7 @@ async def _fetch_1m_window_adaptive(
         win_start,
         older_end,
         include_greeks=include_greeks,
-        dedup_rows=dedup_rows,
+        sink=sink,
         queried_windows=queried_windows,
         stop_event=stop_event,
     )
@@ -554,7 +602,7 @@ async def _fetch_1m_span(
     *,
     chunk_days: int,
     include_greeks: bool,
-    dedup_rows: dict[int, tuple[Any, ...]],
+    sink: Any,
     queried_windows: set[tuple[date, date]],
     stop_event: Optional[asyncio.Event] = None,
 ) -> tuple[Optional[ContractStatus], int, Optional[str]]:
@@ -577,7 +625,7 @@ async def _fetch_1m_span(
             sub_start,
             sub_end,
             include_greeks=include_greeks,
-            dedup_rows=dedup_rows,
+            sink=sink,
             queried_windows=queried_windows,
             stop_event=stop_event,
         )
@@ -591,7 +639,7 @@ async def _fetch_1m_span(
     return None, fetched, None
 
 
-async def fetch_single_contract(
+async def _download_contract_core(
     client: FyersDataClient,
     contract: ContractRecord,
     underlying: UnderlyingRecord,
@@ -599,13 +647,15 @@ async def fetch_single_contract(
     floor_date: date,
     config: AppConfig,
     *,
+    sink: Any,
     stop_event: Optional[asyncio.Event] = None,
-) -> tuple[ContractStatus, list[tuple[Any, ...]], int, Optional[str]]:
-    """Fetch all 1m candles backward from ``expiry_date`` to ``floor_date`` with 1D gap fallback.
-
-    Returns ``(status, sorted_rows, chunks_fetched, error_message)``.
-    """
-    chunk_days = config.mcx_chunk_days if underlying.exchange == Exchange.MCX else _NSE_BSE_CHUNK_DAYS
+) -> tuple[ContractStatus, int, Optional[str]]:
+    """Shared backward-walking 1m + 1D gap-probe fetch core writing directly into ``sink``."""
+    chunk_days = (
+        config.mcx_chunk_days
+        if underlying.exchange == Exchange.MCX
+        else config.nse_bse_chunk_days
+    )
     include_greeks = bool(
         contract.supports_greeks
         and contract.instrument_type == InstrumentType.OPT
@@ -621,12 +671,10 @@ async def fetch_single_contract(
     if not chunks:
         return (
             ContractStatus.NO_DATA,
-            [],
             0,
             f"Expiry {expiry_date.isoformat()} precedes floor {floor_date.isoformat()}",
         )
 
-    dedup_rows: dict[int, tuple[Any, ...]] = {}
     queried_windows: set[tuple[date, date]] = set()
     chunks_fetched = 0
     probe_gap_eligible = _is_gap_probe_eligible(contract, underlying.root_name)
@@ -634,7 +682,7 @@ async def fetch_single_contract(
     idx = 0
     while idx < len(chunks):
         if stop_event is not None and stop_event.is_set():
-            return ContractStatus.PENDING, [], chunks_fetched, "Stopped by shutdown event"
+            return ContractStatus.PENDING, chunks_fetched, "Stopped by shutdown event"
 
         cur_start, cur_end = chunks[idx]
         if (cur_start, cur_end) in queried_windows:
@@ -647,19 +695,19 @@ async def fetch_single_contract(
             cur_start,
             cur_end,
             include_greeks=include_greeks,
-            dedup_rows=dedup_rows,
+            sink=sink,
             queried_windows=queried_windows,
             stop_event=stop_event,
         )
         chunks_fetched += calls_used
         if stop_event is not None and stop_event.is_set():
-            return ContractStatus.PENDING, [], chunks_fetched, "Stopped by shutdown event"
+            return ContractStatus.PENDING, chunks_fetched, "Stopped by shutdown event"
 
         if chunk_status == ErrorClass.PERMANENT_INVALID:
-            return ContractStatus.INVALID_PARAM, [], chunks_fetched, chunk_msg
+            return ContractStatus.INVALID_PARAM, chunks_fetched, chunk_msg
 
         if chunk_status in (ErrorClass.TRANSIENT, ErrorClass.RATE_LIMITED):
-            return ContractStatus.FAILED, [], chunks_fetched, chunk_msg
+            return ContractStatus.FAILED, chunks_fetched, chunk_msg
 
         if chunk_status == ErrorClass.SUCCESS:
             idx += 1
@@ -670,7 +718,6 @@ async def fetch_single_contract(
             if not probe_gap_eligible:
                 return (
                     ContractStatus.NO_DATA,
-                    [],
                     chunks_fetched,
                     chunk_msg or "NO_DATA on weekly option",
                 )
@@ -691,22 +738,20 @@ async def fetch_single_contract(
                 resolution="1D",
             )
         except UpstreamShutdownError:
-            return ContractStatus.PENDING, [], chunks_fetched, "Stopped by shutdown event"
+            return ContractStatus.PENDING, chunks_fetched, "Stopped by shutdown event"
         chunks_fetched += 1
         if stop_event is not None and stop_event.is_set():
-            return ContractStatus.PENDING, [], chunks_fetched, "Stopped by shutdown event"
+            return ContractStatus.PENDING, chunks_fetched, "Stopped by shutdown event"
 
         if probe.status == ErrorClass.PERMANENT_INVALID:
             return (
                 ContractStatus.INVALID_PARAM,
-                [],
                 chunks_fetched,
                 probe.message or f"1D probe PERMANENT_INVALID (code={probe.raw_code})",
             )
         if probe.status in (ErrorClass.TRANSIENT, ErrorClass.RATE_LIMITED):
             return (
                 ContractStatus.FAILED,
-                [],
                 chunks_fetched,
                 probe.message or f"1D probe {probe.status.value} (code={probe.raw_code})",
             )
@@ -714,7 +759,6 @@ async def fetch_single_contract(
             if idx == 0:
                 return (
                     ContractStatus.NO_DATA,
-                    [],
                     chunks_fetched,
                     probe.message or chunk_msg or "NO_DATA after 1D probe",
                 )
@@ -724,14 +768,14 @@ async def fetch_single_contract(
         del probe
         if not daily_dates:
             if idx == 0:
-                return ContractStatus.NO_DATA, [], chunks_fetched, "NO_DATA (empty daily bars)"
+                return ContractStatus.NO_DATA, chunks_fetched, "NO_DATA (empty daily bars)"
             break
 
         span_start = max(floor_date, min(daily_dates))
         span_end = min(probe_end, max(daily_dates))
         if span_start > span_end:
             if idx == 0:
-                return ContractStatus.NO_DATA, [], chunks_fetched, "NO_DATA outside probed window"
+                return ContractStatus.NO_DATA, chunks_fetched, "NO_DATA outside probed window"
             break
 
         fail_status, extra_fetched, fail_err = await _fetch_1m_span(
@@ -741,13 +785,13 @@ async def fetch_single_contract(
             span_end,
             chunk_days=chunk_days,
             include_greeks=include_greeks,
-            dedup_rows=dedup_rows,
+            sink=sink,
             queried_windows=queried_windows,
             stop_event=stop_event,
         )
         chunks_fetched += extra_fetched
         if fail_status is not None:
-            return fail_status, [], chunks_fetched, fail_err
+            return fail_status, chunks_fetched, fail_err
 
         # If activity continued all the way to the oldest edge of a 365d probe and
         # floor_date lies even further back, allow subsequent chunks strictly before probe_start.
@@ -759,12 +803,79 @@ async def fetch_single_contract(
             continue
         break
 
-    if not dedup_rows:
-        return ContractStatus.NO_DATA, [], chunks_fetched, "NO_DATA (zero candles across contract span)"
+    if not sink.has_data:
+        return ContractStatus.NO_DATA, chunks_fetched, "NO_DATA (zero candles across contract span)"
 
-    sorted_rows = [dedup_rows[ts] for ts in sorted(dedup_rows.keys())]
-    dedup_rows.clear()
-    return ContractStatus.DONE, sorted_rows, chunks_fetched, None
+    return ContractStatus.DONE, chunks_fetched, None
+
+
+async def fetch_single_contract(
+    client: FyersDataClient,
+    contract: ContractRecord,
+    underlying: UnderlyingRecord,
+    expiry_date: date,
+    floor_date: date,
+    config: AppConfig,
+    *,
+    stop_event: Optional[asyncio.Event] = None,
+) -> tuple[ContractStatus, list[tuple[Any, ...]], int, Optional[str]]:
+    """Fetch all 1m candles backward from ``expiry_date`` to ``floor_date`` with 1D gap fallback.
+
+    Returns ``(status, sorted_rows, chunks_fetched, error_message)``.
+    """
+    sink = _InMemoryRowSink()
+    try:
+        status, chunks_fetched, err_msg = await _download_contract_core(
+            client,
+            contract,
+            underlying,
+            expiry_date,
+            floor_date,
+            config,
+            sink=sink,
+            stop_event=stop_event,
+        )
+        if status != ContractStatus.DONE:
+            return status, [], chunks_fetched, err_msg
+        return ContractStatus.DONE, sink.finalize_rows(), chunks_fetched, None
+    finally:
+        sink.cleanup()
+
+
+async def fetch_and_stage_contract(
+    client: FyersDataClient,
+    contract: ContractRecord,
+    underlying: UnderlyingRecord,
+    expiry_date: date,
+    floor_date: date,
+    config: AppConfig,
+    staging_dir: Path,
+    *,
+    stop_event: Optional[asyncio.Event] = None,
+) -> tuple[ContractStatus, int, Optional[int], Optional[int], int, Optional[str]]:
+    """Stream chunks of one contract directly to LZ4 staging shard with bounded memory.
+
+    Returns ``(status, row_count, min_ts, max_ts, chunks_fetched, error_message)``.
+    """
+    acc = ContractStagingAccumulator(staging_dir, contract)
+    try:
+        status, chunks_fetched, err_msg = await _download_contract_core(
+            client,
+            contract,
+            underlying,
+            expiry_date,
+            floor_date,
+            config,
+            sink=acc,
+            stop_event=stop_event,
+        )
+        if status != ContractStatus.DONE:
+            return status, 0, None, None, chunks_fetched, err_msg
+
+        _, row_count, min_ts, max_ts = acc.finalize()
+        return ContractStatus.DONE, row_count, min_ts, max_ts, chunks_fetched, None
+    finally:
+        acc.cleanup()
 
 
 async def process_expiry(
@@ -777,6 +888,10 @@ async def process_expiry(
     *,
     tier_done_expiries: int = 0,
     tier_total_expiries: int = 0,
+    ignore_market_hours: bool = True,
+    max_worker_override: Optional[int] = None,
+    sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
+    on_contract_committed: Optional[Callable[[], None]] = None,
 ) -> ExpiryStatus:
     """Download pending contracts for ``expiry`` and finalize via dedicated 1-worker executor."""
     if expiry.expiry_id is None:
@@ -788,8 +903,10 @@ async def process_expiry(
     expiry_date = date.fromisoformat(expiry.expiry_date)
     floor_date = exchange_floor_date(underlying.exchange)
     limiter = client._limiter
-    if client._stop_event is None:
-        client.bind_runtime(stop_event=stop_event)
+    client.bind_runtime(
+        stop_event=stop_event if client._stop_event is None else None,
+        ignore_market_hours=ignore_market_hours,
+    )
     sdir = expiry_staging_dir(config.staging_dir, expiry_id)
     exp_start_mono = limiter._monotonic()
 
@@ -889,130 +1006,201 @@ async def process_expiry(
                 if underlying.exchange == Exchange.MCX
                 else config.max_concurrency
             )
-            sem = asyncio.Semaphore(max(1, int(eff_concurrency)))
+            if max_worker_override is not None:
+                eff_concurrency = min(eff_concurrency, max(1, int(max_worker_override)))
+            eff_concurrency = max(1, int(eff_concurrency))
+
+            work_iter = iter(pending_contracts)
+            active_workers = 0
+            last_mem_log_mono: Optional[float] = None
+            blackout_stopped = False
+
+            async def _wait_for_memory_headroom() -> None:
+                nonlocal last_mem_log_mono
+                waited = 0.0
+                while not stop_event.is_set() and active_workers >= 1:
+                    working_mib, limit_mib, _ = get_container_memory_breakdown_mb()
+                    if limit_mib is None or limit_mib <= 0.0:
+                        return
+                    soft_cap = _MEM_SOFT_FRACTION * limit_mib
+                    if working_mib < soft_cap:
+                        return
+                    gc.collect()
+                    pa.default_memory_pool().release_unused()
+                    trim_glibc_heap()
+                    working_mib, limit_mib, _ = get_container_memory_breakdown_mb()
+                    if limit_mib is None or working_mib < soft_cap:
+                        return
+                    if waited >= _MEM_BACKPRESSURE_MAX_WAIT_SEC and working_mib < (_MEM_HARD_FRACTION * limit_mib):
+                        return
+                    now_mono = limiter._monotonic()
+                    if last_mem_log_mono is None or (now_mono - last_mem_log_mono) >= 15.0:
+                        last_mem_log_mono = now_mono
+                        logger.warning(
+                            "[MEM_PRESSURE] throttling contract pickup (active=%d mem=%s)",
+                            active_workers,
+                            format_memory_usage(),
+                        )
+                    if sleep_fn is not None:
+                        res = sleep_fn(_MEM_BACKPRESSURE_POLL_SEC)
+                        if inspect.isawaitable(res):
+                            await res
+                    else:
+                        await asyncio.sleep(_MEM_BACKPRESSURE_POLL_SEC)
+                    waited += _MEM_BACKPRESSURE_POLL_SEC
 
             async def _run_one_contract(contract: ContractRecord) -> Optional[ContractStatus]:
                 if contract.contract_id is None:
                     raise ValueError(f"Contract {contract.contract_symbol!r} is missing contract_id")
                 contract_id = int(contract.contract_id)
+                _check_runtime_guards(config, limiter)
 
-                async with sem:
-                    if stop_event.is_set():
-                        return None
-                    _check_runtime_guards(config, limiter)
-
-                    db.update_contract_status(contract_id, ContractStatus.IN_PROGRESS)
-                    committed = False
+                db.update_contract_status(contract_id, ContractStatus.IN_PROGRESS)
+                committed = False
+                try:
                     try:
-                        status, rows, chunks_fetched, err_msg = await fetch_single_contract(
-                            client,
-                            contract,
-                            underlying,
-                            expiry_date,
-                            floor_date,
-                            config,
-                            stop_event=stop_event,
-                        )
-
-                        if status == ContractStatus.PENDING:
-                            del rows
-                            return None
-
-                        if status == ContractStatus.DONE:
-                            try:
-                                _, row_count, min_ts, max_ts = write_contract_staging_shard(
-                                    sdir,
-                                    contract,
-                                    rows,
-                                )
-                            except InvalidCandleDataError as exc:
-                                del rows
-                                bad_msg = f"Invalid candle data: {exc}"
-                                logger.error("Corrupt candles in %s: %s", contract.contract_symbol, exc)
-                                db.update_contract_status(
-                                    contract_id,
-                                    ContractStatus.FAILED,
-                                    row_count=0,
-                                    chunks_fetched=chunks_fetched,
-                                    error=bad_msg,
-                                )
-                                _append_missing_log(
-                                    config.missing_log_path,
-                                    underlying,
-                                    expiry,
-                                    contract,
-                                    ContractStatus.FAILED,
-                                    bad_msg,
-                                    limiter.now_ist(),
-                                )
-                                progress_state["failed"] += 1
-                                eta_estimator.record_completion(limiter._monotonic())
-                                committed = True
-                                return ContractStatus.FAILED
-                            del rows
-
-                            db.update_contract_status(
-                                contract_id,
-                                ContractStatus.DONE,
-                                row_count=row_count,
-                                min_ts=min_ts,
-                                max_ts=max_ts,
-                                chunks_fetched=chunks_fetched,
-                                error=None,
+                        status, row_count, min_ts, max_ts, chunks_fetched, err_msg = (
+                            await fetch_and_stage_contract(
+                                client,
+                                contract,
+                                underlying,
+                                expiry_date,
+                                floor_date,
+                                config,
+                                sdir,
+                                stop_event=stop_event,
                             )
-                            progress_state["done"] += 1
-                            progress_state["rows"] += int(row_count)
-                            eta_estimator.record_completion(limiter._monotonic())
-                            committed = True
-                            return ContractStatus.DONE
-
-                        del rows
+                        )
+                    except InvalidCandleDataError as exc:
+                        bad_msg = f"Invalid candle data: {exc}"
+                        logger.error("Corrupt candles in %s: %s", contract.contract_symbol, exc)
                         db.update_contract_status(
                             contract_id,
-                            status,
+                            ContractStatus.FAILED,
                             row_count=0,
-                            min_ts=None,
-                            max_ts=None,
-                            chunks_fetched=chunks_fetched,
-                            error=err_msg,
+                            chunks_fetched=0,
+                            error=bad_msg,
                         )
                         _append_missing_log(
                             config.missing_log_path,
                             underlying,
                             expiry,
                             contract,
-                            status,
-                            err_msg,
+                            ContractStatus.FAILED,
+                            bad_msg,
                             limiter.now_ist(),
                         )
-                        if status == ContractStatus.NO_DATA:
-                            progress_state["no_data"] += 1
-                        elif status == ContractStatus.INVALID_PARAM:
-                            progress_state["invalid"] += 1
-                        elif status == ContractStatus.FAILED:
-                            progress_state["failed"] += 1
+                        progress_state["failed"] += 1
                         eta_estimator.record_completion(limiter._monotonic())
                         committed = True
-                        return status
-                    finally:
-                        if not committed:
-                            # Reset interrupted IN_PROGRESS contract cleanly back to PENDING.
-                            db.update_contract_status(
-                                contract_id,
-                                ContractStatus.PENDING,
-                                error="Interrupted prior to contract completion",
-                            )
+                        return ContractStatus.FAILED
 
-            tasks = [asyncio.create_task(_run_one_contract(c)) for c in pending_contracts]
+                    if status == ContractStatus.PENDING:
+                        return None
+
+                    if status == ContractStatus.DONE:
+                        db.update_contract_status(
+                            contract_id,
+                            ContractStatus.DONE,
+                            row_count=row_count,
+                            min_ts=min_ts,
+                            max_ts=max_ts,
+                            chunks_fetched=chunks_fetched,
+                            error=None,
+                        )
+                        progress_state["done"] += 1
+                        progress_state["rows"] += int(row_count)
+                        eta_estimator.record_completion(limiter._monotonic())
+                        committed = True
+                        if on_contract_committed is not None:
+                            on_contract_committed()
+                        return ContractStatus.DONE
+
+                    db.update_contract_status(
+                        contract_id,
+                        status,
+                        row_count=0,
+                        min_ts=None,
+                        max_ts=None,
+                        chunks_fetched=chunks_fetched,
+                        error=err_msg,
+                    )
+                    _append_missing_log(
+                        config.missing_log_path,
+                        underlying,
+                        expiry,
+                        contract,
+                        status,
+                        err_msg,
+                        limiter.now_ist(),
+                    )
+                    if status == ContractStatus.NO_DATA:
+                        progress_state["no_data"] += 1
+                    elif status == ContractStatus.INVALID_PARAM:
+                        progress_state["invalid"] += 1
+                    elif status == ContractStatus.FAILED:
+                        progress_state["failed"] += 1
+                    eta_estimator.record_completion(limiter._monotonic())
+                    committed = True
+                    if on_contract_committed is not None:
+                        on_contract_committed()
+                    return status
+                finally:
+                    if not committed:
+                        # Reset interrupted IN_PROGRESS contract cleanly back to PENDING.
+                        db.update_contract_status(
+                            contract_id,
+                            ContractStatus.PENDING,
+                            error="Interrupted prior to contract completion",
+                        )
+
+            async def _worker_loop() -> None:
+                nonlocal active_workers, blackout_stopped
+                while not stop_event.is_set() and not blackout_stopped:
+                    if not ignore_market_hours and limiter.is_market_blackout_now():
+                        blackout_stopped = True
+                        return
+                    await _wait_for_memory_headroom()
+                    if stop_event.is_set() or blackout_stopped:
+                        return
+                    if not ignore_market_hours and limiter.is_market_blackout_now():
+                        blackout_stopped = True
+                        return
+                    contract = next(work_iter, None)
+                    if contract is None:
+                        return
+                    active_workers += 1
+                    try:
+                        await _run_one_contract(contract)
+                    except UpstreamWindowYieldError:
+                        if not ignore_market_hours and limiter.is_market_blackout_now():
+                            blackout_stopped = True
+                            return
+                        raise
+                    finally:
+                        active_workers -= 1
+
+            worker_tasks = [
+                asyncio.create_task(_worker_loop())
+                for _ in range(min(eff_concurrency, len(pending_contracts)))
+            ]
             try:
-                await asyncio.gather(*tasks)
+                await asyncio.gather(*worker_tasks)
             except BaseException:
-                for task in tasks:
+                for task in worker_tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
                 db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
                 raise
+
+            if blackout_stopped:
+                logger.info(
+                    "Market-hours blackout started mid-expiry (%s:%s:%s); pausing cleanly with DONE shards saved.",
+                    underlying.exchange.value,
+                    underlying.root_name,
+                    expiry.expiry_date,
+                )
 
         remaining = db.get_contracts_for_expiry(
             expiry_id,
@@ -1132,9 +1320,9 @@ async def _idle_until_pause_cleared(
     auth: Optional[Any] = None,
 ) -> None:
     log_interval = (
-        int(config.progress_log_interval_sec)
+        int(config.idle_log_interval_sec)
         if config is not None
-        else int(limiter._config.progress_log_interval_sec)
+        else int(limiter._config.idle_log_interval_sec)
     )
     last_log_mono: Optional[float] = None
     while not stop_event.is_set():
@@ -1143,16 +1331,20 @@ async def _idle_until_pause_cleared(
             if auth is not None and hasattr(auth, "clear_fatal_error"):
                 auth.clear_fatal_error()
             if config is None:
+                if last_log_mono is not None:
+                    logger.info("[PAUSED] exited reason=pause_cleared mem=%s", format_memory_usage())
                 return
             try:
                 _check_runtime_guards(config, limiter, check_disk=True)
+                if last_log_mono is not None:
+                    logger.info("[PAUSED] exited reason=pause_cleared mem=%s", format_memory_usage())
                 return
             except DiskSpaceLowError as exc:
                 pause_reason = str(exc)
 
         now_mono = limiter._monotonic()
-        if log_interval > 0 and (
-            last_log_mono is None or (now_mono - last_log_mono) >= float(log_interval)
+        if last_log_mono is None or (
+            log_interval > 0 and (now_mono - last_log_mono) >= float(log_interval)
         ):
             last_log_mono = now_mono
             logger.warning(
@@ -1219,6 +1411,8 @@ async def run_download_loop(
     *,
     idle_on_guards: bool = False,
     sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
+    max_worker_override: Optional[int] = None,
+    on_contract_committed: Optional[Callable[[], None]] = None,
 ) -> dict[str, int]:
     """Execute prioritized pending expiry downloads with disk/PAUSE/blackout/quota protection."""
     if max_expiries is not None and max_expiries < 0:
@@ -1262,6 +1456,8 @@ async def run_download_loop(
     last_backup_ist_date: Optional[str] = None
     self_heal_attempts: dict[int, int] = {}
     expiries_completed = 0
+    pause_poll_sec = _LIVE_PAUSE_POLL_INTERVAL_SEC if sleep_fn is None else _PAUSE_POLL_INTERVAL_SEC
+    idle_log_interval = int(config.idle_log_interval_sec)
 
     try:
         for tier_val in target_tiers:
@@ -1301,12 +1497,15 @@ async def run_download_loop(
                         await _sleep_with_heartbeat(
                             wait_sec,
                             effective_stop,
-                            heartbeat_interval_sec=config.progress_log_interval_sec,
+                            heartbeat_interval_sec=idle_log_interval,
                             heartbeat_fn=lambda rem: (
                                 f"[BLACKOUT] resume={resume_str} remaining={rem:.0f}s "
                                 f"maintenance={maint_status} mem={format_memory_usage()}"
                             ),
-                            poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+                            exit_log_fn=lambda: (
+                                f"[BLACKOUT] exited resume={resume_str} mem={format_memory_usage()}"
+                            ),
+                            poll_interval=pause_poll_sec,
                             sleep_fn=sleep_fn,
                             log_immediately=True,
                         )
@@ -1341,6 +1540,8 @@ async def run_download_loop(
                                 client._auth.mark_proactive_refresh_done(today_str)
                                 continue
 
+                    await client.ensure_fresh_token_if_stale()
+
                     pending = db.get_next_pending_expiries(tier=tier_val, limit=1)
                     if not pending:
                         break
@@ -1365,6 +1566,10 @@ async def run_download_loop(
                         effective_stop,
                         tier_done_expiries=tier_done_exp,
                         tier_total_expiries=tier_total_exp,
+                        ignore_market_hours=ignore_market_hours,
+                        max_worker_override=max_worker_override,
+                        sleep_fn=sleep_fn,
+                        on_contract_committed=on_contract_committed,
                     )
 
                     if outcome == ExpiryStatus.PENDING:
@@ -1397,7 +1602,7 @@ async def run_download_loop(
                     limiter.flush_daily_counter()
                     if isinstance(win_exc, UpstreamShutdownError) or effective_stop.is_set():
                         return stats
-                    logger.info("[UPSTREAM_WAIT] Yielding cleanly to active IST window: %s", win_exc)
+                    logger.info("Yielding wait gate cleanly to active IST window: %s", win_exc)
                     continue
 
                 except AuthFatalError as exc:
@@ -1410,7 +1615,7 @@ async def run_download_loop(
                     await _idle_until_pause_cleared(
                         limiter,
                         effective_stop,
-                        poll_interval=_FATAL_IDLE_INTERVAL_SEC,
+                        poll_interval=pause_poll_sec,
                         sleep_fn=sleep_fn,
                         config=config,
                         auth=client._auth,
@@ -1423,7 +1628,7 @@ async def run_download_loop(
                     await _idle_until_pause_cleared(
                         limiter,
                         effective_stop,
-                        poll_interval=_FATAL_IDLE_INTERVAL_SEC,
+                        poll_interval=pause_poll_sec,
                         sleep_fn=sleep_fn,
                         config=config,
                         auth=client._auth,
@@ -1436,7 +1641,7 @@ async def run_download_loop(
                     await _idle_until_pause_cleared(
                         limiter,
                         effective_stop,
-                        poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+                        poll_interval=pause_poll_sec,
                         sleep_fn=sleep_fn,
                         config=config,
                         auth=client._auth,
@@ -1448,11 +1653,20 @@ async def run_download_loop(
                         raise
                     sleep_sec = _seconds_until_ist_midnight(limiter.now_ist())
                     logger.warning("%s; sleeping %.0fs until IST midnight rollover + canary.", exc, sleep_sec)
-                    await _sleep_interruptible(
+                    await _sleep_with_heartbeat(
                         sleep_sec,
                         effective_stop,
-                        poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+                        heartbeat_interval_sec=idle_log_interval,
+                        heartbeat_fn=lambda rem: (
+                            f"[IDLE] reason=DAILY_QUOTA_EXHAUSTED next_check=midnight_canary "
+                            f"remaining={rem:.0f}s mem={format_memory_usage()}"
+                        ),
+                        exit_log_fn=lambda: (
+                            f"[IDLE] exited reason=DAILY_QUOTA_EXHAUSTED mem={format_memory_usage()}"
+                        ),
+                        poll_interval=pause_poll_sec,
                         sleep_fn=sleep_fn,
+                        log_immediately=True,
                     )
                     if effective_stop.is_set():
                         return stats
@@ -1460,11 +1674,16 @@ async def run_download_loop(
                         ok = await canary_wakeup_probe(client)
                         if ok:
                             break
-                        await _sleep_interruptible(
+                        await _sleep_with_heartbeat(
                             _CANARY_429_SLEEP_SEC,
                             effective_stop,
-                            poll_interval=_PAUSE_POLL_INTERVAL_SEC,
+                            heartbeat_interval_sec=int(config.progress_log_interval_sec),
+                            heartbeat_fn=lambda rem: (
+                                f"[COOLDOWN] remaining={rem:.0f}s reason=CANARY_429_BACKOFF mem={format_memory_usage()}"
+                            ),
+                            poll_interval=pause_poll_sec,
                             sleep_fn=sleep_fn,
+                            log_immediately=True,
                         )
     finally:
         limiter.flush_daily_counter()

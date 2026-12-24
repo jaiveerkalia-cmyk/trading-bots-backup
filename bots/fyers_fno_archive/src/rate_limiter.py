@@ -280,7 +280,7 @@ class ThreeTierRateLimiter:
         return max(0.0, (target - dt).total_seconds())
 
     def is_auth_window_now(self, now_ist: Optional[datetime] = None) -> bool:
-        """Return True during daily proactive auth refresh window (06:28-06:33 IST)."""
+        """Return True during daily proactive auth refresh window (default 06:32-06:37 IST)."""
         dt = _to_ist(now_ist) if now_ist is not None else self.now_ist()
         return _time_in_window(
             dt.time(),
@@ -376,6 +376,36 @@ class ThreeTierRateLimiter:
             f"Rate-limit 3-strike guard triggered: {self._daily_rate_limit_hits} "
             f"429 hit(s) on {self._current_ist_date} (halting before FYERS >3 daily block)"
         )
+
+    def record_rate_limit_strike_once(self, *, reason: str = "Rate limit hit") -> int:
+        """Persist exactly 1 daily rate-limit strike (no 65s sleep); trip PAUSE if hits >= max."""
+        strike_reason: Optional[str] = None
+        already_paused_reason: Optional[str] = None
+        with self._lock:
+            self._rollover_if_needed_locked()
+            existing_pause = self.pause_file_reason()
+            if existing_pause is not None or self._daily_rate_limit_hits >= self._max_daily_rate_limit_hits:
+                already_paused_reason = existing_pause or self._three_strike_reason_locked()
+            else:
+                self._flush_daily_counter_locked()
+                self._db.increment_daily_requests(
+                    self._current_ist_date,
+                    delta=0,
+                    rate_limit_hit=True,
+                )
+                _, updated_hits = self._db.get_daily_metrics(self._current_ist_date)
+                self._daily_rate_limit_hits = updated_hits
+                if self._daily_rate_limit_hits >= self._max_daily_rate_limit_hits:
+                    strike_reason = self._three_strike_reason_locked()
+                    self.write_pause_file(strike_reason)
+                hits = self._daily_rate_limit_hits
+
+        if already_paused_reason is not None:
+            raise PipelinePausedError(f"Pipeline paused: {already_paused_reason}")
+        if strike_reason is not None:
+            logger.critical("RATE-LIMIT GUARD (%s): %s", reason, strike_reason)
+            raise PipelinePausedError(f"Pipeline paused: {strike_reason}")
+        return hits
 
     async def trigger_cooldown(self, seconds: Optional[float] = None) -> None:
         """Trigger global 429 cooldown across workers, coalescing concurrent hits per wave."""

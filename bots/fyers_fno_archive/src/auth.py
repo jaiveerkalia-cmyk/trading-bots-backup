@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -35,9 +36,57 @@ URL_VALIDATE_AUTHCODE = "https://api-t1.fyers.in/api/v3/validate-authcode"
 
 TOTP_ROLLOVER_THRESHOLD_SEC = 27
 TOTP_ROLLOVER_SLEEP_SEC = 4.0
+TOKEN_DAILY_RESET_HOUR_IST = 6
+TOKEN_DAILY_RESET_MINUTE_IST = 30
+TOKEN_EXP_LEEWAY_SEC = 300.0
 
 _BEARER_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
 _AUTH_CODE_RE = re.compile(r"(auth_code=)[^&\s\"']+", re.IGNORECASE)
+
+
+def _parse_iso_epoch_utc(raw: Any) -> Optional[float]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    val = dt.timestamp()
+    return val if math.isfinite(val) else None
+
+
+def _decode_jwt_timestamps(token: str) -> tuple[Optional[float], Optional[float]]:
+    """Best-effort extract numeric ``(iat, exp)`` epochs from a 3-segment JWT."""
+    if not isinstance(token, str):
+        return None, None
+    parts = token.strip().split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None, None
+    try:
+        segment = parts[1].strip()
+        padded = segment + ("=" * ((-len(segment)) % 4))
+        raw_json = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        claims = json.loads(raw_json)
+    except Exception:
+        return None, None
+    if not isinstance(claims, dict):
+        return None, None
+
+    def _finite_float(val: Any) -> Optional[float]:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+
+    return _finite_float(claims.get("iat")), _finite_float(claims.get("exp"))
 
 
 class AuthFatalError(RuntimeError):
@@ -136,6 +185,7 @@ class AuthManager:
         self._lock = asyncio.Lock()
         self._access_token: Optional[str] = None
         self._token_ist_date: Optional[str] = None
+        self._token_issued_at_utc: Optional[float] = None
         self._token_generation: int = 0
         self._fatal_error: Optional[AuthFatalError] = None
         self._cache_mtime_ns: Optional[int] = None
@@ -172,11 +222,43 @@ class AuthManager:
             self._access_token or "",
         ]
 
+    def _has_stale_cached_token_locked(
+        self,
+        *,
+        exp_leeway_sec: float = TOKEN_EXP_LEEWAY_SEC,
+    ) -> tuple[bool, Optional[str]]:
+        if not self._access_token:
+            return False, None
+        now_ts = self._now()
+        now_ist = datetime.fromtimestamp(now_ts, tz=_IST_TZ)
+        today_str = now_ist.date().isoformat()
+        jwt_iat, jwt_exp = _decode_jwt_timestamps(self._access_token)
+        if jwt_exp is not None and jwt_exp <= (now_ts + float(exp_leeway_sec)):
+            return True, "jwt_exp_expired_or_within_5m"
+        cutoff_0630 = datetime(
+            now_ist.year,
+            now_ist.month,
+            now_ist.day,
+            TOKEN_DAILY_RESET_HOUR_IST,
+            TOKEN_DAILY_RESET_MINUTE_IST,
+            0,
+            tzinfo=_IST_TZ,
+        ).timestamp()
+        issued_ts = self._token_issued_at_utc if self._token_issued_at_utc is not None else jwt_iat
+        if now_ts >= cutoff_0630:
+            if self._token_ist_date != today_str:
+                return True, f"previous_ist_date:{self._token_ist_date}"
+            if issued_ts is not None and issued_ts < cutoff_0630:
+                return True, "issued_before_0630_ist"
+        return False, None
+
     def _is_token_valid_for_today(self) -> bool:
-        return (
-            bool(self._access_token)
-            and self._token_ist_date == self._current_ist_date()
-        )
+        return bool(self._access_token) and not self._has_stale_cached_token_locked()[0]
+
+    def is_token_stale(self, *, exp_leeway_sec: float = TOKEN_EXP_LEEWAY_SEC) -> tuple[bool, Optional[str]]:
+        """Return ``(is_stale, reason)`` if a loaded token crossed 06:30 IST, IST date, or JWT exp."""
+        self._maybe_reload_external_cache()
+        return self._has_stale_cached_token_locked(exp_leeway_sec=exp_leeway_sec)
 
     @property
     def current_access_token(self) -> Optional[str]:
@@ -195,7 +277,7 @@ class AuthManager:
         self._fatal_error = None
 
     def mark_proactive_refresh_done(self, ist_date: str) -> None:
-        """Record proactive 06:28-06:33 IST refresh date in memory and token cache."""
+        """Record proactive 06:32-06:37 IST refresh date in memory and token cache."""
         clean_date = str(ist_date).strip()
         if not clean_date:
             return
@@ -236,9 +318,16 @@ class AuthManager:
         if not isinstance(token, str) or not token.strip():
             return
         self._cache_mtime_ns = mtime_ns
-        if ist_date == self._current_ist_date() and token.strip() != self._access_token:
-            self._access_token = token.strip()
+        clean_token = token.strip()
+        updated_ts = _parse_iso_epoch_utc(payload.get("updated_at_utc"))
+        jwt_iat, _ = _decode_jwt_timestamps(clean_token)
+        resolved_issued = updated_ts if updated_ts is not None else jwt_iat
+        if ist_date == self._current_ist_date() and (
+            clean_token != self._access_token or resolved_issued != self._token_issued_at_utc
+        ):
+            self._access_token = clean_token
             self._token_ist_date = ist_date
+            self._token_issued_at_utc = resolved_issued
             self._token_generation += 1
             self._fatal_error = None
             raw_proactive = payload.get("proactive_refresh_ist_date")
@@ -275,8 +364,12 @@ class AuthManager:
             logger.info("Cached FYERS token is from a previous IST date; fresh login required.")
             return
 
-        self._access_token = token.strip()
+        clean_token = token.strip()
+        updated_ts = _parse_iso_epoch_utc(payload.get("updated_at_utc"))
+        jwt_iat, _ = _decode_jwt_timestamps(clean_token)
+        self._access_token = clean_token
         self._token_ist_date = ist_date
+        self._token_issued_at_utc = updated_ts if updated_ts is not None else jwt_iat
         self._token_generation += 1
         logger.info("Loaded cached FYERS daily access token for IST date %s.", ist_date)
 
@@ -297,7 +390,7 @@ class AuthManager:
         payload: dict[str, Any] = {
             "access_token": access_token,
             "ist_date": ist_date,
-            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "updated_at_utc": datetime.fromtimestamp(self._now(), tz=timezone.utc).isoformat(),
             "source": source,
         }
         if effective_proactive:
@@ -343,6 +436,7 @@ class AuthManager:
         self._persist_token_cache(token, ist_date, source="manual")
         self._access_token = token
         self._token_ist_date = ist_date
+        self._token_issued_at_utc = self._now()
         self._token_generation += 1
         self._fatal_error = None
         logger.info("Manual FYERS access token stored for IST date %s.", ist_date)
@@ -561,7 +655,35 @@ class AuthManager:
             self._persist_token_cache(access_token, ist_date, source="totp")
             self._access_token = access_token
             self._token_ist_date = ist_date
+            self._token_issued_at_utc = self._now()
             self._token_generation += 1
             self._fatal_error = None
             logger.info("FYERS daily access token refreshed and persisted for IST date %s.", ist_date)
             return access_token
+
+    async def ensure_fresh_token_if_stale(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        exp_leeway_sec: float = TOKEN_EXP_LEEWAY_SEC,
+    ) -> Optional[str]:
+        """Run 1 single-flight refresh if a loaded token crossed 06:30 IST, IST date, or JWT exp."""
+        async with self._lock:
+            self._maybe_reload_external_cache()
+            if self._fatal_error is not None:
+                logger.error(
+                    "FYERS authentication already halted in current failure window (zero duplicate logins): %s",
+                    self._fatal_error,
+                )
+                raise self._fatal_error
+
+            stale, reason = self._has_stale_cached_token_locked(exp_leeway_sec=exp_leeway_sec)
+            if not stale:
+                return self._access_token
+            stale_token = self._access_token
+
+        logger.info(
+            "[AUTH] Cached FYERS token is stale (%s); running single-flight TOTP refresh before releasing workers.",
+            reason,
+        )
+        return await self.refresh_access_token(client, failed_token=stale_token)

@@ -22,6 +22,7 @@ from src.downloader import (
     RollingContractEtaEstimator,
     _order_contracts_interleaved,
     canary_wakeup_probe,
+    fetch_and_stage_contract,
     fetch_single_contract,
     format_eta_duration,
     generate_backward_chunks,
@@ -86,6 +87,7 @@ def _make_config(
     max_concurrency: int = 10,
     mcx_max_concurrency: int = 6,
     mcx_chunk_days: int = 45,
+    nse_bse_chunk_days: int = 45,
     min_free_disk_gb: float = 15.0,
     rate_limit_per_day: int = 100_000,
     market_pause_enabled: bool = False,
@@ -103,6 +105,7 @@ def _make_config(
         max_concurrency=max_concurrency,
         mcx_max_concurrency=mcx_max_concurrency,
         mcx_chunk_days=mcx_chunk_days,
+        nse_bse_chunk_days=nse_bse_chunk_days,
         rate_limit_per_sec=8,
         rate_limit_per_min=460,
         rate_limit_per_day=rate_limit_per_day,
@@ -130,6 +133,7 @@ def _make_runtime(
     max_concurrency: int = 10,
     mcx_max_concurrency: int = 6,
     mcx_chunk_days: int = 45,
+    nse_bse_chunk_days: int = 45,
     rate_limit_per_day: int = 100_000,
     market_pause_enabled: bool = False,
     disk_usage_fn: Any = _fake_disk_ok,
@@ -141,6 +145,7 @@ def _make_runtime(
         max_concurrency=max_concurrency,
         mcx_max_concurrency=mcx_max_concurrency,
         mcx_chunk_days=mcx_chunk_days,
+        nse_bse_chunk_days=nse_bse_chunk_days,
         rate_limit_per_day=rate_limit_per_day,
         market_pause_enabled=market_pause_enabled,
     )
@@ -248,7 +253,7 @@ async def test_full_expiry_download_and_single_thread_executor_finalization(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config, db, _, _, _, client = _make_runtime(tmp_path)
+    config, db, _, _, _, client = _make_runtime(tmp_path, nse_bse_chunk_days=99)
     try:
         underlying = UnderlyingRecord(
             exchange=Exchange.NSE,
@@ -474,7 +479,7 @@ async def test_mcx_chunk_days_concurrency_cap_and_no_greeks(tmp_path: Path) -> N
 
 @pytest.mark.asyncio
 async def test_illiquid_strike_1d_gap_fallback_and_unlisted_cutoff(tmp_path: Path) -> None:
-    config, db, _, _, _, client = _make_runtime(tmp_path)
+    config, db, _, _, _, client = _make_runtime(tmp_path, nse_bse_chunk_days=99)
     try:
         underlying = UnderlyingRecord(
             exchange=Exchange.NSE,
@@ -761,7 +766,7 @@ async def test_no_data_invalid_param_and_failed_do_not_block_siblings(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_missing_staging_shard_partial_reset_and_self_heal(tmp_path: Path) -> None:
-    config, db, _, _, _, client = _make_runtime(tmp_path)
+    config, db, _, _, _, client = _make_runtime(tmp_path, nse_bse_chunk_days=99)
     try:
         underlying = UnderlyingRecord(
             exchange=Exchange.NSE,
@@ -1305,7 +1310,7 @@ async def test_progress_heartbeat_human_readable_contract_format(
 
 @pytest.mark.asyncio
 async def test_adaptive_date_chunk_splitting_and_lossless_merge(tmp_path: Path) -> None:
-    config, db, _, _, _, client = _make_runtime(tmp_path, max_retries=5)
+    config, db, _, _, _, client = _make_runtime(tmp_path, nse_bse_chunk_days=99, max_retries=5)
     try:
         underlying = UnderlyingRecord(
             exchange=Exchange.NSE,
@@ -1505,3 +1510,314 @@ async def test_upstream_window_yield_resets_contract_to_pending_without_failed(
     finally:
         await client.aclose()
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_nse_45d_default_streaming_and_part_cleanup(tmp_path: Path) -> None:
+    cfg, db, _, _, _, client = _make_runtime(tmp_path)
+    try:
+        assert cfg.nse_bse_chunk_days == 45
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        c = ContractRecord(
+            expiry_id=1,
+            contract_symbol="NSE:NIFTY25DEC22000PE",
+            instrument_type=InstrumentType.OPT,
+            right=OptionRight.PE,
+            strike=22000.0,
+            supports_greeks=True,
+        )
+        sdir = expiry_staging_dir(cfg.staging_dir, 1)
+        exp_dt = date(2025, 12, 30)
+        floor_dt = date(2025, 10, 1)
+        requested_spans: list[int] = []
+
+        with respx.mock(assert_all_called=False) as mock:
+            def _handle_45d(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                if qs.get("resolution") == "1D":
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+                requested_spans.append((r_to - r_from).days + 1)
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                        "candles": [
+                            [_ist_epoch(r_from.year, r_from.month, r_from.day, 9, 15), 100.0, 101.0, 99.0, 100.5, 10, 200],
+                            [_ist_epoch(r_to.year, r_to.month, r_to.day, 15, 29), 102.0, 103.0, 101.0, 102.5, 20, 300],
+                        ],
+                    },
+                )
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handle_45d)
+            async with client:
+                st, rc, mn, mx, calls_used, err = await fetch_and_stage_contract(
+                    client, c, u, exp_dt, floor_dt, cfg, sdir
+                )
+        assert st == ContractStatus.DONE and err is None
+        assert requested_spans[0] == 45  # 45-day NSE chunk default
+        assert calls_used == 3
+        assert rc == 6
+        assert mn is not None and mx is not None
+        assert shard_path_for_contract(sdir, c).is_file()
+        assert not list(sdir.glob("*.tmp"))
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_backpressure_throttles_concurrency_without_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg, db, clock, _, _, client = _make_runtime(tmp_path, max_concurrency=4)
+    try:
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=u,
+            expiry_date="2026-11-23",
+            contracts=[
+                (f"NSE:NIFTY26NOV{25000 + i * 100}CE", InstrumentType.OPT, OptionRight.CE, float(25000 + i * 100), True)
+                for i in range(4)
+            ],
+        )
+        in_flight = 0
+        max_observed_concurrent = 0
+        assert exp.expiry_id is not None
+
+        def _fake_mem() -> tuple[float, float, float]:
+            # Simulate elevated 215/300 MiB pressure while >=1 worker has a contract IN_PROGRESS
+            if db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.IN_PROGRESS]):
+                return 215.0, 300.0, 20.0
+            return 85.0, 300.0, 20.0
+
+        monkeypatch.setattr(downloader_mod, "get_container_memory_breakdown_mb", _fake_mem)
+        monkeypatch.setattr(downloader_mod, "trim_glibc_heap", lambda: True)
+
+        ts = _ist_epoch(2026, 11, 23, 15, 0)
+        with respx.mock(assert_all_called=False) as mock:
+            async def _handler(request: httpx.Request) -> httpx.Response:
+                nonlocal in_flight, max_observed_concurrent
+                in_flight += 1
+                max_observed_concurrent = max(max_observed_concurrent, in_flight)
+                await asyncio.sleep(0)
+                in_flight -= 1
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                r_to = date.fromisoformat(qs["range_to"])
+                if qs.get("resolution") == "1" and r_to == date(2026, 11, 23):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[ts, 10.0, 11.0, 9.0, 10.5, 50, 100]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler)
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                async with client:
+                    status = await process_expiry(
+                        client, db, cfg, u, exp, asyncio.Event(), sleep_fn=clock.sleep
+                    )
+
+        assert status == ExpiryStatus.FINALIZED
+        assert max_observed_concurrent <= 1  # backpressure serialized pickup without deadlock
+        assert any("[MEM_PRESSURE]" in r.message for r in caplog.records)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_mid_expiry_blackout_pauses_preserving_done_shards(tmp_path: Path) -> None:
+    start_dt = datetime(2026, 12, 23, 8, 45, 0, tzinfo=_IST)
+    cfg, db, clock, _, _, client = _make_runtime(
+        tmp_path, start_ist=start_dt, max_concurrency=1, market_pause_enabled=True
+    )
+    try:
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=u,
+            expiry_date="2026-12-22",
+            contracts=[
+                (f"NSE:NIFTY26D22{25000 + i * 100}CE", InstrumentType.OPT, OptionRight.CE, float(25000 + i * 100), True)
+                for i in range(4)
+            ],
+        )
+        assert exp.expiry_id is not None
+        ts = _ist_epoch(2026, 12, 22, 15, 0)
+        done_first = 0
+        with respx.mock(assert_all_called=False) as mock:
+            def _handler(request: httpx.Request) -> httpx.Response:
+                nonlocal done_first
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                r_to = date.fromisoformat(qs["range_to"])
+                if qs.get("resolution") == "1" and r_to == date(2026, 12, 22):
+                    done_first += 1
+                    if done_first >= 2:
+                        # Advance wall clock past 08:50 IST mid-way through Contract #2!
+                        clock._now_ts = datetime(2026, 12, 23, 8, 50, 2, tzinfo=_IST).timestamp()
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[ts, 50.0, 51.0, 49.0, 50.5, 25, 100]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler)
+            async with client:
+                status = await process_expiry(
+                    client, db, cfg, u, exp, asyncio.Event(), ignore_market_hours=False, sleep_fn=clock.sleep
+                )
+
+        assert status == ExpiryStatus.PENDING
+        assert done_first == 2
+        assert len(db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.DONE])) == 1
+        assert len(db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.PENDING])) == 3
+        assert len(db.get_contracts_for_expiry(exp.expiry_id, [ContractStatus.FAILED])) == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_downloader_plan_wait_recovers_and_exhaustion_leaves_zero_failed(tmp_path: Path) -> None:
+    from src.http_client import PRIME_PROBE_DATE, PRIME_PROBE_SYMBOL
+
+    # Case A: Concurrent workers hit Standard plan fallback -> recover cleanly -> FINALIZED with 0 FAILED
+    cfg, db, clock, _, lim, _ = _make_runtime(
+        tmp_path / "dl_rec",
+        start_ist=datetime(2026, 12, 24, 2, 41, 0, tzinfo=_IST),
+        max_concurrency=4,
+    )
+    try:
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=u,
+            expiry_date="2026-12-22",
+            contracts=[
+                (f"NSE:NIFTY26D22{25000 + i * 100}CE", InstrumentType.OPT, OptionRight.CE, float(25000 + i * 100), True)
+                for i in range(4)
+            ],
+        )
+        assert exp.expiry_id is not None
+        ts = _ist_epoch(2026, 12, 22, 14, 0)
+        client = FyersDataClient(
+            cfg,
+            AuthManager(cfg, cfg.token_cache_path, now_fn=clock.wall_time, sleep_fn=clock.sleep),
+            lim,
+            sleep_fn=clock.sleep,
+            ignore_market_hours=True,
+            plan_backoff_tiers_sec=(600.0, 1200.0),
+        )
+        client._auth.set_manual_token("TOK_REC")
+
+        saw_probe = 0
+        prime_restored = False
+        with respx.mock(assert_all_called=False) as mock:
+            def _dl_handler(req: httpx.Request) -> httpx.Response:
+                nonlocal saw_probe, prime_restored
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(req.url)).query).items()}
+                if qs.get("symbol") == PRIME_PROBE_SYMBOL:
+                    saw_probe += 1
+                    assert qs["range_from"] == PRIME_PROBE_DATE
+                    prime_restored = True
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+                            "candles": [[1703735100, 21700.0, 21710.0, 21695.0, 21705.0, 500]],
+                        },
+                    )
+                if not prime_restored:
+                    return httpx.Response(
+                        400,
+                        json={"s": "error", "code": -360, "message": "Standard plan limit of 50 requests/minute."},
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi", "iv", "delta", "gamma", "theta", "vega"],
+                        "candles": [[ts, 50.0, 51.0, 49.0, 50.5, 25, 100, 15.0, 0.4, 0.01, -2.0, 5.0]],
+                    },
+                )
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_dl_handler)
+            async with client:
+                stats = await run_download_loop(
+                    client, db, cfg, tiers=[1], ignore_market_hours=True, sleep_fn=clock.sleep
+                )
+
+        assert stats["expiries_finalized"] == 1
+        assert stats["contracts_done"] == 4
+        assert stats["contracts_failed"] == 0
+        assert saw_probe == 1
+        assert lim.daily_rate_limit_hits == 1
+    finally:
+        db.close()
+
+    # Case B: Exhaustion leaves interrupted contracts cleanly PENDING (never FAILED) and enters [PAUSED]
+    cfg2, db2, clock2, auth2, lim2, _ = _make_runtime(
+        tmp_path / "dl_ex",
+        start_ist=datetime(2026, 12, 24, 18, 0, 0, tzinfo=_IST),
+        max_concurrency=2,
+    )
+    try:
+        u2 = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp2 = _seed_expiry_with_contracts(
+            db2,
+            underlying=u2,
+            expiry_date="2026-12-22",
+            contracts=[
+                ("NSE:NIFTY26D2225000CE", InstrumentType.OPT, OptionRight.CE, 25000.0, True),
+                ("NSE:NIFTY26D2225100CE", InstrumentType.OPT, OptionRight.CE, 25100.0, True),
+            ],
+        )
+        assert exp2.expiry_id is not None
+        client2 = FyersDataClient(
+            cfg2, auth2, lim2, sleep_fn=clock2.sleep, ignore_market_hours=True
+        )
+        stop_ev = asyncio.Event()
+
+        async def _stop_on_pause_sleep(sec: float) -> None:
+            await clock2.sleep(sec)
+            if lim2.pause_file_reason() is not None:
+                stop_ev.set()
+
+        with respx.mock(assert_all_called=False) as mock2:
+            mock2.get(URL_EXPIRED_CANDLES).mock(
+                return_value=httpx.Response(
+                    400,
+                    json={"s": "error", "code": -360, "message": "Standard plan limit of 50 requests/minute. Upgrade to FYERS Prime."},
+                )
+            )
+            async with client2:
+                stats2 = await run_download_loop(
+                    client2,
+                    db2,
+                    cfg2,
+                    tiers=[1],
+                    ignore_market_hours=True,
+                    stop_event=stop_ev,
+                    idle_on_guards=True,
+                    sleep_fn=_stop_on_pause_sleep,
+                )
+
+        assert stats2["contracts_failed"] == 0
+        assert lim2.pause_file_reason() is not None
+        assert len(db2.get_contracts_for_expiry(exp2.expiry_id, [ContractStatus.FAILED])) == 0
+        assert len(db2.get_contracts_for_expiry(exp2.expiry_id, [ContractStatus.PENDING])) == 2
+    finally:
+        db2.close()

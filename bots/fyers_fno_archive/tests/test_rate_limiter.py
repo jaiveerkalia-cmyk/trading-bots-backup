@@ -549,12 +549,12 @@ def test_proactive_auth_window_boundaries(tmp_path: Path) -> None:
     cfg = _make_config(tmp_path)
     with _open_db(cfg) as db:
         limiter = ThreeTierRateLimiter(cfg, db)
-        assert limiter.is_auth_window_now(datetime(2026, 5, 4, 6, 27, 59, tzinfo=IST_TZ)) is False
-        assert limiter.seconds_until_auth_window_ends(datetime(2026, 5, 4, 6, 27, 59, tzinfo=IST_TZ)) == 0.0
+        assert limiter.is_auth_window_now(datetime(2026, 5, 4, 6, 31, 59, tzinfo=IST_TZ)) is False
+        assert limiter.seconds_until_auth_window_ends(datetime(2026, 5, 4, 6, 31, 59, tzinfo=IST_TZ)) == 0.0
 
-        t_start = datetime(2026, 5, 4, 6, 28, 0, tzinfo=IST_TZ)
-        t_end_minus_1 = datetime(2026, 5, 10, 6, 32, 59, tzinfo=IST_TZ)  # Sunday included
-        t_end = datetime(2026, 5, 4, 6, 33, 0, tzinfo=IST_TZ)
+        t_start = datetime(2026, 5, 4, 6, 32, 0, tzinfo=IST_TZ)
+        t_end_minus_1 = datetime(2026, 5, 10, 6, 36, 59, tzinfo=IST_TZ)  # Sunday included
+        t_end = datetime(2026, 5, 4, 6, 37, 0, tzinfo=IST_TZ)
 
         assert limiter.is_auth_window_now(t_start) is True
         assert limiter.seconds_until_auth_window_ends(t_start) == pytest.approx(300.0)
@@ -712,3 +712,26 @@ async def test_midnight_ist_rollover_resets_235959_strikes_and_stats_cleanly(tmp
         await lim.acquire()
         assert db2.get_daily_metrics("2026-12-22") == (1, 2)
         assert db2.get_daily_metrics("2026-12-23") == (1, 0)
+
+
+def test_record_rate_limit_strike_once_no_cooldown_and_pause_at_cap(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    clock = FakeClock(datetime(2026, 12, 24, 2, 41, 0, tzinfo=IST_TZ))
+    with _open_db(cfg) as db:
+        lim = ThreeTierRateLimiter(
+            cfg,
+            db,
+            monotonic_fn=clock.monotonic,
+            now_fn=clock.wall_time,
+            sleep_fn=clock.sleep,
+            max_daily_rate_limit_hits=3,
+        )
+        assert lim.record_rate_limit_strike_once(reason="Standard plan minute limit") == 1
+        assert lim.cooldown_remaining_sec == 0.0
+        assert lim.pause_file_reason() is None
+
+        assert lim.record_rate_limit_strike_once(reason="Second strike") == 2
+        with pytest.raises(PipelinePausedError, match="3-strike"):
+            lim.record_rate_limit_strike_once(reason="Third strike")
+        assert lim.daily_rate_limit_hits == 3
+        assert lim.pause_file_reason() is not None

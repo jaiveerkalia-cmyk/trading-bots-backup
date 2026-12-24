@@ -29,6 +29,7 @@ from src.models import (
 from src.parquet_writer import (
     COLUMN_ENCODING,
     DICTIONARY_COLUMNS,
+    ContractStagingAccumulator,
     InvalidCandleDataError,
     PARQUET_SCHEMA,
     ParquetVerificationError,
@@ -779,3 +780,87 @@ def test_streaming_compaction_bounded_row_group_memory_on_large_expiry(
         assert not sdir.exists()
     finally:
         db.close()
+
+
+def test_contract_staging_accumulator_spills_merges_overlaps_and_streams_legacy_shards(
+    tmp_path: Path,
+) -> None:
+    sdir = tmp_path / "staging"
+    contract = _make_contract(1, "NSE:NIFTY25DEC22000PE", InstrumentType.OPT, OptionRight.PE, 22000.0, contract_id=1)
+    base_ts = int(datetime(2025, 1, 1, 9, 15, tzinfo=_IST).timestamp())
+
+    def _bar(idx: int, close_offset: float = 0.0) -> tuple[Any, ...]:
+        return (
+            base_ts + idx * 60,
+            100.0 + idx,
+            101.0 + idx,
+            99.0 + idx,
+            100.5 + idx + close_offset,
+            100 + idx,
+            5000 + idx,
+            0.18,
+            -0.45,
+            0.002,
+            -3.0,
+            7.0,
+        )
+
+    # 1. Multi-chunk spill with reverse chunks, 1-day overlapping boundary, nested duplicate chunk, and multi-batch part
+    acc = ContractStagingAccumulator(sdir, contract, spill_threshold_rows=30, batch_size=25)
+    chunk_newest = [_bar(i) for i in range(70, 115)]
+    chunk_mid_overlap = [_bar(i) for i in range(35, 76)]      # Overlaps [70..75] with chunk_newest
+    chunk_nested_dup = [_bar(i) for i in range(45, 65)]       # Wholly contained overlap
+    chunk_oldest = [_bar(i) for i in range(0, 40)]            # Overlaps [35..39] with chunk_mid_overlap
+    for chunk in (chunk_newest, chunk_mid_overlap, chunk_nested_dup, chunk_oldest):
+        acc.add_rows(chunk)
+    assert len(acc._parts) == 4  # spilled to disk across chunks instead of holding full dict in RAM
+
+    shard_path, total_rows, min_ts, max_ts = acc.finalize()
+    assert shard_path.is_file()
+    assert total_rows == 115
+    assert min_ts == base_ts
+    assert max_ts == base_ts + 114 * 60
+    assert not list(sdir.glob("*.tmp"))  # all spilled .part files cleaned cleanly
+
+    tbl = feather.read_table(shard_path)
+    assert tbl.num_rows == 115
+    ts_secs = [int(v // 1000) for v in tbl["timestamp"].cast(pa.int64()).to_pylist()]
+    assert ts_secs == [base_ts + i * 60 for i in range(115)]
+
+    # 2. Fast-path 1 small chunk never spills intermediate .part files
+    c_small = _make_contract(1, "NSE:NIFTY25DEC22100PE", InstrumentType.OPT, OptionRight.PE, 22100.0, contract_id=2)
+    acc_small = ContractStagingAccumulator(sdir, c_small, spill_threshold_rows=100, batch_size=50)
+    acc_small.add_rows([_bar(i) for i in range(10)])
+    assert len(acc_small._parts) == 0
+    small_shard, small_cnt, _, _ = acc_small.finalize()
+    assert small_cnt == 10 and small_shard.is_file()
+
+    # 3. Verify legacy single-giant-batch feather file (written via feather.write_feather) streams cleanly
+    c_leg = _make_contract(1, "NSE:NIFTY25DEC22200PE", InstrumentType.OPT, OptionRight.PE, 22200.0, contract_id=3)
+    leg_bars = [_bar(i) for i in range(300)]
+    leg_tbl = tbl.slice(0, 0)
+    del leg_tbl
+    leg_shard = shard_path_for_contract(sdir, c_leg)
+    from src.parquet_writer import _build_contract_arrow_table
+
+    raw_tbl, _, _ = _build_contract_arrow_table(c_leg, leg_bars)
+    feather.write_feather(raw_tbl, leg_shard, compression="lz4")
+    c_leg_done = ContractRecord(
+        contract_id=3,
+        expiry_id=1,
+        contract_symbol=c_leg.contract_symbol,
+        instrument_type=c_leg.instrument_type,
+        right=c_leg.right,
+        strike=c_leg.strike,
+        supports_greeks=True,
+        status=ContractStatus.DONE,
+        row_count=300,
+    )
+    assert verify_staging_shards_complete(sdir, [c_leg_done]) == []
+    pq_out = tmp_path / "merged.parquet"
+    rows_out, _, _, _ = finalize_expiry_parquet_streaming(
+        sdir, [c_leg_done], pq_out, zstd_level=6, row_group_size=128
+    )
+    assert rows_out == 300
+    assert pq_out.is_file()
+

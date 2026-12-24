@@ -670,23 +670,48 @@ async def _stream_master_to_disk(
     client: httpx.AsyncClient,
     url: str,
     cache_path: Path,
+    *,
+    max_retries: int = 2,
+    retry_delay_sec: float = 2.0,
 ) -> Path:
     """Stream symbol master response bytes directly to disk in ``cache_path.parent``."""
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cache_path.with_name(f".{cache_path.name}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        async with client.stream("GET", url) as response:
-            response.raise_for_status()
-            with open(tmp_path, "wb") as fh:
-                async for chunk in response.aiter_bytes(_STREAM_CHUNK_BYTES):
-                    if chunk:
-                        fh.write(chunk)
-                fh.flush()
-                os.fsync(fh.fileno())
-        _atomic_replace_file_with_retry(tmp_path, cache_path)
-        return cache_path
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    attempts = max(1, 1 + int(max_retries))
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(attempts):
+        tmp_path = cache_path.with_name(f".{cache_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                with open(tmp_path, "wb") as fh:
+                    async for chunk in response.aiter_bytes(_STREAM_CHUNK_BYTES):
+                        if chunk:
+                            fh.write(chunk)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            _atomic_replace_file_with_retry(tmp_path, cache_path)
+            return cache_path
+        except (httpx.TransportError, httpx.DecodingError, httpx.StreamError, httpx.HTTPStatusError) as exc:
+            last_exc = exc
+            tmp_path.unlink(missing_ok=True)
+            if attempt + 1 < attempts:
+                logger.warning(
+                    "Symbol master download failed for %s (%s); retry %d/%d in %.1fs.",
+                    cache_path.name,
+                    type(exc).__name__,
+                    attempt + 1,
+                    attempts - 1,
+                    retry_delay_sec,
+                )
+                await asyncio.sleep(retry_delay_sec * float(attempt + 1))
+                continue
+            raise
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 async def ensure_symbol_master_files(
@@ -1261,6 +1286,7 @@ async def discover_expiries_for_underlying(
         raise ValueError(f"Underlying {underlying.api_symbol!r} must be persisted in StateDB before scanning expiries.")
 
     limiter = client._limiter
+    client.bind_runtime(ignore_market_hours=ignore_market_hours)
     _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=True)
 
     today_ist = limiter.now_ist().date()
@@ -1340,6 +1366,7 @@ async def enumerate_contracts_for_pending_expiries(
         raise ValueError(f"concurrency must be >= 1, got {concurrency}")
 
     limiter = client._limiter
+    client.bind_runtime(ignore_market_hours=ignore_market_hours)
     _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=True)
 
     pending_expiries = db.get_expiries_needing_contracts(tier=tier)
@@ -1527,6 +1554,7 @@ async def run_discovery_pipeline(
 ) -> dict[str, int]:
     """Run full/incremental discovery across requested priority tiers."""
     limiter = client._limiter
+    client.bind_runtime(ignore_market_hours=ignore_market_hours)
     _check_runtime_guards(limiter, ignore_market_hours=ignore_market_hours, check_window=True)
 
     valid_tier_values = {int(t) for t in PriorityTier}

@@ -44,6 +44,8 @@ ENV_KEYS_TO_CLEAR = (
     "MAX_CONCURRENCY",
     "MCX_MAX_CONCURRENCY",
     "MCX_CHUNK_DAYS",
+    "NSE_BSE_CHUNK_DAYS",
+    "RUN_INCREMENTAL_BOOT",
     "RATE_LIMIT_PER_SEC",
     "RATE_LIMIT_PER_MIN",
     "RATE_LIMIT_PER_DAY",
@@ -59,6 +61,7 @@ ENV_KEYS_TO_CLEAR = (
     "USE_HTTP2",
     "MAX_TIER",
     "PROGRESS_LOG_INTERVAL_SEC",
+    "IDLE_LOG_INTERVAL_SEC",
     "HTTP_READ_TIMEOUT_SEC",
 )
 
@@ -149,6 +152,8 @@ def test_load_config_defaults_blackout_and_no_auto_mkdir(tmp_path: Path, monkeyp
     assert cfg.fyers_client_id == "XY12345"
     assert cfg.mcx_max_concurrency == 6
     assert cfg.mcx_chunk_days == 45
+    assert cfg.nse_bse_chunk_days == 45
+    assert cfg.run_incremental_boot is False
     assert cfg.max_concurrency == 10
     assert cfg.rate_limit_per_sec == 8
     assert cfg.rate_limit_per_min == 460
@@ -158,11 +163,12 @@ def test_load_config_defaults_blackout_and_no_auto_mkdir(tmp_path: Path, monkeyp
     assert cfg.market_pause_enabled is True
     assert cfg.market_pause_start_ist == time(8, 50)
     assert cfg.market_pause_end_ist == time(16, 10)
-    assert cfg.auth_refresh_start_ist == time(6, 28)
-    assert cfg.auth_refresh_end_ist == time(6, 33)
+    assert cfg.auth_refresh_start_ist == time(6, 32)
+    assert cfg.auth_refresh_end_ist == time(6, 37)
     assert cfg.parquet_zstd_level == 9
     assert cfg.parquet_row_group_size == 131_072
     assert cfg.use_http2 is True
+    assert cfg.idle_log_interval_sec == 1800
     assert cfg.http_read_timeout_sec == 45.0
 
     # ensure_dirs defaults to False so loading config never writes to SSHFS/disk automatically
@@ -204,7 +210,11 @@ def test_load_env_example_without_creating_dirs(monkeypatch: pytest.MonkeyPatch)
     assert cfg.app_type == "100"
     assert cfg.min_free_disk_gb == 15.0
     assert cfg.mcx_chunk_days == 45
+    assert cfg.nse_bse_chunk_days == 45
+    assert cfg.run_incremental_boot is True
     assert cfg.http_read_timeout_sec == 45.0
+    assert cfg.idle_log_interval_sec == 1800
+    assert isinstance(config_mod.trim_glibc_heap(), bool)
 
 
 @pytest.mark.parametrize(
@@ -288,6 +298,7 @@ def test_invalid_time_missing_file_and_env_override(tmp_path: Path, monkeypatch:
     assert cfg.use_http2 is False
     assert cfg.max_tier == 5
     assert cfg.progress_log_interval_sec == 60
+    assert cfg.idle_log_interval_sec == 1800
 
 
 def test_max_tier_progress_interval_and_cgroup_memory_reader(
@@ -297,13 +308,20 @@ def test_max_tier_progress_interval_and_cgroup_memory_reader(
     _clear_env(monkeypatch)
     custom_env = _write_env_file(
         tmp_path / "custom.env",
-        {"MAX_TIER": "1", "PROGRESS_LOG_INTERVAL_SEC": "0"},
+        {"MAX_TIER": "1", "PROGRESS_LOG_INTERVAL_SEC": "0", "IDLE_LOG_INTERVAL_SEC": "0"},
     )
     cfg = load_config(custom_env)
     assert cfg.max_tier == 1
     assert cfg.progress_log_interval_sec == 0
+    assert cfg.idle_log_interval_sec == 0
 
-    for bad_key, bad_val in (("MAX_TIER", "0"), ("MAX_TIER", "6"), ("PROGRESS_LOG_INTERVAL_SEC", "-1")):
+    for bad_key, bad_val in (
+        ("MAX_TIER", "0"),
+        ("MAX_TIER", "6"),
+        ("PROGRESS_LOG_INTERVAL_SEC", "-1"),
+        ("IDLE_LOG_INTERVAL_SEC", "-1"),
+        ("NSE_BSE_CHUNK_DAYS", "0"),
+    ):
         bad_env = _write_env_file(tmp_path / f"bad_{bad_key}_{bad_val}.env", {bad_key: bad_val})
         with pytest.raises(ValueError):
             load_config(bad_env)
