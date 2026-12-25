@@ -125,7 +125,8 @@ def _read_int_file(path: Path) -> Optional[int]:
     return val
 
 
-def _read_cgroup_stat_bytes(path: Path, keys: tuple[str, ...]) -> Optional[int]:
+def _read_cgroup_stat_dict(path: Path) -> Optional[dict[str, int]]:
+    """Parse key-value integer metrics from a cgroup ``memory.stat`` file."""
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -141,9 +142,60 @@ def _read_cgroup_stat_bytes(path: Path, keys: tuple[str, ...]) -> Optional[int]:
             continue
         if val >= 0:
             parsed[parts[0]] = val
+    return parsed
+
+
+def _read_cgroup_stat_bytes(path: Path, keys: tuple[str, ...]) -> Optional[int]:
+    parsed = _read_cgroup_stat_dict(path)
+    if parsed is None:
+        return None
     for key in keys:
         if key in parsed:
             return parsed[key]
+    return None
+
+
+def _extract_reclaimable_file_cache_bytes(stats: dict[str, int], *, v1: bool) -> Optional[int]:
+    """Return clean reclaimable page-cache bytes from ``memory.stat``.
+
+    Excludes ``shmem``/tmpfs, dirty/writeback, and unevictable pages so zero-swap
+    containers count both clean ``active_file`` and ``inactive_file`` as reclaimable
+    without masking real non-reclaimable memory pressure.
+    """
+    if not v1:
+        if "inactive_file" in stats or "active_file" in stats:
+            file_lru = stats.get("inactive_file", 0) + stats.get("active_file", 0)
+            pinned = stats.get("file_dirty", 0) + stats.get("file_writeback", 0)
+            return max(0, file_lru - pinned)
+        if "file" in stats:
+            pinned = (
+                stats.get("shmem", 0)
+                + stats.get("file_dirty", 0)
+                + stats.get("file_writeback", 0)
+                + stats.get("unevictable", 0)
+            )
+            return max(0, stats["file"] - pinned)
+        if "total_inactive_file" in stats or "total_active_file" in stats:
+            file_lru = stats.get("total_inactive_file", 0) + stats.get("total_active_file", 0)
+            pinned = (
+                stats.get("total_dirty", stats.get("file_dirty", 0))
+                + stats.get("total_writeback", stats.get("file_writeback", 0))
+            )
+            return max(0, file_lru - pinned)
+        return None
+
+    if "total_inactive_file" in stats or "total_active_file" in stats:
+        total_file = stats.get("total_inactive_file", 0) + stats.get("total_active_file", 0)
+        pinned = (
+            stats.get("total_dirty", stats.get("dirty", 0))
+            + stats.get("total_writeback", stats.get("writeback", 0))
+            + stats.get("total_unevictable", stats.get("unevictable", 0))
+        )
+        return max(0, total_file - pinned)
+    if "inactive_file" in stats or "active_file" in stats:
+        total_file = stats.get("inactive_file", 0) + stats.get("active_file", 0)
+        pinned = stats.get("dirty", 0) + stats.get("writeback", 0) + stats.get("unevictable", 0)
+        return max(0, total_file - pinned)
     return None
 
 
@@ -162,7 +214,8 @@ def get_container_memory_breakdown_mb() -> tuple[float, Optional[float], Optiona
         v2_stat = _resolve_stat_path(
             _CGROUP_V2_CURRENT, _DEFAULT_CGROUP_V2_CURRENT, _CGROUP_V2_STAT, _DEFAULT_CGROUP_V2_STAT
         )
-        cache_bytes = _read_cgroup_stat_bytes(v2_stat, ("inactive_file", "total_inactive_file"))
+        v2_stats = _read_cgroup_stat_dict(v2_stat)
+        cache_bytes = _extract_reclaimable_file_cache_bytes(v2_stats, v1=False) if v2_stats is not None else None
         working_bytes = max(0, v2_cur - cache_bytes) if cache_bytes is not None else v2_cur
         limit_mib = (float(max_bytes) / _BYTES_PER_MIB) if max_bytes is not None else None
         cache_mib = (float(cache_bytes) / _BYTES_PER_MIB) if cache_bytes is not None else None
@@ -177,7 +230,8 @@ def get_container_memory_breakdown_mb() -> tuple[float, Optional[float], Optiona
         v1_stat = _resolve_stat_path(
             _CGROUP_V1_USAGE, _DEFAULT_CGROUP_V1_USAGE, _CGROUP_V1_STAT, _DEFAULT_CGROUP_V1_STAT
         )
-        cache_bytes = _read_cgroup_stat_bytes(v1_stat, ("total_inactive_file", "inactive_file"))
+        v1_stats = _read_cgroup_stat_dict(v1_stat)
+        cache_bytes = _extract_reclaimable_file_cache_bytes(v1_stats, v1=True) if v1_stats is not None else None
         working_bytes = max(0, v1_cur - cache_bytes) if cache_bytes is not None else v1_cur
         cache_mib = (float(cache_bytes) / _BYTES_PER_MIB) if cache_bytes is not None else None
         return float(working_bytes) / _BYTES_PER_MIB, limit_mib, cache_mib

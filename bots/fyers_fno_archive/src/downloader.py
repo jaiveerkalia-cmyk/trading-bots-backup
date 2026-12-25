@@ -472,6 +472,54 @@ class _InMemoryRowSink:
         self.dedup_rows.clear()
 
 
+class _AdaptiveChunkState:
+    """Per-expiry adaptive pre-split ceiling to avoid repeating 45s timeouts across contracts."""
+
+    def __init__(self, *, initial_cap_days: Optional[int] = None) -> None:
+        self.max_fetch_span_days: Optional[int] = (
+            int(initial_cap_days) if initial_cap_days is not None and initial_cap_days > 0 else None
+        )
+        self.big_splits: int = 0
+        self.mid_splits: int = 0
+        self.clean_contract_streak: int = 0
+        self.total_splits: int = 0
+
+    def record_split(self, span_days: int) -> None:
+        self.clean_contract_streak = 0
+        self.total_splits += 1
+        if span_days > 23:
+            self.big_splits += 1
+            if self.big_splits >= 2 and (self.max_fetch_span_days is None or self.max_fetch_span_days > 23):
+                self.max_fetch_span_days = 23
+                logger.info(
+                    "[ADAPTIVE_CHUNK] Tightened pre-split cap to <=23d after %d slow >23d splits.",
+                    self.big_splits,
+                )
+        elif span_days > 14:
+            self.mid_splits += 1
+            if self.mid_splits >= 3 and (self.max_fetch_span_days is None or self.max_fetch_span_days > 12):
+                self.max_fetch_span_days = 12
+                logger.info(
+                    "[ADAPTIVE_CHUNK] Tightened pre-split cap to <=12d after %d slow 15-23d splits.",
+                    self.mid_splits,
+                )
+
+    def record_clean_contract(self) -> None:
+        if self.max_fetch_span_days is None:
+            return
+        self.clean_contract_streak += 1
+        if self.clean_contract_streak >= 8:
+            self.clean_contract_streak = 0
+            if self.max_fetch_span_days <= 12:
+                self.max_fetch_span_days = 23
+                self.mid_splits = 0
+                logger.info("[ADAPTIVE_CHUNK] Relaxed pre-split cap to <=23d after clean streak.")
+            elif self.max_fetch_span_days <= 23:
+                self.max_fetch_span_days = None
+                self.big_splits = 0
+                logger.info("[ADAPTIVE_CHUNK] Restored full initial chunks after clean streak.")
+
+
 async def _fetch_1m_window_adaptive(
     client: FyersDataClient,
     contract: ContractRecord,
@@ -482,6 +530,7 @@ async def _fetch_1m_window_adaptive(
     sink: Any,
     queried_windows: set[tuple[date, date]],
     stop_event: Optional[asyncio.Event] = None,
+    adaptive_state: Optional[_AdaptiveChunkState] = None,
 ) -> tuple[ErrorClass, int, Optional[str]]:
     """Fetch 1m candles over ``[win_start, win_end]``, splitting recursively down to 7d on timeout."""
     if stop_event is not None and stop_event.is_set():
@@ -495,6 +544,56 @@ async def _fetch_1m_window_adaptive(
 
     span_days = (win_end - win_start).days + 1
     splittable = span_days > _MIN_SPLIT_SPAN_DAYS
+    pre_split_cap = adaptive_state.max_fetch_span_days if adaptive_state is not None else None
+    if pre_split_cap is not None and splittable and span_days > pre_split_cap:
+        mid = win_start + timedelta(days=(win_end - win_start).days // 2)
+        newer_start = mid + timedelta(days=1)
+        older_end = mid
+        logger.debug(
+            "Pre-splitting %s [%s..%s] (%dd > cap=%dd) into newer=[%s..%s] older=[%s..%s].",
+            contract.contract_symbol,
+            win_start.isoformat(),
+            win_end.isoformat(),
+            span_days,
+            pre_split_cap,
+            newer_start.isoformat(),
+            win_end.isoformat(),
+            win_start.isoformat(),
+            older_end.isoformat(),
+        )
+        newer_status, newer_calls, newer_msg = await _fetch_1m_window_adaptive(
+            client,
+            contract,
+            newer_start,
+            win_end,
+            include_greeks=include_greeks,
+            sink=sink,
+            queried_windows=queried_windows,
+            stop_event=stop_event,
+            adaptive_state=adaptive_state,
+        )
+        total_pre_calls = newer_calls
+        if newer_status in (ErrorClass.PERMANENT_INVALID, ErrorClass.RATE_LIMITED, ErrorClass.TRANSIENT):
+            return newer_status, total_pre_calls, newer_msg
+
+        older_status, older_calls, older_msg = await _fetch_1m_window_adaptive(
+            client,
+            contract,
+            win_start,
+            older_end,
+            include_greeks=include_greeks,
+            sink=sink,
+            queried_windows=queried_windows,
+            stop_event=stop_event,
+            adaptive_state=adaptive_state,
+        )
+        total_pre_calls += older_calls
+        if older_status in (ErrorClass.PERMANENT_INVALID, ErrorClass.RATE_LIMITED, ErrorClass.TRANSIENT):
+            return older_status, total_pre_calls, older_msg
+        if newer_status == ErrorClass.SUCCESS or older_status == ErrorClass.SUCCESS:
+            return ErrorClass.SUCCESS, total_pre_calls, None
+        return ErrorClass.NO_DATA, total_pre_calls, older_msg or newer_msg
+
     read_retries = _SPLIT_READ_TIMEOUT_RETRIES if splittable else None
 
     try:
@@ -545,6 +644,9 @@ async def _fetch_1m_window_adaptive(
             res.message or f"{res.status.value} (code={res.raw_code})",
         )
 
+    if adaptive_state is not None:
+        adaptive_state.record_split(span_days)
+
     mid = win_start + timedelta(days=(win_end - win_start).days // 2)
     newer_start = mid + timedelta(days=1)
     older_end = mid
@@ -570,6 +672,7 @@ async def _fetch_1m_window_adaptive(
         sink=sink,
         queried_windows=queried_windows,
         stop_event=stop_event,
+        adaptive_state=adaptive_state,
     )
     fetched_total += newer_calls
     if newer_status in (ErrorClass.PERMANENT_INVALID, ErrorClass.RATE_LIMITED, ErrorClass.TRANSIENT):
@@ -584,6 +687,7 @@ async def _fetch_1m_window_adaptive(
         sink=sink,
         queried_windows=queried_windows,
         stop_event=stop_event,
+        adaptive_state=adaptive_state,
     )
     fetched_total += older_calls
     if older_status in (ErrorClass.PERMANENT_INVALID, ErrorClass.RATE_LIMITED, ErrorClass.TRANSIENT):
@@ -605,6 +709,7 @@ async def _fetch_1m_span(
     sink: Any,
     queried_windows: set[tuple[date, date]],
     stop_event: Optional[asyncio.Event] = None,
+    adaptive_state: Optional[_AdaptiveChunkState] = None,
 ) -> tuple[Optional[ContractStatus], int, Optional[str]]:
     """Fetch 1m chunks backward across ``[span_start, span_end]`` inside a confirmed 1D range."""
     fetched = 0
@@ -628,6 +733,7 @@ async def _fetch_1m_span(
             sink=sink,
             queried_windows=queried_windows,
             stop_event=stop_event,
+            adaptive_state=adaptive_state,
         )
         fetched += calls_used
         if stop_event is not None and stop_event.is_set():
@@ -649,6 +755,7 @@ async def _download_contract_core(
     *,
     sink: Any,
     stop_event: Optional[asyncio.Event] = None,
+    adaptive_state: Optional[_AdaptiveChunkState] = None,
 ) -> tuple[ContractStatus, int, Optional[str]]:
     """Shared backward-walking 1m + 1D gap-probe fetch core writing directly into ``sink``."""
     chunk_days = (
@@ -698,6 +805,7 @@ async def _download_contract_core(
             sink=sink,
             queried_windows=queried_windows,
             stop_event=stop_event,
+            adaptive_state=adaptive_state,
         )
         chunks_fetched += calls_used
         if stop_event is not None and stop_event.is_set():
@@ -788,6 +896,7 @@ async def _download_contract_core(
             sink=sink,
             queried_windows=queried_windows,
             stop_event=stop_event,
+            adaptive_state=adaptive_state,
         )
         chunks_fetched += extra_fetched
         if fail_status is not None:
@@ -852,6 +961,7 @@ async def fetch_and_stage_contract(
     staging_dir: Path,
     *,
     stop_event: Optional[asyncio.Event] = None,
+    adaptive_state: Optional[_AdaptiveChunkState] = None,
 ) -> tuple[ContractStatus, int, Optional[int], Optional[int], int, Optional[str]]:
     """Stream chunks of one contract directly to LZ4 staging shard with bounded memory.
 
@@ -868,6 +978,7 @@ async def fetch_and_stage_contract(
             config,
             sink=acc,
             stop_event=stop_event,
+            adaptive_state=adaptive_state,
         )
         if status != ContractStatus.DONE:
             return status, 0, None, None, chunks_fetched, err_msg
@@ -892,6 +1003,7 @@ async def process_expiry(
     max_worker_override: Optional[int] = None,
     sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
     on_contract_committed: Optional[Callable[[], None]] = None,
+    initial_split_cap_days: Optional[int] = None,
 ) -> ExpiryStatus:
     """Download pending contracts for ``expiry`` and finalize via dedicated 1-worker executor."""
     if expiry.expiry_id is None:
@@ -1014,6 +1126,7 @@ async def process_expiry(
             active_workers = 0
             last_mem_log_mono: Optional[float] = None
             blackout_stopped = False
+            adaptive_state = _AdaptiveChunkState(initial_cap_days=initial_split_cap_days)
 
             async def _wait_for_memory_headroom() -> None:
                 nonlocal last_mem_log_mono
@@ -1058,6 +1171,7 @@ async def process_expiry(
                 db.update_contract_status(contract_id, ContractStatus.IN_PROGRESS)
                 committed = False
                 try:
+                    splits_before = adaptive_state.total_splits
                     try:
                         status, row_count, min_ts, max_ts, chunks_fetched, err_msg = (
                             await fetch_and_stage_contract(
@@ -1069,6 +1183,7 @@ async def process_expiry(
                                 config,
                                 sdir,
                                 stop_event=stop_event,
+                                adaptive_state=adaptive_state,
                             )
                         )
                     except InvalidCandleDataError as exc:
@@ -1110,6 +1225,8 @@ async def process_expiry(
                         )
                         progress_state["done"] += 1
                         progress_state["rows"] += int(row_count)
+                        if adaptive_state.total_splits == splits_before:
+                            adaptive_state.record_clean_contract()
                         eta_estimator.record_completion(limiter._monotonic())
                         committed = True
                         if on_contract_committed is not None:
@@ -1455,6 +1572,7 @@ async def run_download_loop(
 
     last_backup_ist_date: Optional[str] = None
     self_heal_attempts: dict[int, int] = {}
+    timeout_heal_attempts: dict[int, int] = {}
     expiries_completed = 0
     pause_poll_sec = _LIVE_PAUSE_POLL_INTERVAL_SEC if sleep_fn is None else _PAUSE_POLL_INTERVAL_SEC
     idle_log_interval = int(config.idle_log_interval_sec)
@@ -1557,6 +1675,7 @@ async def run_download_loop(
                         )
 
                     tier_done_exp, tier_total_exp = db.get_tier_expiry_progress(tier=tier_val)
+                    tail_retry_cap = 14 if timeout_heal_attempts.get(expiry.expiry_id, 0) > 0 else None
                     outcome = await process_expiry(
                         client,
                         db,
@@ -1570,6 +1689,7 @@ async def run_download_loop(
                         max_worker_override=max_worker_override,
                         sleep_fn=sleep_fn,
                         on_contract_committed=on_contract_committed,
+                        initial_split_cap_days=tail_retry_cap,
                     )
 
                     if outcome == ExpiryStatus.PENDING:
@@ -1584,6 +1704,34 @@ async def run_download_loop(
                             stats["expiries_failed"] += 1
                             expiries_completed += 1
                         continue
+
+                    if outcome == ExpiryStatus.FAILED and timeout_heal_attempts.get(expiry.expiry_id, 0) < 1:
+                        failed_rows = db.get_contracts_for_expiry(expiry.expiry_id, [ContractStatus.FAILED])
+                        timeout_only = bool(failed_rows) and all(
+                            "timeout" in (c.last_error or "").lower() for c in failed_rows
+                        )
+                        if timeout_only:
+                            timeout_heal_attempts[expiry.expiry_id] = 1
+                            reset_ids = [int(c.contract_id) for c in failed_rows if c.contract_id is not None]
+                            logger.warning(
+                                "[SELF_HEAL] Retrying %d timeout-failed contract(s) for %s:%s:%s with <=14d chunks (preserving DONE shards).",
+                                len(reset_ids),
+                                underlying.exchange.value,
+                                underlying.root_name,
+                                expiry.expiry_date,
+                            )
+                            db.reset_contracts_to_pending(
+                                reset_ids, error="Auto-retry after timeout exhaustion"
+                            )
+                            db.update_expiry_status(expiry.expiry_id, ExpiryStatus.PENDING)
+                            await client._rotate_client("timeout self-heal")
+                            await _sleep_interruptible(
+                                5.0,
+                                effective_stop,
+                                poll_interval=pause_poll_sec,
+                                sleep_fn=sleep_fn,
+                            )
+                            continue
 
                     c_counts = _count_expiry_contract_outcomes(db, expiry.expiry_id)
                     for key, val in c_counts.items():

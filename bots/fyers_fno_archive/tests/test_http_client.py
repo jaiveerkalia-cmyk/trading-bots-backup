@@ -1455,3 +1455,120 @@ async def test_plan_wait_coalescing_backoff_single_flight_probe_recovery_and_exh
             with pytest.raises(UpstreamShutdownError):
                 await cli_tok._enter_plan_gate()
 
+
+@pytest.mark.asyncio
+async def test_timeout_wave_circuit_breaker_rotation_and_recovery_hysteresis(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import tests.test_rate_limiter as rl_test_mod
+
+    # Part 1: Hysteresis prevents 1 cached NO_DATA from wiping CLOSED failures or logging false [UPSTREAM_RECOVERED]
+    clk = rl_test_mod.FakeClock(datetime(2026, 12, 25, 14, 28, 0, tzinfo=IST_TZ))
+    cfg = _make_config(tmp_path / "hyst", max_concurrency=4, rate_limit_per_sec=9, rate_limit_per_min=490)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clk.wall_time, sleep_fn=clk.sleep)
+    auth.set_manual_token("TOK_HYST")
+    lim = ThreeTierRateLimiter(cfg, db, monotonic_fn=clk.monotonic, now_fn=clk.wall_time, sleep_fn=clk.sleep)
+
+    seq_calls = 0
+    with db, caplog.at_level(logging.INFO), respx.mock(assert_all_called=False) as mock:
+        def _hyst_handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal seq_calls
+            seq_calls += 1
+            if seq_calls in (1, 2):
+                raise httpx.ConnectError(f"fail #{seq_calls}")
+            if seq_calls == 3:
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+            if seq_calls == 4:
+                raise httpx.ConnectError("fail #3 trips breaker")
+            return httpx.Response(
+                200,
+                json={"s": "ok", "data": {"expiry_dates": {"futures": ["2026-12-31"], "options": []}}},
+            )
+
+        mock.get(URL_EXPIRY_DATES).mock(side_effect=_hyst_handler)
+        async with FyersDataClient(
+            cfg, auth, lim, max_retries=0, rotation_cooldown_sec=0.0, sleep_fn=clk.sleep, ignore_market_hours=True
+        ) as cli:
+            assert (await cli.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31"))[0] == ErrorClass.TRANSIENT
+            assert (await cli.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31"))[0] == ErrorClass.TRANSIENT
+            # 1 lucky NO_DATA must NOT clear failure count to 0 or emit [UPSTREAM_RECOVERED]
+            assert (await cli.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31"))[0] == ErrorClass.NO_DATA
+            assert cli._consecutive_upstream_failures == 2
+            assert not any("[UPSTREAM_RECOVERED]" in r.message for r in caplog.records)
+
+            # 3rd ConnectError immediately trips OPEN 60s -> half-open recovers -> real [UPSTREAM_RECOVERED]
+            res4 = await cli.get_expiry_dates("NSE:NIFTY50-INDEX", "2026-12-01", "2026-12-31")
+            assert res4[0] == ErrorClass.SUCCESS
+            assert cli._breaker_state == "CLOSED" and cli._consecutive_upstream_failures == 0
+            assert any("[UPSTREAM_WAIT]" in r.message for r in caplog.records)
+            assert any("[UPSTREAM_RECOVERED]" in r.message for r in caplog.records)
+
+    # Part 2: Sustained global >14d ReadTimeout wave (6 yields) rotates pool + trips [UPSTREAM_WAIT]
+    clk2 = rl_test_mod.FakeClock(datetime(2026, 12, 25, 14, 49, 0, tzinfo=IST_TZ))
+    cfg2 = _make_config(tmp_path / "wave", max_concurrency=6, rate_limit_per_sec=9, rate_limit_per_min=490)
+    db2 = StateDB(cfg2.db_path)
+    db2.init_schema()
+    auth2 = AuthManager(cfg2, cfg2.token_cache_path, now_fn=clk2.wall_time, sleep_fn=clk2.sleep)
+    auth2.set_manual_token("TOK_WAVE")
+    lim2 = ThreeTierRateLimiter(cfg2, db2, monotonic_fn=clk2.monotonic, now_fn=clk2.wall_time, sleep_fn=clk2.sleep)
+
+    wave_calls = 0
+    caplog.clear()
+    with db2, caplog.at_level(logging.INFO), respx.mock(assert_all_called=False) as mock2:
+        def _wave_handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal wave_calls
+            wave_calls += 1
+            # First 5 chunks x 2 attempts = 10 calls; 6th chunk x 2 attempts = calls 11,12 (trips OPEN 60s);
+            # Call 13 is single-flight probe -> succeeds cleanly and releases chunk #6 retry (call 14)!
+            if wave_calls <= 12:
+                raise httpx.ReadTimeout(f"slow 45d wave #{wave_calls}")
+            return httpx.Response(
+                200,
+                json={
+                    "s": "ok",
+                    "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+                    "candles": [[1700000000, 100.0, 101.0, 99.0, 100.5, 50]],
+                },
+            )
+
+        mock2.get(URL_EXPIRED_CANDLES).mock(side_effect=_wave_handler)
+        async with FyersDataClient(
+            cfg2,
+            auth2,
+            lim2,
+            max_retries=5,
+            rotation_cooldown_sec=0.0,
+            sleep_fn=clk2.sleep,
+            jitter_fn=lambda a, b: 0.0,
+            ignore_market_hours=True,
+        ) as cli2:
+            for _ in range(5):
+                r_yield = await cli2.get_expired_candles(
+                    "NSE:BANKNIFTY2342041700PE",
+                    "2023-03-07",
+                    "2023-04-20",
+                    include_greeks=False,
+                    max_read_timeout_retries=1,
+                )
+                assert r_yield.status == ErrorClass.TRANSIENT and r_yield.is_timeout is True
+
+            assert cli2._rotation_count >= 1
+            assert cli2._breaker_state == "CLOSED"
+
+            # 6th consecutive splittable timeout yield trips timeout_wave [UPSTREAM_WAIT] and recovers cleanly!
+            r_6 = await cli2.get_expired_candles(
+                "NSE:BANKNIFTY2342041700PE",
+                "2023-03-07",
+                "2023-04-20",
+                include_greeks=False,
+                max_read_timeout_retries=1,
+            )
+            assert r_6.status == ErrorClass.SUCCESS and len(r_6.rows) == 1
+            assert cli2._breaker_state == "CLOSED"
+            assert any("timeout_wave_ReadTimeout" in r.message for r in caplog.records)
+            assert lim2.pause_file_reason() is None
+            assert lim2.daily_rate_limit_hits == 0
+

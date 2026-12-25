@@ -408,3 +408,108 @@ def test_cgroup_working_set_memory_excludes_reclaimable_cache(
 
     assert get_container_memory_mb() == pytest.approx((60.0, 300.0))
     assert format_memory_usage() == "60.0/300MiB(cache=120MiB)"
+
+
+def test_cgroup_v2_excludes_clean_active_and_inactive_file_keeps_real_pressure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reclaimable clean active_file + inactive_file must not trigger false memory pressure."""
+    import src.config as config_mod
+
+    mib = 1024 * 1024
+    v2_cur = tmp_path / "memory.current"
+    v2_max = tmp_path / "memory.max"
+    v2_stat = tmp_path / "memory.stat"
+
+    # Exact live Ubuntu cgroup v2 scenario: ~175 MiB clean file cache (inactive + active),
+    # ~68.3 MiB real working memory (anon + file_dirty + slab + pagetables).
+    v2_max.write_text(f"{300 * mib}\n", encoding="utf-8")
+    v2_cur.write_text("255508480\n", encoding="utf-8")
+    v2_stat.write_text(
+        "anon 58630144\n"
+        "file 185901056\n"
+        "inactive_file 52932608\n"
+        "active_file 132964352\n"
+        "file_dirty 2052096\n"
+        "file_writeback 0\n"
+        "shmem 0\n"
+        "unevictable 0\n"
+        "slab 10067832\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_CURRENT", v2_cur)
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_MAX", v2_max)
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_STAT", v2_stat)
+
+    work_mib, limit_mib, cache_mib = config_mod.get_container_memory_breakdown_mb()
+    assert limit_mib == pytest.approx(300.0)
+    assert cache_mib == pytest.approx((52932608 + 132964352 - 2052096) / mib, abs=0.01)
+    assert work_mib == pytest.approx(68.34, abs=0.05)
+    assert format_memory_usage() == "68.3/300MiB(cache=175MiB)"
+
+    # Real non-reclaimable memory (shmem/tmpfs + file_dirty + file_writeback + anon) MUST remain counted.
+    v2_cur.write_text(f"{260 * mib}\n", encoding="utf-8")
+    v2_stat.write_text(
+        f"anon {100 * mib}\n"
+        f"file {200 * mib}\n"
+        f"inactive_file {40 * mib}\n"
+        f"active_file {40 * mib}\n"
+        f"shmem {120 * mib}\n"
+        f"file_dirty {20 * mib}\n"
+        f"file_writeback {10 * mib}\n"
+        f"unevictable {5 * mib}\n",
+        encoding="utf-8",
+    )
+    work_mib2, _, cache_mib2 = config_mod.get_container_memory_breakdown_mb()
+    assert cache_mib2 == pytest.approx(50.0)
+    assert work_mib2 == pytest.approx(210.0)
+
+    # Fallback when only aggregate `file` is present still subtracts shmem, dirty, writeback, unevictable.
+    v2_stat.write_text(
+        f"file {200 * mib}\n"
+        f"shmem {100 * mib}\n"
+        f"file_dirty {20 * mib}\n"
+        f"file_writeback {10 * mib}\n"
+        f"unevictable {10 * mib}\n",
+        encoding="utf-8",
+    )
+    work_mib3, _, cache_mib3 = config_mod.get_container_memory_breakdown_mb()
+    assert cache_mib3 == pytest.approx(60.0)
+    assert work_mib3 == pytest.approx(200.0)
+
+
+def test_cgroup_v1_excludes_clean_active_and_inactive_file_not_shmem_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cgroup v1 excludes clean total_inactive_file + total_active_file while keeping pinned/shmem counted."""
+    import src.config as config_mod
+
+    mib = 1024 * 1024
+    v1_cur = tmp_path / "memory.usage_in_bytes"
+    v1_max = tmp_path / "memory.limit_in_bytes"
+    v1_stat = tmp_path / "memory.stat"
+
+    v1_cur.write_text(f"{210 * mib}\n", encoding="utf-8")
+    v1_max.write_text(f"{300 * mib}\n", encoding="utf-8")
+    v1_stat.write_text(
+        f"cache {200 * mib}\n"
+        f"total_inactive_file {40 * mib}\n"
+        f"total_active_file {90 * mib}\n"
+        f"total_dirty {10 * mib}\n"
+        f"total_writeback {5 * mib}\n"
+        f"total_unevictable {5 * mib}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_CURRENT", tmp_path / "missing_v2_cur")
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_MAX", tmp_path / "missing_v2_max")
+    monkeypatch.setattr(config_mod, "_CGROUP_V1_USAGE", v1_cur)
+    monkeypatch.setattr(config_mod, "_CGROUP_V1_LIMIT", v1_max)
+    monkeypatch.setattr(config_mod, "_CGROUP_V1_STAT", v1_stat)
+
+    work_mib, limit_mib, cache_mib = config_mod.get_container_memory_breakdown_mb()
+    assert limit_mib == pytest.approx(300.0)
+    assert cache_mib == pytest.approx(110.0)
+    assert work_mib == pytest.approx(100.0)
+    assert get_container_memory_mb() == pytest.approx((100.0, 300.0))

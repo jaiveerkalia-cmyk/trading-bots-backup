@@ -29,6 +29,9 @@ URL_EXPIRED_CANDLES = "https://api-t1.fyers.in/data/history/fno/expired/historic
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_CLIENT_ROTATION_COOLDOWN_SEC = 15.0
 UPSTREAM_FAILURE_THRESHOLD = 3
+UPSTREAM_TIMEOUT_WAVE_THRESHOLD = 6
+UPSTREAM_READ_TIMEOUT_ROTATE_THRESHOLD = 3
+UPSTREAM_CLOSED_RECOVERY_STREAK = 3
 UPSTREAM_BACKOFF_TIERS_SEC: tuple[float, ...] = (60.0, 180.0, 300.0)
 UPSTREAM_SLICE_SEC = 1.5
 PRIME_PROBE_SYMBOL = "NSE:NIFTY23DECFUT"
@@ -287,6 +290,9 @@ class FyersDataClient:
         # Shared upstream outage circuit-breaker (independent of 429 rate_limit_hits and PAUSE)
         self._breaker_lock: Optional[asyncio.Lock] = None
         self._consecutive_upstream_failures: int = 0
+        self._consecutive_splittable_timeouts: int = 0
+        self._consecutive_read_timeouts: int = 0
+        self._closed_success_streak: int = 0
         self._breaker_state: str = "CLOSED"  # CLOSED | OPEN | HALF_OPEN
         self._breaker_tier: int = 0
         self._breaker_cooldown_until: Optional[float] = None
@@ -863,19 +869,39 @@ class FyersDataClient:
                 logger.warning("%s", log_msg)
             await self._sleep(sleep_for)
 
+    async def _record_read_timeout_wave(self) -> bool:
+        """Track consecutive ReadTimeouts; return True when staggered pool rotation is warranted."""
+        async with self._get_breaker_lock():
+            self._closed_success_streak = 0
+            self._consecutive_read_timeouts += 1
+            if self._consecutive_read_timeouts >= UPSTREAM_READ_TIMEOUT_ROTATE_THRESHOLD:
+                self._consecutive_read_timeouts = 0
+                return True
+            return False
+
     async def _record_upstream_success(self, *, is_probe: bool = False) -> None:
         was_recovering = False
         async with self._get_breaker_lock():
             if not is_probe and self._breaker_state != "CLOSED":
                 return
-            was_recovering = self._breaker_state != "CLOSED" or self._consecutive_upstream_failures > 0
-            self._consecutive_upstream_failures = 0
-            self._breaker_state = "CLOSED"
-            self._breaker_tier = 0
-            self._breaker_cooldown_until = None
-            self._breaker_probe_in_flight = False
-            self._breaker_reason = ""
-            self._breaker_last_log_mono = None
+            self._consecutive_read_timeouts = 0
+            if self._breaker_state != "CLOSED":
+                was_recovering = True
+                self._consecutive_upstream_failures = 0
+                self._consecutive_splittable_timeouts = 0
+                self._closed_success_streak = 0
+                self._breaker_state = "CLOSED"
+                self._breaker_tier = 0
+                self._breaker_cooldown_until = None
+                self._breaker_probe_in_flight = False
+                self._breaker_reason = ""
+                self._breaker_last_log_mono = None
+            elif self._consecutive_upstream_failures > 0 or self._consecutive_splittable_timeouts > 0:
+                self._closed_success_streak += 1
+                if self._closed_success_streak >= UPSTREAM_CLOSED_RECOVERY_STREAK:
+                    self._consecutive_upstream_failures = 0
+                    self._consecutive_splittable_timeouts = 0
+                    self._closed_success_streak = 0
         if was_recovering:
             logger.info("[UPSTREAM_RECOVERED] Circuit-breaker reset to CLOSED mem=%s", format_memory_usage())
 
@@ -894,6 +920,7 @@ class FyersDataClient:
 
         async with self._get_breaker_lock():
             now_mono = self._limiter._monotonic()
+            self._closed_success_streak = 0
             if is_probe:
                 self._breaker_probe_in_flight = False
                 self._consecutive_upstream_failures += 1
@@ -930,6 +957,29 @@ class FyersDataClient:
                     trip_log = self._format_upstream_wait_log(
                         reason=reason,
                         failures=self._consecutive_upstream_failures,
+                        sleep_sec=backoff_sec,
+                        tier_idx=self._breaker_tier,
+                    )
+                    need_rotate = True
+                    stay_in_gate = True
+            elif "timeout" in reason.lower() or reason.startswith("HTTP_5"):
+                self._consecutive_splittable_timeouts += 1
+                if self._consecutive_splittable_timeouts >= UPSTREAM_TIMEOUT_WAVE_THRESHOLD:
+                    wave_count = self._consecutive_splittable_timeouts
+                    self._consecutive_splittable_timeouts = 0
+                    self._consecutive_upstream_failures = max(
+                        self._consecutive_upstream_failures, UPSTREAM_FAILURE_THRESHOLD
+                    )
+                    self._breaker_tier = 0
+                    backoff_sec = UPSTREAM_BACKOFF_TIERS_SEC[self._breaker_tier]
+                    self._breaker_state = "OPEN"
+                    self._breaker_cooldown_until = now_mono + backoff_sec
+                    self._breaker_probe_in_flight = False
+                    self._breaker_reason = f"timeout_wave_{reason}"
+                    self._breaker_last_log_mono = now_mono
+                    trip_log = self._format_upstream_wait_log(
+                        reason=self._breaker_reason,
+                        failures=wave_count,
                         sleep_sec=backoff_sec,
                         tier_idx=self._breaker_tier,
                     )
@@ -997,7 +1047,7 @@ class FyersDataClient:
                 reason=reason,
                 count_for_breaker=True,
                 is_probe=True,
-                should_rotate=stale_pool,
+                should_rotate=stale_pool or is_timeout_err,
             )
             return False, False, retry_attempt, timeout_failures, None
 
@@ -1089,6 +1139,8 @@ class FyersDataClient:
                     stale_pool = isinstance(transport_exc, _STALE_POOL_ERRORS)
                     if stale_pool:
                         await self._rotate_client(type(transport_exc).__name__)
+                    elif is_timeout_err and await self._record_read_timeout_wave():
+                        await self._rotate_client("ReadTimeout wave")
 
                     should_ret, next_probe, retry_attempt, timeout_failures, delay = (
                         await self._handle_transient_failure(
@@ -1166,6 +1218,8 @@ class FyersDataClient:
 
                 if status == ErrorClass.TRANSIENT:
                     is_timeout_err = resp_status in _TIMEOUT_HTTP_CODES
+                    if is_timeout_err and await self._record_read_timeout_wave():
+                        await self._rotate_client(f"HTTP_{resp_status} wave")
                     reason_tag = f"HTTP_{resp_status}" if payload is not None or resp_status >= 500 else f"HTTP_{resp_status}_NON_JSON"
                     should_ret, next_probe, retry_attempt, timeout_failures, delay = (
                         await self._handle_transient_failure(

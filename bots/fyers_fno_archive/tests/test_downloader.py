@@ -1821,3 +1821,344 @@ async def test_downloader_plan_wait_recovers_and_exhaustion_leaves_zero_failed(t
         assert len(db2.get_contracts_for_expiry(exp2.expiry_id, [ContractStatus.PENDING])) == 2
     finally:
         db2.close()
+
+
+@pytest.mark.asyncio
+async def test_downloader_ignores_clean_active_file_cache_but_throttles_real_pressure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import src.config as config_mod
+
+    mib = 1024 * 1024
+    cg_dir = tmp_path / "cgroup"
+    cg_dir.mkdir(parents=True, exist_ok=True)
+    v2_cur = cg_dir / "memory.current"
+    v2_max = cg_dir / "memory.max"
+    v2_stat = cg_dir / "memory.stat"
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_CURRENT", v2_cur)
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_MAX", v2_max)
+    monkeypatch.setattr(config_mod, "_CGROUP_V2_STAT", v2_stat)
+
+    # Case A: 250 MiB total container cgroup usage, of which 183 MiB is clean active_file + inactive_file.
+    # Working memory is ~67 MiB (< 180 MiB threshold), so process_expiry must NOT emit [MEM_PRESSURE] or throttle.
+    v2_max.write_text(f"{300 * mib}\n", encoding="utf-8")
+    v2_cur.write_text(f"{250 * mib}\n", encoding="utf-8")
+    v2_stat.write_text(
+        f"anon {65 * mib}\n"
+        f"file {185 * mib}\n"
+        f"inactive_file {55 * mib}\n"
+        f"active_file {130 * mib}\n"
+        f"file_dirty {2 * mib}\n"
+        f"file_writeback 0\n"
+        f"shmem 0\n",
+        encoding="utf-8",
+    )
+
+    cfg_a, db_a, clock_a, _, _, client_a = _make_runtime(
+        tmp_path / "cache_ok",
+        start_ist=datetime(2026, 12, 25, 11, 20, 0, tzinfo=_IST),
+        max_concurrency=3,
+    )
+    try:
+        u_a = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp_a = _seed_expiry_with_contracts(
+            db_a,
+            underlying=u_a,
+            expiry_date="2026-12-22",
+            contracts=[
+                (f"NSE:NIFTY26D22{25000 + i * 100}CE", InstrumentType.OPT, OptionRight.CE, float(25000 + i * 100), True)
+                for i in range(4)
+            ],
+        )
+        ts = _ist_epoch(2026, 12, 22, 15, 0)
+        sleeps_a: list[float] = []
+
+        async def _spy_sleep_a(sec: float) -> None:
+            sleeps_a.append(sec)
+            await clock_a.sleep(sec)
+
+        caplog.clear()
+        with respx.mock(assert_all_called=False) as mock_a:
+            def _handler_a(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                if qs.get("resolution") == "1" and qs.get("range_to") == "2026-12-22":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[ts, 50.0, 51.0, 49.0, 50.5, 25, 100]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock_a.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler_a)
+            async with client_a:
+                status_a = await process_expiry(
+                    client_a, db_a, cfg_a, u_a, exp_a, asyncio.Event(), ignore_market_hours=True, sleep_fn=_spy_sleep_a
+                )
+
+        assert status_a == ExpiryStatus.FINALIZED
+        assert sleeps_a == []
+        assert not any("[MEM_PRESSURE]" in r.message for r in caplog.records)
+    finally:
+        db_a.close()
+
+    # Case B: Real non-reclaimable memory pressure (anon + file_dirty >= 180 MiB) STILL triggers [MEM_PRESSURE].
+    v2_cur.write_text(f"{250 * mib}\n", encoding="utf-8")
+    v2_stat.write_text(
+        f"anon {170 * mib}\n"
+        f"file {80 * mib}\n"
+        f"inactive_file {10 * mib}\n"
+        f"active_file {20 * mib}\n"
+        f"file_dirty {50 * mib}\n"
+        f"file_writeback 0\n"
+        f"shmem 0\n",
+        encoding="utf-8",
+    )
+
+    cfg_b, db_b, clock_b, _, _, client_b = _make_runtime(
+        tmp_path / "real_pressure",
+        start_ist=datetime(2026, 12, 25, 11, 25, 0, tzinfo=_IST),
+        max_concurrency=3,
+    )
+    try:
+        u_b = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp_b = _seed_expiry_with_contracts(
+            db_b,
+            underlying=u_b,
+            expiry_date="2026-12-22",
+            contracts=[
+                (f"NSE:NIFTY26D22{25000 + i * 100}CE", InstrumentType.OPT, OptionRight.CE, float(25000 + i * 100), True)
+                for i in range(4)
+            ],
+        )
+        ts = _ist_epoch(2026, 12, 22, 15, 0)
+        sleeps_b: list[float] = []
+
+        async def _spy_sleep_b(sec: float) -> None:
+            sleeps_b.append(sec)
+            # Simulate memory reclaim after one backpressure poll so test completes without spinning.
+            v2_cur.write_text(f"{110 * mib}\n", encoding="utf-8")
+            v2_stat.write_text(
+                f"anon {80 * mib}\nfile {30 * mib}\ninactive_file {10 * mib}\nactive_file {20 * mib}\n",
+                encoding="utf-8",
+            )
+            await clock_b.sleep(sec)
+
+        caplog.clear()
+        with respx.mock(assert_all_called=False) as mock_b:
+            def _handler_b(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                if qs.get("resolution") == "1" and qs.get("range_to") == "2026-12-22":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[ts, 50.0, 51.0, 49.0, 50.5, 25, 100]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock_b.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler_b)
+            async with client_b:
+                status_b = await process_expiry(
+                    client_b, db_b, cfg_b, u_b, exp_b, asyncio.Event(), ignore_market_hours=True, sleep_fn=_spy_sleep_b
+                )
+
+        assert status_b == ExpiryStatus.FINALIZED
+        assert len(sleeps_b) >= 1
+        assert any("[MEM_PRESSURE]" in r.message for r in caplog.records)
+    finally:
+        db_b.close()
+
+
+@pytest.mark.asyncio
+async def test_adaptive_chunk_step_down_prevents_repeated_45d_timeouts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, db, clock, _, _, client = _make_runtime(
+        tmp_path / "adapt",
+        start_ist=datetime(2026, 12, 25, 14, 50, 0, tzinfo=_IST),
+        max_concurrency=1,
+    )
+    try:
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        exp_date = date(2023, 5, 25)
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=u,
+            expiry_date=exp_date.isoformat(),
+            contracts=[
+                (f"NSE:NIFTY23MAY{18000 + i * 50}CE", InstrumentType.OPT, OptionRight.CE, float(18000 + i * 50), True)
+                for i in range(12)
+            ],
+        )
+        # Keep only the 1m window inside [2023-04-11..2023-05-25] (45d) by mocking floor via contracts' 1m span:
+        # Specifically let idx=0 [2023-04-11..2023-05-25] (45d) carry data and idx=1 return NO_DATA via 1D probe.
+        observed_spans: list[tuple[str, int]] = []
+        timed_out_big_syms: set[str] = set()
+        # Look up the deterministic pickup order so we know which first 2 contracts run!
+        ordered = _order_contracts_interleaved(
+            int(exp.expiry_id), db.get_contracts_for_expiry(int(exp.expiry_id), [ContractStatus.PENDING])
+        )
+        slow_first_two = {ordered[0].contract_symbol, ordered[1].contract_symbol}
+        ts = _ist_epoch(2023, 5, 25, 15, 0)
+
+        with caplog.at_level(logging.INFO), respx.mock(assert_all_called=False) as mock:
+            def _handler(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                sym = qs["symbol"]
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+                span = (r_to - r_from).days + 1
+                if qs.get("resolution") == "1D":
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+                observed_spans.append((sym, span))
+                # First 2 contracts time out on 45d chunks (>23d); after that NO 45d requests should fire until clean streak!
+                if sym in slow_first_two and span > 23:
+                    timed_out_big_syms.add(sym)
+                    raise httpx.ReadTimeout("slow 45d monthly")
+
+                if r_to == exp_date or r_from >= date(2023, 4, 11):
+                    # Older subchunk may be outside [2023-04-11..2023-05-25]? No, both halves lie inside 45d; give bar in newest day
+                    bar_ts = _ist_epoch(r_to.year, r_to.month, r_to.day, 15, 0)
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[min(ts, bar_ts), 50.0, 51.0, 49.0, 50.5, 25, 100]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler)
+            async with client:
+                status = await process_expiry(
+                    client, db, cfg, u, exp, asyncio.Event(), ignore_market_hours=True, sleep_fn=clock.sleep
+                )
+
+        assert status == ExpiryStatus.FINALIZED
+        assert len(timed_out_big_syms) >= 1
+        # Next 8 clean contracts (after big_splits>=2 tightened cap) must NEVER query span > 23d!
+        last_split_idx = max(
+            idx for idx, c in enumerate(ordered) if c.contract_symbol in timed_out_big_syms
+        )
+        middle_syms = [c.contract_symbol for c in ordered[last_split_idx + 1 : last_split_idx + 9]]
+        middle_big_calls = [s for (s, sp) in observed_spans if s in middle_syms and sp > 23]
+        assert middle_big_calls == []
+        # After 8 clean DONE contracts, default 45d chunks restore for trailing contracts!
+        tail_syms = {c.contract_symbol for c in ordered[last_split_idx + 9 :]}
+        tail_big_calls = [s for (s, sp) in observed_spans if s in tail_syms and sp > 23]
+        assert len(tail_big_calls) >= 2
+        assert any("[ADAPTIVE_CHUNK]" in r.message for r in caplog.records)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_timeout_failed_expiry_self_heals_once_preserving_done_shards(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, db, clock, _, _, _ = _make_runtime(
+        tmp_path / "heal",
+        start_ist=datetime(2026, 12, 25, 14, 29, 0, tzinfo=_IST),
+        max_concurrency=1,
+    )
+    # Build client with max_retries=2 so 7d timeout exhaustion runs cleanly on FakeClock
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.wall_time, sleep_fn=clock.sleep)
+    auth.set_manual_token("TOK_HEAL")
+    lim = ThreeTierRateLimiter(cfg, db, monotonic_fn=clock.monotonic, now_fn=clock.wall_time, sleep_fn=clock.sleep)
+    client = FyersDataClient(
+        cfg,
+        auth,
+        lim,
+        max_retries=2,
+        rotation_cooldown_sec=0.0,
+        sleep_fn=clock.sleep,
+        jitter_fn=lambda a, b: 0.0,
+        ignore_market_hours=True,
+    )
+
+    try:
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        # Direct 7d window via NSE floor so one contract hits <=7d timeout exhaustion cleanly on pass 1!
+        # Wait: floor for NSE is 2022-01-01; instead have contract #3 fail only on >0d split down to 7d on pass 1!
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=u,
+            expiry_date="2023-04-27",
+            contracts=[
+                ("NSE:NIFTY23APR18000CE", InstrumentType.OPT, OptionRight.CE, 18000.0, True),
+                ("NSE:NIFTY23APR18100CE", InstrumentType.OPT, OptionRight.CE, 18100.0, True),
+                ("NSE:NIFTY23APR15600CE", InstrumentType.OPT, OptionRight.CE, 15600.0, True),
+            ],
+        )
+        assert exp.expiry_id is not None
+        ts = _ist_epoch(2023, 4, 27, 15, 0)
+        done_calls_per_sym: dict[str, int] = {}
+        bad_7d_calls = 0
+
+        with caplog.at_level(logging.INFO), respx.mock(assert_all_called=False) as mock:
+            def _handler(request: httpx.Request) -> httpx.Response:
+                nonlocal bad_7d_calls
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                sym = qs["symbol"]
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+                span = (r_to - r_from).days + 1
+                done_calls_per_sym[sym] = done_calls_per_sym.get(sym, 0) + 1
+
+                if sym in ("NSE:NIFTY23APR18000CE", "NSE:NIFTY23APR18100CE"):
+                    if qs.get("resolution") == "1" and r_to == date(2023, 4, 27):
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                                "candles": [[ts, 100.0, 101.0, 99.0, 100.5, 50, 1000]],
+                            },
+                        )
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+                # Contract 3: times out all the way down to <=7d on pass 1 (3 attempts at <=7d), succeeds on [SELF_HEAL] pass 2!
+                if qs.get("resolution") == "1":
+                    if r_to >= date(2023, 4, 21) and span > 7 and bad_7d_calls < 3:
+                        raise httpx.ReadTimeout("timeout initial big chunk")
+                    if span <= 7 and bad_7d_calls < 3:
+                        bad_7d_calls += 1
+                        raise httpx.ReadTimeout("timeout 7d pass 1")
+                    if r_to >= date(2023, 3, 15):
+                        bar_ts = _ist_epoch(r_to.year, r_to.month, r_to.day, 15, 0)
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                                "candles": [[min(ts, bar_ts), 200.0, 201.0, 199.0, 200.5, 80, 2000]],
+                            },
+                        )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler)
+            async with client:
+                stats = await run_download_loop(
+                    client, db, cfg, tiers=[1], ignore_market_hours=True, sleep_fn=clock.sleep
+                )
+
+        assert stats["expiries_finalized"] == 1
+        assert stats["expiries_failed"] == 0
+        assert stats["contracts_done"] == 3
+        assert stats["contracts_failed"] == 0
+        assert db.get_expiry_by_id(exp.expiry_id).status == ExpiryStatus.FINALIZED  # type: ignore[union-attr]
+        assert any("[SELF_HEAL]" in r.message for r in caplog.records)
+        # Sibling DONE contracts must NOT be refetched during [SELF_HEAL] (exactly 2x1m + 1x1D calls from pass 1)
+        assert done_calls_per_sym["NSE:NIFTY23APR18000CE"] == 3
+        assert done_calls_per_sym["NSE:NIFTY23APR18100CE"] == 3
+        # Pass 2 runs under <=14d cap
+        assert bad_7d_calls == 3
+    finally:
+        db.close()
