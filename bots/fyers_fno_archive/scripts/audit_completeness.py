@@ -8,9 +8,10 @@ staging shards, or runtime state files.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import csv
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -18,7 +19,8 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import sys
-from typing import Any, Optional, Sequence
+import time
+from typing import Any, Callable, Optional, Sequence
 import uuid
 import zipfile
 
@@ -64,9 +66,46 @@ _MONTHLY_AFTER_NOV2024_INDEX_ROOTS = frozenset({"BANKNIFTY", "FINNIFTY", "MIDCPN
 _CAS_AUG_2026_DATE = "2026-08-03"
 _CAS_DEC_2026_DATE = "2026-12-07"
 _NAMED_MUHURAT_WINDOWS: dict[str, tuple[int, int]] = {
+    "2018-11-07": (17 * 60 + 30, 18 * 60 + 30),
+    "2019-10-27": (18 * 60 + 15, 19 * 60 + 15),
+    "2020-11-14": (18 * 60 + 15, 19 * 60 + 15),
+    "2021-11-04": (18 * 60 + 15, 19 * 60 + 15),
+    "2022-10-24": (18 * 60 + 15, 19 * 60 + 15),
+    "2023-11-12": (18 * 60 + 15, 19 * 60 + 15),
+    "2024-11-01": (18 * 60, 19 * 60),
     "2025-10-21": (13 * 60 + 45, 14 * 60 + 45),
     "2026-11-08": (14 * 60 + 20, 15 * 60 + 40),
 }
+# Known historical regular-session extensions (e.g. Feb 24, 2021 NSE halt reopening until 17:00 IST).
+_EXTENDED_CLOSE_MODS: dict[str, int] = {
+    "2021-02-24": 17 * 60,
+}
+_EPOCH_DATE = date(1970, 1, 1)
+_DAY_IDX_AUG_2026 = (date.fromisoformat(_CAS_AUG_2026_DATE) - _EPOCH_DATE).days
+_DAY_IDX_DEC_2026 = (date.fromisoformat(_CAS_DEC_2026_DATE) - _EPOCH_DATE).days
+_SPECIAL_SESSION_DAY_INDICES: frozenset[int] = frozenset(
+    (date.fromisoformat(d) - _EPOCH_DATE).days
+    for d in (*_NAMED_MUHURAT_WINDOWS.keys(), *_EXTENDED_CLOSE_MODS.keys())
+)
+
+_PA_1000_I64 = pa.scalar(1000, type=pa.int64())
+_PA_19800_I64 = pa.scalar(_IST_OFFSET_SEC, type=pa.int64())
+_PA_86400_I64 = pa.scalar(_SECONDS_PER_DAY, type=pa.int64())
+_PA_60_I64 = pa.scalar(60, type=pa.int64())
+_PA_3_I64 = pa.scalar(3, type=pa.int64())
+_PA_7_I64 = pa.scalar(7, type=pa.int64())
+_PA_5_I64 = pa.scalar(5, type=pa.int64())
+_PA_0_I64 = pa.scalar(0, type=pa.int64())
+_PA_540_I64 = pa.scalar(9 * 60, type=pa.int64())
+_PA_554_I64 = pa.scalar(9 * 60 + 14, type=pa.int64())
+_PA_555_I64 = pa.scalar(9 * 60 + 15, type=pa.int64())
+_PA_1435_I64 = pa.scalar(23 * 60 + 55, type=pa.int64())
+_PA_929_I64 = pa.scalar(15 * 60 + 29, type=pa.int64())
+_PA_939_I64 = pa.scalar(15 * 60 + 39, type=pa.int64())
+_PA_944_I64 = pa.scalar(15 * 60 + 44, type=pa.int64())
+_PA_AUG_DAY_I64 = pa.scalar(_DAY_IDX_AUG_2026, type=pa.int64())
+_PA_DEC_DAY_I64 = pa.scalar(_DAY_IDX_DEC_2026, type=pa.int64())
+_PA_MUHURAT_DAYS = pa.array(sorted(_SPECIAL_SESSION_DAY_INDICES), type=pa.int64())
 
 _AUTH_HEADER_SECRET_RE = re.compile(r"([A-Za-z0-9]+-(?:100|200):)[^\s\"',}]+")
 _KV_SECRET_RE = re.compile(
@@ -102,12 +141,83 @@ def _now_ist_date() -> date:
     return datetime.now(tz=IST_TIMEZONE).date()
 
 
+@lru_cache(maxsize=8192)
+def _ist_day_info(day_idx: int) -> tuple[str, int]:
+    """Cached ``(ist_date_iso, weekday_0_mon)`` lookup by UTC+05:30 day index."""
+    dt_date = _EPOCH_DATE + timedelta(days=int(day_idx))
+    return dt_date.isoformat(), dt_date.weekday()
+
+
 def _ist_date_from_epoch_ms(ms_val: int) -> tuple[str, int, int]:
     """Return ``(ist_date_iso, weekday_0_mon, minute_of_day)`` using exact epoch math."""
     ist_sec = (int(ms_val) // 1000) + _IST_OFFSET_SEC
     day_idx, sec_of_day = divmod(ist_sec, _SECONDS_PER_DAY)
-    dt_date = date(1970, 1, 1) + timedelta(days=day_idx)
-    return dt_date.isoformat(), dt_date.weekday(), sec_of_day // 60
+    ist_iso, weekday = _ist_day_info(day_idx)
+    return ist_iso, weekday, sec_of_day // 60
+
+
+class _AuditProgress:
+    """Rate-limited stderr progress & ETA ticker (leaves stdout clean for JSON/human reports)."""
+
+    def __init__(
+        self,
+        pass_label: str,
+        total_files: int,
+        *,
+        total_bytes: int = 0,
+        interval_sec: float = 5.0,
+    ) -> None:
+        self.pass_label = pass_label
+        self.total_files = max(0, int(total_files))
+        self.total_bytes = max(0, int(total_bytes))
+        self.interval_sec = float(interval_sec)
+        self.started_ts = time.monotonic()
+        self.last_emit_ts = self.started_ts
+        self.done_files = 0
+        self.done_bytes = 0
+        self.done_rows = 0
+
+    def update(self, *, files_inc: int = 1, bytes_inc: int = 0, rows_inc: int = 0, force: bool = False) -> None:
+        self.done_files += files_inc
+        self.done_bytes += bytes_inc
+        self.done_rows += rows_inc
+        if self.interval_sec <= 0.0 or self.total_files < 5:
+            return
+        now = time.monotonic()
+        if not force and (now - self.last_emit_ts) < self.interval_sec:
+            return
+        self.last_emit_ts = now
+        elapsed = max(0.05, now - self.started_ts)
+        pct = 100.0 * self.done_files / max(1, self.total_files)
+        eta_s: Optional[float] = None
+        if self.total_bytes > 0 and self.done_bytes > 0:
+            rate_b = self.done_bytes / elapsed
+            eta_s = max(0.0, self.total_bytes - self.done_bytes) / max(1.0, rate_b)
+            metric = (
+                f"data={self.done_bytes / 1024**3:.2f}/{self.total_bytes / 1024**3:.2f} GiB | "
+                f"speed={rate_b / 1048576.0:.1f} MB/s"
+            )
+        elif self.done_rows > 0:
+            rate_f = self.done_files / elapsed
+            eta_s = max(0.0, self.total_files - self.done_files) / max(1e-6, rate_f)
+            rate_mr = (self.done_rows / 1_000_000.0) / elapsed
+            metric = f"rows={self.done_rows / 1_000_000.0:.1f}M | rate={rate_mr:.2f}M rows/s"
+        else:
+            rate_f = self.done_files / elapsed
+            eta_s = max(0.0, self.total_files - self.done_files) / max(1e-6, rate_f)
+            metric = f"elapsed={elapsed:.0f}s"
+
+        if eta_s is None:
+            eta_str = "calc"
+        elif eta_s < 60:
+            eta_str = f"{eta_s:.0f}s"
+        else:
+            eta_str = f"{eta_s / 60.0:.1f}m"
+        print(
+            f"[AUDIT] {self.pass_label} files={self.done_files}/{self.total_files} ({pct:.1f}%) | {metric} | eta={eta_str}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _open_readonly_sqlite(db_path: Path) -> sqlite3.Connection:
@@ -463,7 +573,10 @@ def _expiry_gap_threshold_days(
 
 
 def _nse_bse_regular_close_mod(ist_day: str) -> int:
-    """Return inclusive NSE/BSE regular F&O close minute-of-day across CAS eras."""
+    """Return inclusive NSE/BSE regular F&O close minute-of-day across CAS eras & known extensions."""
+    ext = _EXTENDED_CLOSE_MODS.get(ist_day)
+    if ext is not None:
+        return ext
     if ist_day < _CAS_AUG_2026_DATE:
         return 15 * 60 + 29
     if ist_day < _CAS_DEC_2026_DATE:
@@ -471,8 +584,18 @@ def _nse_bse_regular_close_mod(ist_day: str) -> int:
     return 15 * 60 + 44
 
 
-def detect_expiry_gaps_by_instrument(db_path: Path) -> list[dict[str, Any]]:
+def detect_expiry_gaps_by_instrument(
+    db_path: Path,
+    *,
+    exchanges: Optional[Sequence[str]] = None,
+    underlyings: Optional[Sequence[str]] = None,
+    tiers: Optional[Sequence[int]] = None,
+) -> list[dict[str, Any]]:
     """Independently detect chronological expiry gaps on ``futures`` and ``options`` series."""
+    ex_filter = {str(x).strip().upper() for x in exchanges} if exchanges else None
+    root_filter = {str(x).strip().upper() for x in underlyings} if underlyings else None
+    tier_filter = {int(t) for t in tiers} if tiers else None
+
     conn = _open_readonly_sqlite(db_path)
     try:
         rows = conn.execute(
@@ -489,6 +612,12 @@ def detect_expiry_gaps_by_instrument(db_path: Path) -> list[dict[str, Any]]:
 
     series_dates: dict[tuple[int, str], dict[str, Any]] = {}
     for row in rows:
+        if ex_filter is not None and str(row["exchange"]).upper() not in ex_filter:
+            continue
+        if root_filter is not None and str(row["root_name"]).upper() not in root_filter:
+            continue
+        if tier_filter is not None and int(row["priority_tier"]) not in tier_filter:
+            continue
         uid = int(row["underlying_id"])
         exp_date_str = str(row["expiry_date"])
         try:
@@ -692,6 +821,8 @@ def audit_db_vs_parquet(
     underlyings: Optional[Sequence[str]] = None,
     tiers: Optional[Sequence[int]] = None,
     today_ist: Optional[date] = None,
+    progress_interval_sec: float = 0.0,
+    _scoped_files_out: Optional[list[Path]] = None,
 ) -> dict[str, Any]:
     """Perform a strictly read-only SQLite vs Parquet completeness, parity, and ops audit."""
     configure_arrow_runtime()
@@ -924,6 +1055,15 @@ def audit_db_vs_parquet(
 
         verified_crc_count = 0
         verified_sha_count = 0
+        expected_total_bytes = sum(int(r.get("file_size_bytes") or 0) for r in audited_finalized) + sum(
+            int(r.get("file_size_bytes") or 0) for r in audited_offloaded
+        )
+        integrity_prog = _AuditProgress(
+            "pass=1/3(integrity)" if (verify_checksums or verify_sha256) else "pass=1/3(metadata)",
+            len(audited_finalized) + len(audited_offloaded),
+            total_bytes=expected_total_bytes,
+            interval_sec=progress_interval_sec,
+        )
 
         for row in audited_finalized:
             eid = int(row["expiry_id"])
@@ -939,6 +1079,7 @@ def audit_db_vs_parquet(
                         "message": "FINALIZED expiry has empty parquet_path in SQLite",
                     }
                 )
+                integrity_prog.update(files_inc=1, bytes_inc=int(row.get("file_size_bytes") or 0))
                 continue
             target_path = _resolve_parquet_path(
                 row.get("parquet_path"),
@@ -948,6 +1089,8 @@ def audit_db_vs_parquet(
                 root_name=str(row["root_name"]),
                 expiry_date=str(row["expiry_date"]),
             )
+            if _scoped_files_out is not None and target_path.is_file():
+                _scoped_files_out.append(target_path)
             crc_ok, sha_ok = _verify_one_parquet_entry(
                 row,
                 target_path,
@@ -965,6 +1108,7 @@ def audit_db_vs_parquet(
             )
             verified_crc_count += int(crc_ok)
             verified_sha_count += int(sha_ok)
+            integrity_prog.update(files_inc=1, bytes_inc=int(row.get("file_size_bytes") or 0))
 
         # Verify OFFLOADED DB parity (+ files when offload_dir is provided).
         audited_offload_ids = {int(r["expiry_id"]) for r in audited_offloaded}
@@ -980,6 +1124,8 @@ def audit_db_vs_parquet(
                     root_name=str(row["root_name"]),
                     expiry_date=str(row["expiry_date"]),
                 )
+                if _scoped_files_out is not None and off_path.is_file():
+                    _scoped_files_out.append(off_path)
                 crc_ok, sha_ok = _verify_one_parquet_entry(
                     row,
                     off_path,
@@ -997,6 +1143,7 @@ def audit_db_vs_parquet(
                 )
                 verified_crc_count += int(crc_ok)
                 verified_sha_count += int(sha_ok)
+                integrity_prog.update(files_inc=1, bytes_inc=int(row.get("file_size_bytes") or 0))
             else:
                 if int(cstats.get("non_terminal_cnt") or 0) > 0:
                     errors.append(
@@ -1268,27 +1415,136 @@ def audit_db_vs_parquet(
         conn.close()
 
 
+def _empty_day_rec(weekday: int) -> dict[str, Any]:
+    return {
+        "weekday": weekday,
+        "total_bars": 0,
+        "regular_bars": 0,
+        "evening_bars": 0,
+        "named_muhurat_bars": 0,
+        "outside_count": 0,
+        "outside_examples": [],
+        "latest_outside_example": None,
+        "fut_sym_counts": defaultdict(int),
+    }
+
+
+def _record_outside_example(
+    d_rec: dict[str, Any],
+    *,
+    sym: str,
+    ist_day: str,
+    weekday: int,
+    mod: int,
+    file_path: Path,
+) -> None:
+    if (18 * 60) <= mod <= (19 * 60 + 30):
+        d_rec["evening_bars"] += 1
+    d_rec["outside_count"] += 1
+    example = {
+        "contract_symbol": sym,
+        "ist_date": ist_day,
+        "weekday": weekday,
+        "ist_hhmm": f"{mod // 60:02d}:{mod % 60:02d}",
+        "path": str(file_path),
+    }
+    if len(d_rec["outside_examples"]) < 4:
+        d_rec["outside_examples"].append(example)
+    else:
+        prev_latest = d_rec["latest_outside_example"]
+        if prev_latest is None or example["ist_hhmm"] >= prev_latest["ist_hhmm"]:
+            d_rec["latest_outside_example"] = example
+
+
+def _accumulate_session_rows_python(
+    batch: pa.RecordBatch,
+    *,
+    file_path: Path,
+    ex_eff: str,
+    track_fut: bool,
+    file_day_stats: dict[str, dict[str, Any]],
+) -> None:
+    syms = batch["contract_symbol"].to_pylist()
+    insts = batch["instrument_type"].to_pylist()
+    ts_ms_list = batch["timestamp"].cast(pa.int64()).to_pylist()
+    for sym, inst, ms_val in zip(syms, insts, ts_ms_list):
+        if ms_val is None:
+            continue
+        ist_day, weekday, mod = _ist_date_from_epoch_ms(int(ms_val))
+        day_rec = file_day_stats.get(ist_day)
+        if day_rec is None:
+            day_rec = _empty_day_rec(weekday)
+            file_day_stats[ist_day] = day_rec
+        day_rec["total_bars"] += 1
+
+        inst_str = str(inst)
+        is_named_muhurat_day = False
+        if ex_eff == "MCX":
+            in_allowed = (9 * 60) <= mod <= (23 * 60 + 55)
+            in_regular_clock = in_allowed
+        else:
+            close_mod = _nse_bse_regular_close_mod(ist_day)
+            muhurat_win = _NAMED_MUHURAT_WINDOWS.get(ist_day)
+            if muhurat_win is not None:
+                is_named_muhurat_day = True
+                in_regular_clock = False
+                in_allowed = muhurat_win[0] <= mod <= muhurat_win[1]
+            else:
+                is_fut_preopen = (
+                    inst_str == InstrumentType.FUT.value
+                    and (9 * 60) <= mod <= (9 * 60 + 14)
+                )
+                in_regular_clock = ((9 * 60 + 15) <= mod <= close_mod) or is_fut_preopen
+                in_allowed = in_regular_clock and weekday < 5
+
+        if is_named_muhurat_day and in_allowed:
+            day_rec["named_muhurat_bars"] += 1
+        elif ex_eff == "MCX" and in_allowed:
+            if weekday < 5:
+                day_rec["regular_bars"] += 1
+            else:
+                _record_outside_example(
+                    day_rec, sym=str(sym), ist_day=ist_day, weekday=weekday, mod=mod, file_path=file_path
+                )
+        elif in_regular_clock and weekday < 5:
+            day_rec["regular_bars"] += 1
+        else:
+            _record_outside_example(
+                day_rec, sym=str(sym), ist_day=ist_day, weekday=weekday, mod=mod, file_path=file_path
+            )
+
+        if track_fut and inst_str == InstrumentType.FUT.value:
+            day_rec["fut_sym_counts"][str(sym)] += 1
+
+
 def check_ist_sessions_and_truncation(
     parquet_root: Path,
     *,
     min_nse_bse_fut_bars: int = _DEFAULT_NSE_BSE_MIN_BARS,
     min_mcx_fut_bars: int = _DEFAULT_MCX_MIN_BARS,
+    files: Optional[Sequence[Path]] = None,
+    progress_interval_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Verify IST trading session timestamps (catching ``+05:30`` shifts) and front-month FUT bar counts."""
     configure_arrow_runtime()
     root = Path(parquet_root)
-    files = sorted(p for p in root.rglob("*.parquet") if p.is_file()) if root.is_dir() else []
+    if files is not None:
+        scan_files = [Path(p) for p in files if Path(p).is_file()]
+    else:
+        scan_files = sorted(p for p in root.rglob("*.parquet") if p.is_file()) if root.is_dir() else []
 
     outside_session_violations: list[dict[str, Any]] = []
     special_sessions: list[dict[str, Any]] = []
     schema_errors: list[dict[str, Any]] = []
 
-    # (exchange, root_name, ist_day) -> list of (expiry_date_key, contract_symbol, fut_bar_count)
+    # (exchange, root_name, ist_day) -> dict[contract_symbol -> (expiry_date_key, fut_bar_count)]
     fut_counts: dict[tuple[str, str, str], dict[str, tuple[str, int]]] = defaultdict(dict)
     special_days_by_ex: set[tuple[str, str]] = set()
+    prog = _AuditProgress("pass=2/3(sessions)", len(scan_files), interval_sec=progress_interval_sec)
 
-    for file_path in files:
+    for file_path in scan_files:
         pf: Optional[pq.ParquetFile] = None
+        file_rows = 0
         try:
             pf = pq.ParquetFile(str(file_path), pre_buffer=False)
             ts_field = pf.schema_arrow.field("timestamp")
@@ -1302,13 +1558,19 @@ def check_ist_sessions_and_truncation(
                 )
                 continue
 
-            exchange: Optional[str] = None
-            asset_class: Optional[str] = None
-            underlying: Optional[str] = None
-            expiry_date_str: Optional[str] = None
+            exchange, asset_class, underlying, expiry_date_str = _infer_partition_metadata(file_path)
+            has_path_meta = "exchange=" in str(file_path)
 
             # Day stats within this file: ist_day -> stats
             file_day_stats: dict[str, dict[str, Any]] = {}
+
+            def _get_day_rec(d_idx: int) -> dict[str, Any]:
+                ist_iso, wk = _ist_day_info(d_idx)
+                rec = file_day_stats.get(ist_iso)
+                if rec is None:
+                    rec = _empty_day_rec(wk)
+                    file_day_stats[ist_iso] = rec
+                return rec
 
             for batch in pf.iter_batches(
                 batch_size=65_536,
@@ -1317,86 +1579,125 @@ def check_ist_sessions_and_truncation(
             ):
                 if batch.num_rows == 0:
                     continue
-                syms = batch["contract_symbol"].to_pylist()
-                insts = batch["instrument_type"].to_pylist()
-                ts_ms_list = batch["timestamp"].cast(pa.int64()).to_pylist()
+                file_rows += int(batch.num_rows)
 
-                if exchange is None and syms:
+                sym_arr = batch["contract_symbol"]
+                inst_arr = batch["instrument_type"]
+                ts_arr = batch["timestamp"].cast(pa.int64())
+
+                if not has_path_meta and batch.num_rows > 0:
+                    first_sym = sym_arr[0].as_py()
                     exchange, asset_class, underlying, expiry_date_str = _infer_partition_metadata(
-                        file_path, first_symbol=str(syms[0])
+                        file_path, first_symbol=str(first_sym) if first_sym is not None else None
                     )
+                    has_path_meta = True
 
-                for sym, inst, ms_val in zip(syms, insts, ts_ms_list):
-                    if ms_val is None:
+                ex_eff_batch = exchange or "NSE"
+                cls_eff_batch = asset_class or "STOCK"
+                root_eff_batch = underlying or "UNKNOWN"
+                track_fut = cls_eff_batch in ("INDEX", "COMMODITY") or root_eff_batch in _INDEX_AND_MCX_ROOTS
+
+                if ts_arr.null_count > 0:
+                    valid_mask = pc.is_valid(ts_arr)
+                    ts_arr = pc.filter(ts_arr, valid_mask)
+                    sym_arr = pc.filter(sym_arr, valid_mask)
+                    inst_arr = pc.filter(inst_arr, valid_mask)
+                    if len(ts_arr) == 0:
                         continue
-                    ist_day, weekday, mod = _ist_date_from_epoch_ms(int(ms_val))
-                    day_rec = file_day_stats.setdefault(
-                        ist_day,
-                        {
-                            "weekday": weekday,
-                            "total_bars": 0,
-                            "regular_bars": 0,
-                            "evening_bars": 0,
-                            "named_muhurat_bars": 0,
-                            "outside_count": 0,
-                            "outside_examples": [],
-                            "latest_outside_example": None,
-                            "fut_sym_counts": defaultdict(int),
-                        },
+
+                ist_sec = pc.add(pc.divide(ts_arr, _PA_1000_I64), _PA_19800_I64)
+                if pc.any(pc.less(ist_sec, _PA_0_I64)).as_py():
+                    _accumulate_session_rows_python(
+                        batch,
+                        file_path=file_path,
+                        ex_eff=ex_eff_batch,
+                        track_fut=track_fut,
+                        file_day_stats=file_day_stats,
                     )
-                    day_rec["total_bars"] += 1
+                    continue
 
-                    ex_eff = exchange or "NSE"
-                    inst_str = str(inst)
-                    is_named_muhurat_day = False
-                    if ex_eff == "MCX":
-                        in_allowed = (9 * 60) <= mod <= (23 * 60 + 55)
-                        in_evening_special = False
-                        in_regular_clock = in_allowed
-                    else:
-                        close_mod = _nse_bse_regular_close_mod(ist_day)
-                        muhurat_win = _NAMED_MUHURAT_WINDOWS.get(ist_day)
-                        in_evening_special = (18 * 60) <= mod <= (19 * 60 + 30)
-                        if muhurat_win is not None:
-                            is_named_muhurat_day = True
-                            in_regular_clock = False
-                            in_allowed = muhurat_win[0] <= mod <= muhurat_win[1]
-                        else:
-                            is_fut_preopen = (
-                                inst_str == InstrumentType.FUT.value
-                                and (9 * 60) <= mod <= (9 * 60 + 14)
-                            )
-                            in_regular_clock = ((9 * 60 + 15) <= mod <= close_mod) or is_fut_preopen
-                            in_allowed = in_regular_clock and weekday < 5
+                day_idx = pc.divide(ist_sec, _PA_86400_I64)
+                vc_all = pc.value_counts(day_idx).to_pylist()
+                if ex_eff_batch != "MCX" and any(int(item["values"]) in _SPECIAL_SESSION_DAY_INDICES for item in vc_all):
+                    muh_mask = pc.is_in(day_idx, value_set=_PA_MUHURAT_DAYS)
+                    muh_sub = pa.table({"contract_symbol": sym_arr, "instrument_type": inst_arr, "timestamp": ts_arr}).filter(muh_mask)
+                    if muh_sub.num_rows > 0:
+                        _accumulate_session_rows_python(
+                            muh_sub,
+                            file_path=file_path,
+                            ex_eff=ex_eff_batch,
+                            track_fut=track_fut,
+                            file_day_stats=file_day_stats,
+                        )
+                    non_muh_mask = pc.invert(muh_mask)
+                    if not pc.any(non_muh_mask).as_py():
+                        continue
+                    sym_arr = pc.filter(sym_arr, non_muh_mask)
+                    inst_arr = pc.filter(inst_arr, non_muh_mask)
+                    ist_sec = pc.filter(ist_sec, non_muh_mask)
+                    day_idx = pc.filter(day_idx, non_muh_mask)
+                    vc_all = pc.value_counts(day_idx).to_pylist()
 
-                    if is_named_muhurat_day and in_allowed:
-                        day_rec["named_muhurat_bars"] += 1
-                    elif ex_eff == "MCX" and in_allowed:
-                        if weekday < 5:
-                            day_rec["regular_bars"] += 1
-                    elif in_regular_clock and weekday < 5:
-                        day_rec["regular_bars"] += 1
-                    else:
-                        if in_evening_special:
-                            day_rec["evening_bars"] += 1
-                        day_rec["outside_count"] += 1
-                        example = {
-                            "contract_symbol": str(sym),
-                            "ist_date": ist_day,
-                            "weekday": weekday,
-                            "ist_hhmm": f"{mod // 60:02d}:{mod % 60:02d}",
-                            "path": str(file_path),
-                        }
-                        # Keep first 4 chronological samples plus latest minute slot so late tails are never hidden.
-                        if len(day_rec["outside_examples"]) < 4:
-                            day_rec["outside_examples"].append(example)
-                        else:
-                            prev_latest = day_rec["latest_outside_example"]
-                            if prev_latest is None or example["ist_hhmm"] >= prev_latest["ist_hhmm"]:
-                                day_rec["latest_outside_example"] = example
+                for item in vc_all:
+                    _get_day_rec(int(item["values"]))["total_bars"] += int(item["counts"])
 
-                    if inst_str == InstrumentType.FUT.value:
-                        day_rec["fut_sym_counts"][str(sym)] += 1
+                sod = pc.subtract(ist_sec, pc.multiply(day_idx, _PA_86400_I64))
+                mod = pc.divide(sod, _PA_60_I64)
+                d_plus_3 = pc.add(day_idx, _PA_3_I64)
+                weekday = pc.subtract(d_plus_3, pc.multiply(pc.divide(d_plus_3, _PA_7_I64), _PA_7_I64))
+
+                if ex_eff_batch == "MCX":
+                    in_clock = pc.and_(pc.greater_equal(mod, _PA_540_I64), pc.less_equal(mod, _PA_1435_I64))
+                    in_allowed = pc.and_(in_clock, pc.less(weekday, _PA_5_I64))
+                else:
+                    close_mod = pc.if_else(
+                        pc.less(day_idx, _PA_AUG_DAY_I64),
+                        _PA_929_I64,
+                        pc.if_else(pc.less(day_idx, _PA_DEC_DAY_I64), _PA_939_I64, _PA_944_I64),
+                    )
+                    is_fut_preopen = pc.and_(
+                        pc.equal(inst_arr, "FUT"),
+                        pc.and_(pc.greater_equal(mod, _PA_540_I64), pc.less_equal(mod, _PA_554_I64)),
+                    )
+                    in_clock = pc.or_(
+                        pc.and_(pc.greater_equal(mod, _PA_555_I64), pc.less_equal(mod, close_mod)),
+                        is_fut_preopen,
+                    )
+                    in_allowed = pc.and_(in_clock, pc.less(weekday, _PA_5_I64))
+
+                bad_mask = pc.invert(in_allowed)
+                if not pc.any(bad_mask).as_py():
+                    for item in vc_all:
+                        _get_day_rec(int(item["values"]))["regular_bars"] += int(item["counts"])
+                else:
+                    ok_days = pc.filter(day_idx, in_allowed)
+                    if len(ok_days) > 0:
+                        for item in pc.value_counts(ok_days).to_pylist():
+                            _get_day_rec(int(item["values"]))["regular_bars"] += int(item["counts"])
+                    bad_tbl = pa.table({"sym": sym_arr, "d": day_idx, "m": mod}).filter(bad_mask)
+                    for sym_v, d_v, m_v in zip(
+                        bad_tbl["sym"].to_pylist(),
+                        bad_tbl["d"].to_pylist(),
+                        bad_tbl["m"].to_pylist(),
+                    ):
+                        ist_iso, wk = _ist_day_info(int(d_v))
+                        d_rec = _get_day_rec(int(d_v))
+                        _record_outside_example(
+                            d_rec,
+                            sym=str(sym_v),
+                            ist_day=ist_iso,
+                            weekday=wk,
+                            mod=int(m_v),
+                            file_path=file_path,
+                        )
+
+                if track_fut:
+                    fut_mask = pc.equal(inst_arr, "FUT")
+                    if pc.any(fut_mask).as_py():
+                        fut_syms = pc.filter(sym_arr, fut_mask).to_pylist()
+                        fut_days = pc.filter(day_idx, fut_mask).to_pylist()
+                        for (fut_sym, d_v), cnt in Counter(zip(fut_syms, fut_days)).items():
+                            _get_day_rec(int(d_v))["fut_sym_counts"][str(fut_sym)] += int(cnt)
 
             ex_eff = exchange or "NSE"
             cls_eff = asset_class or "STOCK"
@@ -1468,6 +1769,7 @@ def check_ist_sessions_and_truncation(
             if pf is not None:
                 pf.close()
             pa.default_memory_pool().release_unused()
+            prog.update(files_inc=1, rows_inc=file_rows)
 
     truncated_days: list[dict[str, Any]] = []
     for (ex_eff, root_eff, ist_day), contract_map in sorted(fut_counts.items()):
@@ -1492,7 +1794,7 @@ def check_ist_sessions_and_truncation(
             )
 
     return {
-        "files_checked": len(files),
+        "files_checked": len(scan_files),
         "outside_session_count": len(outside_session_violations),
         "outside_session_violations": outside_session_violations,
         "special_session_count": len(special_sessions),
@@ -1506,109 +1808,31 @@ def check_ist_sessions_and_truncation(
 def detect_ohlc_anomalies(
     parquet_root: Path,
     anomalies_csv_out: Optional[Path] = None,
+    *,
+    files: Optional[Sequence[Path]] = None,
+    progress_interval_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Scan Parquet files for raw OHLC/volume/OI anomalies without mutating archive files."""
     configure_arrow_runtime()
     root = Path(parquet_root)
-    files = sorted(p for p in root.rglob("*.parquet") if p.is_file()) if root.is_dir() else []
+    if files is not None:
+        scan_files = [Path(p) for p in files if Path(p).is_file()]
+    else:
+        scan_files = sorted(p for p in root.rglob("*.parquet") if p.is_file()) if root.is_dir() else []
 
-    anomalies: list[dict[str, Any]] = []
+    anomalies_sample: list[dict[str, Any]] = []
+    anomaly_count = 0
     by_type: dict[str, int] = defaultdict(int)
     read_errors: list[dict[str, Any]] = []
     total_rows_scanned = 0
     zero_f64 = pa.scalar(0.0, type=pa.float64())
     zero_i64 = pa.scalar(0, type=pa.int64())
 
-    cols = ["contract_symbol", "timestamp", "open", "high", "low", "close", "volume", "open_interest"]
-    for file_path in files:
-        pf: Optional[pq.ParquetFile] = None
-        try:
-            pf = pq.ParquetFile(str(file_path), pre_buffer=False)
-            for batch in pf.iter_batches(batch_size=65_536, columns=cols, use_threads=False):
-                n = int(batch.num_rows)
-                if n == 0:
-                    continue
-                total_rows_scanned += n
-
-                o = batch["open"]
-                h = batch["high"]
-                lo = batch["low"]
-                c = batch["close"]
-                vol = batch["volume"]
-                oi = batch["open_interest"]
-
-                non_finite = pc.or_kleene(
-                    pc.or_kleene(pc.invert(pc.is_finite(o)), pc.invert(pc.is_finite(h))),
-                    pc.or_kleene(pc.invert(pc.is_finite(lo)), pc.invert(pc.is_finite(c))),
-                )
-                non_positive = pc.or_kleene(
-                    pc.or_kleene(pc.less_equal(o, zero_f64), pc.less_equal(h, zero_f64)),
-                    pc.or_kleene(pc.less_equal(lo, zero_f64), pc.less_equal(c, zero_f64)),
-                )
-                high_lt_low = pc.less(h, lo)
-                open_outside = pc.or_kleene(pc.less(o, lo), pc.greater(o, h))
-                close_outside = pc.or_kleene(pc.less(c, lo), pc.greater(c, h))
-                neg_vol = pc.less(vol, zero_i64)
-                neg_oi = pc.and_(pc.is_valid(oi), pc.less(oi, zero_i64))
-
-                any_bad = non_finite
-                for mask in (non_positive, high_lt_low, open_outside, close_outside, neg_vol, neg_oi):
-                    any_bad = pc.or_kleene(any_bad, mask)
-
-                bad_indices = pc.indices_nonzero(any_bad).to_pylist()
-                if not bad_indices:
-                    continue
-
-                ts_ms_col = batch["timestamp"].cast(pa.int64())
-                for idx in bad_indices:
-                    idx_int = int(idx)
-                    flags: list[str] = []
-                    if bool(high_lt_low[idx_int].as_py()):
-                        flags.append("HIGH_LT_LOW")
-                    if bool(open_outside[idx_int].as_py()):
-                        flags.append("OPEN_OUTSIDE_RANGE")
-                    if bool(close_outside[idx_int].as_py()):
-                        flags.append("CLOSE_OUTSIDE_RANGE")
-                    if bool(non_finite[idx_int].as_py()) or bool(non_positive[idx_int].as_py()):
-                        flags.append("NON_POSITIVE_OR_INVALID_PRICE")
-                    if bool(neg_vol[idx_int].as_py()):
-                        flags.append("NEGATIVE_VOLUME")
-                    if bool(neg_oi[idx_int].as_py()):
-                        flags.append("NEGATIVE_OI")
-
-                    for fl in flags:
-                        by_type[fl] += 1
-
-                    ms_val = int(ts_ms_col[idx_int].as_py())
-                    ts_iso = datetime.fromtimestamp(ms_val / 1000.0, tz=IST_TIMEZONE).isoformat()
-                    anomalies.append(
-                        {
-                            "path": str(file_path),
-                            "contract_symbol": str(batch["contract_symbol"][idx_int].as_py()),
-                            "timestamp_ist": ts_iso,
-                            "open": batch["open"][idx_int].as_py(),
-                            "high": batch["high"][idx_int].as_py(),
-                            "low": batch["low"][idx_int].as_py(),
-                            "close": batch["close"][idx_int].as_py(),
-                            "volume": batch["volume"][idx_int].as_py(),
-                            "open_interest": batch["open_interest"][idx_int].as_py(),
-                            "anomaly_types": "|".join(flags),
-                        }
-                    )
-        except (OSError, pa.ArrowException, ValueError) as exc:
-            read_errors.append(
-                {
-                    "code": "PARQUET_READ_ERROR",
-                    "path": str(file_path),
-                    "message": str(exc),
-                }
-            )
-        finally:
-            if pf is not None:
-                pf.close()
-            pa.default_memory_pool().release_unused()
-
     csv_written: Optional[str] = None
+    tmp_csv: Optional[Path] = None
+    out_path: Optional[Path] = None
+    csv_fh = None
+    csv_writer = None
     if anomalies_csv_out is not None:
         out_path = Path(anomalies_csv_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1625,24 +1849,126 @@ def detect_ohlc_anomalies(
             "open_interest",
             "anomaly_types",
         )
-        try:
-            with tmp_csv.open("w", encoding="utf-8", newline="") as fh:
-                writer = csv.DictWriter(fh, fieldnames=fieldnames)
-                writer.writeheader()
-                for row in anomalies:
-                    writer.writerow(row)
-                fh.flush()
+        csv_fh = tmp_csv.open("w", encoding="utf-8", newline="")
+        csv_writer = csv.DictWriter(csv_fh, fieldnames=fieldnames)
+        csv_writer.writeheader()
+
+    cols = ["contract_symbol", "timestamp", "open", "high", "low", "close", "volume", "open_interest"]
+    prog = _AuditProgress("pass=3/3(ohlc)", len(scan_files), interval_sec=progress_interval_sec)
+
+    try:
+        for file_path in scan_files:
+            pf: Optional[pq.ParquetFile] = None
+            file_rows = 0
+            try:
+                pf = pq.ParquetFile(str(file_path), pre_buffer=False)
+                for batch in pf.iter_batches(batch_size=65_536, columns=cols, use_threads=False):
+                    n = int(batch.num_rows)
+                    if n == 0:
+                        continue
+                    total_rows_scanned += n
+                    file_rows += n
+
+                    o = batch["open"]
+                    h = batch["high"]
+                    lo = batch["low"]
+                    c = batch["close"]
+                    vol = batch["volume"]
+                    oi = batch["open_interest"]
+
+                    non_finite = pc.or_kleene(
+                        pc.or_kleene(pc.invert(pc.is_finite(o)), pc.invert(pc.is_finite(h))),
+                        pc.or_kleene(pc.invert(pc.is_finite(lo)), pc.invert(pc.is_finite(c))),
+                    )
+                    non_positive = pc.or_kleene(
+                        pc.or_kleene(pc.less_equal(o, zero_f64), pc.less_equal(h, zero_f64)),
+                        pc.or_kleene(pc.less_equal(lo, zero_f64), pc.less_equal(c, zero_f64)),
+                    )
+                    high_lt_low = pc.less(h, lo)
+                    open_outside = pc.or_kleene(pc.less(o, lo), pc.greater(o, h))
+                    close_outside = pc.or_kleene(pc.less(c, lo), pc.greater(c, h))
+                    neg_vol = pc.less(vol, zero_i64)
+                    neg_oi = pc.and_(pc.is_valid(oi), pc.less(oi, zero_i64))
+
+                    any_bad = non_finite
+                    for mask in (non_positive, high_lt_low, open_outside, close_outside, neg_vol, neg_oi):
+                        any_bad = pc.or_kleene(any_bad, mask)
+
+                    bad_indices = pc.indices_nonzero(any_bad).to_pylist()
+                    if not bad_indices:
+                        continue
+
+                    ts_ms_col = batch["timestamp"].cast(pa.int64())
+                    for idx in bad_indices:
+                        idx_int = int(idx)
+                        flags: list[str] = []
+                        if bool(high_lt_low[idx_int].as_py()):
+                            flags.append("HIGH_LT_LOW")
+                        if bool(open_outside[idx_int].as_py()):
+                            flags.append("OPEN_OUTSIDE_RANGE")
+                        if bool(close_outside[idx_int].as_py()):
+                            flags.append("CLOSE_OUTSIDE_RANGE")
+                        if bool(non_finite[idx_int].as_py()) or bool(non_positive[idx_int].as_py()):
+                            flags.append("NON_POSITIVE_OR_INVALID_PRICE")
+                        if bool(neg_vol[idx_int].as_py()):
+                            flags.append("NEGATIVE_VOLUME")
+                        if bool(neg_oi[idx_int].as_py()):
+                            flags.append("NEGATIVE_OI")
+
+                        for fl in flags:
+                            by_type[fl] += 1
+
+                        anomaly_count += 1
+                        ms_val = int(ts_ms_col[idx_int].as_py())
+                        ts_iso = datetime.fromtimestamp(ms_val / 1000.0, tz=IST_TIMEZONE).isoformat()
+                        record = {
+                            "path": str(file_path),
+                            "contract_symbol": str(batch["contract_symbol"][idx_int].as_py()),
+                            "timestamp_ist": ts_iso,
+                            "open": batch["open"][idx_int].as_py(),
+                            "high": batch["high"][idx_int].as_py(),
+                            "low": batch["low"][idx_int].as_py(),
+                            "close": batch["close"][idx_int].as_py(),
+                            "volume": batch["volume"][idx_int].as_py(),
+                            "open_interest": batch["open_interest"][idx_int].as_py(),
+                            "anomaly_types": "|".join(flags),
+                        }
+                        if len(anomalies_sample) < 200:
+                            anomalies_sample.append(record)
+                        if csv_writer is not None:
+                            csv_writer.writerow(record)
+            except (OSError, pa.ArrowException, ValueError) as exc:
+                read_errors.append(
+                    {
+                        "code": "PARQUET_READ_ERROR",
+                        "path": str(file_path),
+                        "message": str(exc),
+                    }
+                )
+            finally:
+                if pf is not None:
+                    pf.close()
+                pa.default_memory_pool().release_unused()
+                prog.update(files_inc=1, rows_inc=file_rows)
+
+        if csv_fh is not None and tmp_csv is not None and out_path is not None:
+            csv_fh.flush()
+            csv_fh.close()
+            csv_fh = None
             atomic_replace_with_retry(tmp_csv, out_path)
-        finally:
+            csv_written = str(out_path)
+    finally:
+        if csv_fh is not None:
+            csv_fh.close()
+        if tmp_csv is not None:
             tmp_csv.unlink(missing_ok=True)
-        csv_written = str(out_path)
 
     return {
-        "files_scanned": len(files),
+        "files_scanned": len(scan_files),
         "total_rows_scanned": total_rows_scanned,
-        "anomaly_count": len(anomalies),
+        "anomaly_count": anomaly_count,
         "anomalies_by_type": dict(sorted(by_type.items())),
-        "anomalies": anomalies[:200],
+        "anomalies": anomalies_sample,
         "read_errors": read_errors,
         "csv_path": csv_written,
     }
@@ -2094,6 +2420,130 @@ def _format_human_summary(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_detailed_report(report: dict[str, Any]) -> str:
+    """Format a comprehensive, grouped human-readable report for local archival."""
+    lines = [_format_human_summary(report), ""]
+
+    tier_map = report.get("by_tier") or {}
+    if tier_map:
+        lines.append("=== BREAKDOWN BY PRIORITY TIER ===")
+        for t_key in sorted(tier_map.keys(), key=lambda k: int(k) if str(k).isdigit() else 99):
+            tb = tier_map[t_key]
+            lines.append(
+                f"  Tier {t_key} ({tb.get('tier_name', '')}): underlyings={tb.get('underlyings', 0)} "
+                f"finalized={tb.get('finalized_expiries', 0)} offloaded={tb.get('offloaded_expiries', 0)} "
+                f"empty={tb.get('empty_expiries', 0)} pending={tb.get('pending_expiries', 0)} "
+                f"failed={tb.get('failed_expiries', 0)} rows={tb.get('total_rows', 0)} "
+                f"gb={tb.get('local_gb', 0.0) + tb.get('offloaded_gb', 0.0):.6f} b/row={tb.get('avg_bytes_per_row', 0.0):.4f}"
+            )
+        lines.append("")
+
+    errs = report.get("errors") or []
+    warns = report.get("warnings") or []
+    lines.append(f"=== ERROR SUMMARY ({len(errs)} total) ===")
+    if not errs:
+        lines.append("  None")
+    else:
+        by_code_date: Counter[tuple[str, str]] = Counter()
+        for e in errs:
+            by_code_date[(str(e.get("code") or "UNKNOWN"), str(e.get("ist_date") or e.get("expiry_date") or "-"))] += 1
+        for (code, dt_s), cnt in sorted(by_code_date.items()):
+            lines.append(f"  {code} | date={dt_s} | count={cnt}")
+    lines.append("")
+
+    lines.append(f"=== WARNING SUMMARY ({len(warns)} total) ===")
+    if not warns:
+        lines.append("  None")
+    else:
+        by_w: Counter[tuple[str, str]] = Counter()
+        for w in warns:
+            by_w[(str(w.get("code") or "UNKNOWN"), str(w.get("root_name") or w.get("underlying") or "-"))] += 1
+        for (code, root), cnt in sorted(by_w.items()):
+            lines.append(f"  {code} | root={root} | count={cnt}")
+    lines.append("")
+
+    ohlc_info = report.get("ohlc_anomalies")
+    if isinstance(ohlc_info, dict):
+        lines.append("=== OHLC ANOMALIES ===")
+        lines.append(
+            f"  files_scanned={ohlc_info.get('files_scanned', 0)} rows_scanned={ohlc_info.get('total_rows_scanned', 0)} "
+            f"anomaly_count={ohlc_info.get('anomaly_count', 0)} by_type={ohlc_info.get('anomalies_by_type', {})}"
+        )
+        if ohlc_info.get("csv_path"):
+            lines.append(f"  csv_path={ohlc_info['csv_path']}")
+        lines.append("")
+
+    sess_info = report.get("ist_sessions")
+    if isinstance(sess_info, dict):
+        lines.append("=== IST SESSION CHECK ===")
+        lines.append(
+            f"  files_checked={sess_info.get('files_checked', 0)} "
+            f"outside_session_count={sess_info.get('outside_session_count', 0)} "
+            f"special_session_count={sess_info.get('special_session_count', 0)} "
+            f"truncated_days_count={sess_info.get('truncated_days_count', 0)}"
+        )
+        lines.append("")
+
+    if errs:
+        lines.append("=== ALL ERRORS ===")
+        for idx, err in enumerate(errs, start=1):
+            lines.append(f"  {idx}. [{err.get('code')}] {_sanitize_text(err.get('message'))}")
+        lines.append("")
+
+    if warns:
+        lines.append("=== ALL WARNINGS ===")
+        for idx, warn in enumerate(warns, start=1):
+            lines.append(f"  {idx}. [{warn.get('code')}] {_sanitize_text(warn.get('message'))}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        atomic_replace_with_retry(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _save_audit_reports(
+    report: dict[str, Any],
+    report_out: Path,
+    *,
+    tiers: Optional[Sequence[int]] = None,
+    exchanges: Optional[Sequence[str]] = None,
+    underlyings: Optional[Sequence[str]] = None,
+) -> tuple[Path, Path]:
+    """Save paired ``.txt`` and ``.json`` detailed audit reports atomically without leaving ``.tmp`` files."""
+    out = Path(report_out)
+    suffix = out.suffix.lower()
+    if suffix == ".json":
+        json_path = out
+        txt_path = out.with_suffix(".txt")
+    elif suffix in (".txt", ".md", ".log"):
+        txt_path = out
+        json_path = out.with_suffix(".json")
+    else:
+        scope_parts: list[str] = []
+        if tiers:
+            scope_parts.append("tier" + "_".join(str(t) for t in tiers))
+        if exchanges:
+            scope_parts.append("_".join(str(x).lower() for x in exchanges))
+        if underlyings:
+            scope_parts.append("_".join(_sanitize_ntfs_component(str(u)).lower() for u in underlyings[:3]))
+        scope = "-".join(scope_parts) if scope_parts else "archive"
+        stamp = datetime.now(tz=IST_TIMEZONE).strftime("%Y%m%d_%H%M%S")
+        txt_path = out / f"audit_{scope}_{stamp}.txt"
+        json_path = out / f"audit_{scope}_{stamp}.json"
+
+    _write_text_atomic(txt_path, _format_detailed_report(report))
+    _write_text_atomic(json_path, json.dumps(report, indent=2, default=str))
+    return txt_path, json_path
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Step 10: Strictly read-only completeness, integrity, IST session, and Bhavcopy audit."
@@ -2121,6 +2571,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exchange", action="append", default=None, help="Filter exchange(s), e.g. NSE or NSE,BSE.")
     parser.add_argument("--underlying", action="append", default=None, help="Filter underlying root(s), e.g. NIFTY or M&M.")
     parser.add_argument("--tier", action="append", default=None, help="Filter priority tier(s) 1..5.")
+    parser.add_argument("--progress-interval", type=float, default=5.0, help="Stderr progress ticker interval in seconds (0 disables).")
+    parser.add_argument("--report-out", type=Path, default=None, help="Save paired .txt and .json audit reports to file or directory.")
     parser.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON report to stdout.")
     return parser
 
@@ -2141,12 +2593,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_sessions = bool(args.check_sessions or args.full)
     run_gaps = bool(args.check_gaps or args.full)
     run_ohlc = bool(args.check_ohlc or args.anomalies_csv_out is not None or args.full)
+    progress_interval = max(0.0, float(args.progress_interval))
 
+    scoped_files: Optional[list[Path]] = None
     try:
         exchanges = _parse_csv_tokens(args.exchange, upper=True)
         underlyings = _parse_csv_tokens(args.underlying, upper=True)
         tiers = _parse_tier_tokens(args.tier)
 
+        has_scope_filter = bool(exchanges or underlyings or tiers or args.sample is not None or args.offload_dir is not None)
+        collected_files: list[Path] = []
         report = audit_db_vs_parquet(
             db_path=db_path,
             parquet_root=parquet_root,
@@ -2158,7 +2614,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exchanges=exchanges,
             underlyings=underlyings,
             tiers=tiers,
+            progress_interval_sec=progress_interval,
+            _scoped_files_out=collected_files if has_scope_filter else None,
         )
+        if has_scope_filter:
+            seen_p: set[Path] = set()
+            scoped_files = []
+            for p in collected_files:
+                rp = p.resolve()
+                if rp not in seen_p:
+                    seen_p.add(rp)
+                    scoped_files.append(p)
     except Exception as exc:
         err_report = {
             "ok": False,
@@ -2176,7 +2642,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     if run_sessions:
-        sess_res = check_ist_sessions_and_truncation(parquet_root)
+        sess_res = check_ist_sessions_and_truncation(
+            parquet_root,
+            files=scoped_files,
+            progress_interval_sec=progress_interval,
+        )
         report["ist_sessions"] = sess_res
         for v in sess_res["outside_session_violations"]:
             report["errors"].append(
@@ -2206,7 +2676,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 report["warnings"].append(item)
 
     if run_gaps:
-        gaps = detect_expiry_gaps_by_instrument(db_path)
+        gaps = detect_expiry_gaps_by_instrument(
+            db_path,
+            exchanges=exchanges,
+            underlyings=underlyings,
+            tiers=tiers,
+        )
         report["instrument_expiry_gaps"] = gaps
         for g in gaps:
             report["warnings"].append(
@@ -2221,7 +2696,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
     if run_ohlc:
-        ohlc_res = detect_ohlc_anomalies(parquet_root, anomalies_csv_out=args.anomalies_csv_out)
+        ohlc_res = detect_ohlc_anomalies(
+            parquet_root,
+            anomalies_csv_out=args.anomalies_csv_out,
+            files=scoped_files,
+            progress_interval_sec=progress_interval,
+        )
         report["ohlc_anomalies"] = ohlc_res
         for rerr in ohlc_res.get("read_errors", []):
             report["errors"].append(rerr)
@@ -2272,6 +2752,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report["error_count"] = len(report["errors"])
     report["warning_count"] = len(report["warnings"])
     report["ok"] = report["error_count"] == 0
+
+    if args.report_out is not None:
+        txt_saved, json_saved = _save_audit_reports(
+            report,
+            args.report_out,
+            tiers=tiers if "tiers" in locals() else None,
+            exchanges=exchanges if "exchanges" in locals() else None,
+            underlyings=underlyings if "underlyings" in locals() else None,
+        )
+        print(f"[AUDIT] Saved detailed reports: {txt_saved} and {json_saved}", file=sys.stderr, flush=True)
 
     if args.json_output:
         print(json.dumps(report, indent=2, default=str))

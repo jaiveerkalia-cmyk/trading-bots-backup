@@ -992,3 +992,206 @@ def test_tier1_monthly_vs_weekly_gap_tuning(tmp_path: Path) -> None:
         ("BANKNIFTY", "2024-03-27", "2025-01-30"),   # 309d
         ("NIFTY", "2026-06-04", "2026-06-25"),       # 21d > 14d
     }
+
+
+def test_tier_scoping_across_sessions_ohlc_and_gaps(tmp_path: Path, capsys) -> None:
+    cfg, created = _make_sample_archive(tmp_path)
+    # _make_sample_archive creates tier1 NIFTY + tier2 SENSEX + tier3 CRUDEOIL + tier4 M&M
+    # Inject a bogus outside-session bar into tier-1 NIFTY directly via PyArrow rewrite? Better: seed another bad tier-1 expiry
+    db = StateDB(cfg.db_path)
+    try:
+        u_nifty = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "FO_MASTER")
+        _seed_contract_and_finalize(
+            db,
+            cfg,
+            u_nifty,
+            "2026-12-29",
+            [
+                {
+                    "symbol": "NSE:NIFTY26DEC25100CE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.CE,
+                    "strike": 25100.0,
+                    "supports_greeks": True,
+                    "rows": _make_bars(datetime(2026, 12, 24, 15, 55, tzinfo=IST_TIMEZONE), 2, with_greeks=True),
+                }
+            ],
+            has_options=True,
+        )
+    finally:
+        db.close()
+
+    # Auditing strictly --tier 2 must ONLY scan tier-2 BSE files and pass cleanly.
+    rc_t2 = audit.main(
+        [
+            "--data-root", str(cfg.data_root),
+            "--tier", "2",
+            "--deep",
+            "--check-sessions",
+            "--check-ohlc",
+            "--check-gaps",
+            "--json",
+        ]
+    )
+    rep_t2 = json.loads(capsys.readouterr().out)
+    assert rc_t2 == 0
+    assert rep_t2["audited_finalized"] == 1
+    assert rep_t2["ist_sessions"]["files_checked"] == 1
+    assert rep_t2["ohlc_anomalies"]["files_scanned"] == 1
+
+    # Auditing --tier 1 catches the tier-1 outside-session bar.
+    rc_t1 = audit.main(
+        [
+            "--data-root", str(cfg.data_root),
+            "--tier", "1",
+            "--check-sessions",
+            "--json",
+        ]
+    )
+    rep_t1 = json.loads(capsys.readouterr().out)
+    assert rc_t1 == 1
+    assert any(e["code"] == "IST_OUTSIDE_SESSION_BAR" for e in rep_t1["errors"])
+
+
+def test_streaming_ohlc_csv_cap_and_stderr_progress_ticker(tmp_path: Path, capsys) -> None:
+    cfg = _make_config(tmp_path)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    u = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "FO_MASTER")
+    try:
+        for day_offset in range(1, 6):
+            exp_dt = f"2026-01-0{day_offset}"
+            base_t = datetime(2026, 1, day_offset, 9, 15, tzinfo=IST_TIMEZONE)
+            # Inject 50 negative/invalid OHLC bars per file (250 total > 200 sample cap).
+            bad_rows = [
+                (int((base_t + timedelta(minutes=i)).timestamp()), 100.0, 99.0, 101.0, 100.0, 10, 100, 0.2, 0.5, 0.01, -5.0, 8.0)
+                for i in range(50)
+            ]
+            _seed_contract_and_finalize(
+                db,
+                cfg,
+                u,
+                exp_dt,
+                [
+                    {
+                        "symbol": f"NSE:NIFTY26JAN{24000 + day_offset * 100}CE",
+                        "instrument_type": InstrumentType.OPT,
+                        "right": OptionRight.CE,
+                        "strike": float(24000 + day_offset * 100),
+                        "supports_greeks": True,
+                        "rows": bad_rows,
+                    }
+                ],
+                has_options=True,
+            )
+    finally:
+        db.close()
+
+    csv_out = tmp_path / "anomalies.csv"
+    rc = audit.main(
+        [
+            "--data-root", str(cfg.data_root),
+            "--deep",
+            "--check-sessions",
+            "--check-ohlc",
+            "--allow-ohlc-anomalies",
+            "--anomalies-csv-out", str(csv_out),
+            "--progress-interval", "0.001",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    rep = json.loads(captured.out)
+    assert rep["ohlc_anomalies"]["anomaly_count"] == 250
+    assert len(rep["ohlc_anomalies"]["anomalies"]) == 200
+    with csv_out.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 250
+    assert "[AUDIT]" in captured.err
+
+
+def test_report_out_and_historical_muhurat_and_nse_halt_extension(tmp_path: Path, capsys) -> None:
+    cfg = _make_config(tmp_path)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    u_nifty = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "FO_MASTER")
+    try:
+        _seed_contract_and_finalize(
+            db,
+            cfg,
+            u_nifty,
+            "2021-02-25",
+            [
+                {
+                    "symbol": "NSE:NIFTY21FEB14500CE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.CE,
+                    "strike": 14500.0,
+                    "supports_greeks": True,
+                    "rows": [
+                        *_make_bars(datetime(2018, 11, 7, 17, 30, tzinfo=IST_TIMEZONE), 4, with_greeks=True),   # 2018 Diwali Muhurat
+                        *_make_bars(datetime(2021, 2, 24, 16, 15, tzinfo=IST_TIMEZONE), 5, with_greeks=True),   # Feb 24 2021 halt extension
+                        *_make_bars(datetime(2021, 11, 4, 18, 30, tzinfo=IST_TIMEZONE), 3, with_greeks=True),   # <30 bars Diwali 2021
+                        *_make_bars(datetime(2022, 10, 24, 18, 30, tzinfo=IST_TIMEZONE), 3, with_greeks=True),  # <30 bars Diwali 2022
+                        *_make_bars(datetime(2024, 11, 1, 18, 30, tzinfo=IST_TIMEZONE), 3, with_greeks=True),   # <30 bars Diwali 2024
+                    ],
+                }
+            ],
+            has_options=True,
+        )
+    finally:
+        db.close()
+
+    rep_dir = tmp_path / "audit_reports"
+    rc = audit.main(
+        [
+            "--data-root", str(cfg.data_root),
+            "--tier", "1",
+            "--deep",
+            "--check-sessions",
+            "--check-ohlc",
+            "--report-out", str(rep_dir),
+            "--json",
+        ]
+    )
+    out = capsys.readouterr()
+    assert rc == 0
+    payload = json.loads(out.out)
+    assert payload["ist_sessions"]["outside_session_count"] == 0
+    txts = list(rep_dir.glob("audit_tier1_*.txt"))
+    jsons = list(rep_dir.glob("audit_tier1_*.json"))
+    assert len(txts) == 1 and len(jsons) == 1
+    assert list(rep_dir.glob("*.tmp")) == []
+    txt_body = txts[0].read_text(encoding="utf-8")
+    assert "=== ERROR SUMMARY (0 total) ===" in txt_body
+    assert "Saved detailed reports:" in out.err
+
+    # Verify 17:30 on 2021-02-24 is STILL rejected cleanly
+    cfg_bad = _make_config(tmp_path / "bad_ext")
+    db_bad = StateDB(cfg_bad.db_path)
+    db_bad.init_schema()
+    try:
+        _seed_contract_and_finalize(
+            db_bad,
+            cfg_bad,
+            u_nifty,
+            "2021-02-25",
+            [
+                {
+                    "symbol": "NSE:NIFTY21FEB14500PE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.PE,
+                    "strike": 14500.0,
+                    "supports_greeks": True,
+                    "rows": _make_bars(datetime(2021, 2, 24, 17, 30, tzinfo=IST_TIMEZONE), 1, with_greeks=True),
+                }
+            ],
+            has_options=True,
+        )
+    finally:
+        db_bad.close()
+
+    res_bad = audit.check_ist_sessions_and_truncation(cfg_bad.parquet_dir)
+    assert res_bad["outside_session_count"] == 1
+
