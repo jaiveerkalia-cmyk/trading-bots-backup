@@ -36,10 +36,17 @@ def load_auth():
     return api_data[0].strip(), api_data[1].strip()
 
 def get_active_tokens(r):
+    """Returns union of tokens across all per-client keys (`active_tokens:*`) plus legacy `active_tokens`, or None on Redis error."""
     try:
-        return {int(t) for t in r.smembers(ACTIVE_TOKENS_KEY)}
-    except Exception:
-        return set()
+        keys = list(r.scan_iter(match=f'{ACTIVE_TOKENS_KEY}:*', count=100))
+        if r.exists(ACTIVE_TOKENS_KEY):
+            keys.append(ACTIVE_TOKENS_KEY)
+        if not keys:
+            return set()
+        return {int(t) for t in r.sunion(*keys)}
+    except Exception as e:
+        log.warning(f"[worker] Failed to read active_tokens from Redis: {e}")
+        return None
 
 def now_time():
     n = datetime.now()
@@ -81,7 +88,8 @@ def run_worker():
     def on_ticks(ws, ticks):
         nonlocal last_tick_time
         last_tick_time = time.time()
-        for tick in ticks:
+        if len(ticks) == 1:
+            tick = ticks[0]
             token = tick['instrument_token']
             payload = json.dumps({
                 'token': token,
@@ -89,13 +97,24 @@ def run_worker():
                 'ts':    str(tick.get('exchange_timestamp', '')),
             })
             r.publish(f'tick:{token}', payload)
+        elif ticks:
+            pipe = r.pipeline(transaction=False)
+            for tick in ticks:
+                token = tick['instrument_token']
+                payload = json.dumps({
+                    'token': token,
+                    'ltp':   tick.get('last_price'),
+                    'ts':    str(tick.get('exchange_timestamp', '')),
+                })
+                pipe.publish(f'tick:{token}', payload)
+            pipe.execute()
 
     def on_connect(ws, response):
         nonlocal last_tick_time, connect_time
         connect_time = time.time()
         last_tick_time = time.time()
         log.info("[worker] KiteTicker connected")
-        tokens = get_active_tokens(r)
+        tokens = get_active_tokens(r) or set()
         if tokens:
             ws.subscribe(list(tokens))
             ws.set_mode(ws.MODE_LTP, list(tokens))
@@ -129,6 +148,9 @@ def run_worker():
     while True:
         try:
             current_tokens = get_active_tokens(r)
+            if current_tokens is None:
+                time.sleep(TOKEN_SYNC_INTERVAL)
+                continue
             to_add    = current_tokens - subscribed_tokens
             to_remove = subscribed_tokens - current_tokens
 
@@ -235,7 +257,9 @@ def run_supervisor():
                             log.warning("[supervisor] Worker force killed after timeout")
                         worker = None
 
-                    r.delete(ACTIVE_TOKENS_KEY)
+                    keys = list(r.scan_iter(match=f'{ACTIVE_TOKENS_KEY}*', count=100))
+                    if keys:
+                        r.delete(*keys)
                     log.info("[supervisor] EOD cleanup: cleared active_tokens from Redis")
                     stop_done_today = True
 

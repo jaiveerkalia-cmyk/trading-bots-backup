@@ -2577,7 +2577,8 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def run_audit(argv: Optional[Sequence[str]] = None) -> tuple[int, dict[str, Any]]:
+    """Execute audit CLI pipeline and return ``(exit_code, report_dict)`` cleanly in-process."""
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -2639,7 +2640,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(err_report, indent=2, default=str))
         else:
             print(_format_human_summary(err_report))
-        return 1
+        return 1, err_report
 
     if run_sessions:
         sess_res = check_ist_sessions_and_truncation(
@@ -2768,7 +2769,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print(_format_human_summary(report))
 
-    return 0 if report["ok"] else 1
+    return (0 if report["ok"] else 1), report
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    rc, _ = run_audit(argv)
+    return rc
 
 
 if __name__ == "__main__":  # pragma: no cover

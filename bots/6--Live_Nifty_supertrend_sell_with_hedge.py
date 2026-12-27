@@ -746,7 +746,19 @@ def sell_fn(kite, options_map, expiry):
             if is_monitoring_tick:
                 last_monitored_marker = current_second_marker
 
-            # 1. Update Live Streaming Prices
+            # 1. Update Live Streaming Prices (with stale-tick REST recovery)
+            stale_map = {}
+            if sell_put_flag == 1:
+                stale_map[put_token] = f"{EXCHANGE}:{sym_put}"
+                if hedgeless_mode == 0:
+                    stale_map[hedge_put_token] = f"{EXCHANGE}:{sym_hedge_put}"
+            if sell_call_flag == 1:
+                stale_map[call_token] = f"{EXCHANGE}:{sym_call}"
+                if hedgeless_mode == 0:
+                    stale_map[hedge_call_token] = f"{EXCHANGE}:{sym_hedge_call}"
+            if stale_map:
+                kws.refresh_if_stale(kite, stale_map, max_age=20.0, cooldown=10.0)
+
             if sell_put_flag == 1:
                 current_entry_put_price = get_live_price(put_token, current_entry_put_price)
                 if hedgeless_mode == 0:

@@ -257,7 +257,7 @@ print("--- STARTING AUTO-RUN BOT ---")
 kite, api_key, access_token = get_kite_session()
 if not kite: sys.exit(1)
 
-ticker = TickerClient(api_key, access_token)
+ticker = TickerClient(api_key, access_token, kite=kite)
 inst_manager = InstrumentManager(kite)
 logic = LogicEngine(ticker, inst_manager)
 pattern_engine = PatternEngine(inst_manager)

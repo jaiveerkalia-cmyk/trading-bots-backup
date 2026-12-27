@@ -1377,6 +1377,13 @@ class StraddleEngine:
         ref_px = trig_px if _valid_px(trig_px) else fallback_px
 
         if self.live_mode == 1:
+            if tok and sym:
+                refreshed = self.token_mgr.tick_client.refresh_if_stale(
+                    self.kite, {tok: f"{self.exchange}:{sym}"}, max_age=5.0, cooldown=0.0,
+                    warn_cb=lambda m: self.logger.sys('WARN', m, style='loss'),
+                )
+                if tok in refreshed:
+                    ref_px = refreshed[tok]
             ok, oid, fill_px, _ = place_live_order(
                 self.kite, self.exchange, sym, self.qty, 'BUY',
                 ref_ltp=ref_px, logger=self.logger, eng_tag=self.tag, is_exit=True,
@@ -2110,7 +2117,18 @@ def run_trading_worker():
                 continue
             last_sec_processed = now_sec
 
-            # Single-lock tick read for Spot, CE, PE
+            # Single-lock tick read for Spot, CE, PE (with stale-tick REST recovery)
+            stale_map = {spot_tok: f"{spec['index_exchange']}:{symbol}"}
+            for eng in engines:
+                if eng.state == 'IN_TRADE':
+                    if eng.ce_pos == 1 and eng.ce_token and eng.ce_sym:
+                        stale_map[eng.ce_token] = f"{eng.exchange}:{eng.ce_sym}"
+                    if eng.pe_pos == 1 and eng.pe_token and eng.pe_sym:
+                        stale_map[eng.pe_token] = f"{eng.exchange}:{eng.pe_sym}"
+            tick_client.refresh_if_stale(
+                kite, stale_map, max_age=20.0, cooldown=10.0,
+                warn_cb=lambda m: logger.sys('WARN', m, style='loss'),
+            )
             spot_ltp, ce_ltp, pe_ltp = snapshot_ltps(spot_tok, ref_ce_tok, ref_pe_tok)
 
             is_minute_boundary = (now_naive.second == 0) and (now_naive.minute != last_min_processed)

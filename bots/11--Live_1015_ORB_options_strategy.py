@@ -1660,6 +1660,19 @@ class StrategyEngine:
         wing_exit_px = pos['last_valid_wing_bid']
 
         if self.live_mode == 1:
+            stale_map = {}
+            if pos.get('opt_token') and pos.get('opt_sym'):
+                stale_map[pos['opt_token']] = f"{self.exchange}:{pos['opt_sym']}"
+            if pos.get('wing_token') and pos.get('wing_sym'):
+                stale_map[pos['wing_token']] = f"{self.exchange}:{pos['wing_sym']}"
+            if stale_map:
+                refreshed = self.token_mgr.tick_client.refresh_if_stale(
+                    self.kite, stale_map, max_age=5.0, cooldown=0.0,
+                    warn_cb=lambda m: self.logger.sys('WARN', m, style='loss'),
+                )
+                if pos.get('opt_token') in refreshed:
+                    trig_ltp = refreshed[pos['opt_token']]
+                    pos['last_valid_exit_px'] = trig_ltp
             # Close main leg first, then unwind crash wing
             ok, ord_id, fill_px = place_live_order(
                 self.kite, self.exchange, pos['opt_sym'], qty, exit_side,
@@ -2100,6 +2113,16 @@ class StrategyEngine:
         # 1. IN_TRADE Exit Precedence
         if self.state == 'IN_TRADE' and self.pos is not None:
             pos = self.pos
+            stale_map = {}
+            if pos.get('opt_token') and pos.get('opt_sym'):
+                stale_map[pos['opt_token']] = f"{self.exchange}:{pos['opt_sym']}"
+            if pos.get('wing_token') and pos.get('wing_sym'):
+                stale_map[pos['wing_token']] = f"{self.exchange}:{pos['wing_sym']}"
+            if stale_map:
+                self.token_mgr.tick_client.refresh_if_stale(
+                    self.kite, stale_map, max_age=20.0, cooldown=10.0,
+                    warn_cb=lambda m: self.logger.sys('WARN', m, style='loss'),
+                )
             opt_ltp = get_live_ltp(pos['opt_token'])
             if opt_ltp > 0.0:
                 pos['last_valid_exit_px'] = opt_ltp
@@ -2854,6 +2877,11 @@ def run_trading_worker():
             last_sec_processed = now_sec
 
             state_dirty = False
+            tick_client.refresh_if_stale(
+                kite, {spec['instrument_token']: f"{spec['index_exchange']}:{symbol}"},
+                max_age=20.0, cooldown=10.0,
+                warn_cb=lambda m: logger.sys('WARN', m, style='loss'),
+            )
             spot_ltp = get_live_ltp(spec['instrument_token'])
 
             # 1. Every 5 Minutes at :05s: Delta Fetch (Last 15 Min) + Bounded Retry on API Delay

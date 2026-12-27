@@ -1530,7 +1530,13 @@ def run_trading_process():
 
             print(f"\n[{get_now_str()}] !!! CLOSING PUT SIDE | REASON: {reason} !!!", flush=True)
             if sl_price: print(f"    STOP PRICE: {sl_price:.2f}", flush=True)
-            
+
+            if LIVE_MODE:
+                _pm = {token_entry_put: f"{OPT_EXCHANGE}:{sym_entry_put}"}
+                if not HEDGELESS_MODE and token_hedge_put and sym_hedge_put:
+                    _pm[token_hedge_put] = f"{OPT_EXCHANGE}:{sym_hedge_put}"
+                tick_client.refresh_if_stale(kite, _pm, max_age=5.0, cooldown=0.0)
+
             with tick_lock: 
                 curr_price = live_market_data.get(token_entry_put, 0)
                 curr_hedge = live_market_data.get(token_hedge_put, 0)
@@ -1594,7 +1600,13 @@ def run_trading_process():
 
             print(f"\n[{get_now_str()}] !!! CLOSING CALL SIDE | REASON: {reason} !!!", flush=True)
             if sl_price: print(f"    STOP PRICE: {sl_price:.2f}", flush=True)
-            
+
+            if LIVE_MODE:
+                _cm = {token_entry_call: f"{OPT_EXCHANGE}:{sym_entry_call}"}
+                if not HEDGELESS_MODE and token_hedge_call and sym_hedge_call:
+                    _cm[token_hedge_call] = f"{OPT_EXCHANGE}:{sym_hedge_call}"
+                tick_client.refresh_if_stale(kite, _cm, max_age=5.0, cooldown=0.0)
+
             with tick_lock: 
                 curr_price = live_market_data.get(token_entry_call, 0)
                 curr_hedge = live_market_data.get(token_hedge_call, 0)
@@ -1657,6 +1669,8 @@ def run_trading_process():
             all_ok = True
 
             if flag_buy_put == 1:
+                if LIVE_MODE and token_buy_pe and sym_buy_pe:
+                    tick_client.refresh_if_stale(kite, {token_buy_pe: f"{OPT_EXCHANGE}:{sym_buy_pe}"}, max_age=5.0, cooldown=0.0)
                 with tick_lock: curr_bp = live_market_data.get(token_buy_pe, 0) if token_buy_pe else 0
                 if place_order_with_retry(kite, sym_buy_pe, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_bp, is_exit=True):
                     exec_price = get_quote_price(kite, sym_buy_pe, 'SELL', exchange=OPT_EXCHANGE)
@@ -1676,6 +1690,8 @@ def run_trading_process():
                     all_ok = False
 
             if flag_buy_call == 1:
+                if LIVE_MODE and token_buy_ce and sym_buy_ce:
+                    tick_client.refresh_if_stale(kite, {token_buy_ce: f"{OPT_EXCHANGE}:{sym_buy_ce}"}, max_age=5.0, cooldown=0.0)
                 with tick_lock: curr_bc = live_market_data.get(token_buy_ce, 0) if token_buy_ce else 0
                 if place_order_with_retry(kite, sym_buy_ce, QUANTITY, 'SELL', LIVE_MODE, exchange=OPT_EXCHANGE, current_ltp=curr_bc, is_exit=True):
                     exec_price = get_quote_price(kite, sym_buy_ce, 'SELL', exchange=OPT_EXCHANGE)
@@ -1707,6 +1723,26 @@ def run_trading_process():
             is_exit_time, boundary_dt, capture_dt, mon_due, min_due, last_boundary_ts = wait_for_next_boundary(
                 MONITORING_INTERVAL_SECONDS, config['exit'], last_boundary_ts
             )
+
+            # Refresh any stale WebSocket ticks via REST before boundary snapshot (0ms no-op when fresh)
+            stale_map = {}
+            if flag_sell_put != 2 and token_entry_put and sym_entry_put:
+                stale_map[token_entry_put] = f"{OPT_EXCHANGE}:{sym_entry_put}"
+                if not HEDGELESS_MODE and token_hedge_put and sym_hedge_put:
+                    stale_map[token_hedge_put] = f"{OPT_EXCHANGE}:{sym_hedge_put}"
+            if flag_sell_call != 2 and token_entry_call and sym_entry_call:
+                stale_map[token_entry_call] = f"{OPT_EXCHANGE}:{sym_entry_call}"
+                if not HEDGELESS_MODE and token_hedge_call and sym_hedge_call:
+                    stale_map[token_hedge_call] = f"{OPT_EXCHANGE}:{sym_hedge_call}"
+            if use_buy_legs:
+                if flag_buy_put != 2 and token_buy_pe and sym_buy_pe:
+                    stale_map[token_buy_pe] = f"{OPT_EXCHANGE}:{sym_buy_pe}"
+                if flag_buy_call != 2 and token_buy_ce and sym_buy_ce:
+                    stale_map[token_buy_ce] = f"{OPT_EXCHANGE}:{sym_buy_ce}"
+            if INDEX_BASED_ENTRY and token_spot_index:
+                stale_map[token_spot_index] = spot_sym_full
+            if stale_map:
+                tick_client.refresh_if_stale(kite, stale_map, max_age=20.0, cooldown=10.0)
 
             # Immediately snapshot prices under lock BEFORE any checks/logging
             with tick_lock:

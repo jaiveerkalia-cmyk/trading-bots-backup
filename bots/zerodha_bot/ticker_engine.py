@@ -5,10 +5,11 @@ from config import shared_state, INDICES
 
 
 class TickerClient:
-    def __init__(self, api_key, access_token):
+    def __init__(self, api_key, access_token, kite=None):
         # api_key and access_token kept for interface compatibility, not used here
         self.api_key = api_key
         self.access_token = access_token
+        self._kite = kite
 
         self.live_market_data = {}
         self.tick_lock = threading.Lock()
@@ -17,6 +18,45 @@ class TickerClient:
         self._client = RedisTickClient(self.live_market_data, self.tick_lock)
         self._poll_thread = None
         self._running = False
+
+    def set_kite(self, kite):
+        self._kite = kite
+
+    def _build_stale_map(self):
+        stale_map = {}
+        for name, info in INDICES.items():
+            tok = info.get('token')
+            if tok:
+                stale_map[tok] = f"{info['exchange']}:{info['name']}"
+            fut_tok = shared_state.get(name, {}).get('fut_token')
+            fut_sym = shared_state.get(name, {}).get('fut_symbol')
+            if fut_tok and fut_sym:
+                stale_map[fut_tok] = f"{info['segment']}:{fut_sym}"
+
+        for pos in list(shared_state.get('positions') or []):
+            if pos.get('status') != 'OPEN':
+                continue
+            seg = INDICES.get(pos.get('index'), {}).get('segment')
+            if not seg:
+                continue
+            for leg_key in ('main', 'hedge'):
+                leg = pos.get(leg_key)
+                if leg and leg.get('token') and leg.get('symbol'):
+                    stale_map[leg['token']] = f"{seg}:{leg['symbol']}"
+
+        for side in ('Call', 'Put'):
+            tr = (shared_state.get('active_trades') or {}).get(side)
+            if not tr:
+                continue
+            idx = tr.get('index')
+            seg = INDICES.get(idx, {}).get('segment') if idx else None
+            for tok_k, sym_k in (('token', 'symbol'), ('hedge_token', 'hedge_symbol')):
+                tok = tr.get(tok_k)
+                sym = tr.get(sym_k)
+                if tok and sym:
+                    eff_seg = seg or ('BFO' if str(sym).startswith('SENSEX') else 'NFO')
+                    stale_map[tok] = f"{eff_seg}:{sym}"
+        return stale_map
 
     def subscribe_new(self, tokens_list):
         new_tokens = [t for t in tokens_list if t not in self.subscribed_tokens]
@@ -32,6 +72,11 @@ class TickerClient:
         """Background thread: reads live_market_data and writes into shared_state every second."""
         while self._running:
             try:
+                if self._kite is not None:
+                    stale_map = self._build_stale_map()
+                    if stale_map:
+                        self._client.refresh_if_stale(self._kite, stale_map, max_age=20.0, cooldown=10.0)
+
                 with self.tick_lock:
                     data_snapshot = dict(self.live_market_data)
 

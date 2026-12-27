@@ -556,6 +556,51 @@ def get_live_price(token, fallback=0.0):
     return float(px) if px and px > 0.0 else fallback
 
 
+def extract_bid_ask_ltp(quote_item):
+    """Extracts (best_bid, best_ask, ltp) from a Kite quote object with safe fallbacks."""
+    if not quote_item:
+        return 0.0, 0.0, 0.0
+    ltp = float(quote_item.get('last_price') or 0.0)
+    depth = quote_item.get('depth') or {}
+    bid = 0.0
+    ask = 0.0
+    for lvl in depth.get('buy') or ():
+        px = float(lvl.get('price') or 0.0)
+        if px > 0.0:
+            bid = px
+            break
+    for lvl in depth.get('sell') or ():
+        px = float(lvl.get('price') or 0.0)
+        if px > 0.0:
+            ask = px
+            break
+    if bid <= 0.0:
+        bid = ltp
+    if ask <= 0.0:
+        ask = ltp
+    return bid, ask, ltp
+
+
+def fetch_quotes_batched(kite, exchange, tradingsymbols, retries=4):
+    """Single batched kite.quote() returning {tradingsymbol: (bid, ask, ltp)}."""
+    if not tradingsymbols:
+        return {}
+    keys = [f"{exchange}:{s}" for s in tradingsymbols]
+    for _ in range(retries):
+        try:
+            resp = kite.quote(keys)
+            if resp:
+                out = {}
+                for s, k in zip(tradingsymbols, keys):
+                    if k in resp:
+                        out[s] = extract_bid_ask_ltp(resp[k])
+                if out:
+                    return out
+        except Exception:
+            time.sleep(0.25)
+    return {}
+
+
 def get_best_atm_strike(kite, raw_atm, options_map):
     symbols_to_fetch = []
     strike_symbol_map = {}
@@ -573,11 +618,11 @@ def get_best_atm_strike(kite, raw_atm, options_map):
     if not symbols_to_fetch:
         return raw_atm
 
-    all_ltp = {}
+    all_quotes = {}
     for _ in range(5):
         try:
-            all_ltp = kite.ltp(symbols_to_fetch)
-            if all_ltp:
+            all_quotes = kite.quote(symbols_to_fetch)
+            if all_quotes:
                 break
         except Exception:
             time.sleep(0.3)
@@ -588,13 +633,16 @@ def get_best_atm_strike(kite, raw_atm, options_map):
     for strike, syms in strike_symbol_map.items():
         ce_key = syms['CE']
         pe_key = syms['PE']
-        if ce_key in all_ltp and pe_key in all_ltp:
-            c_px = all_ltp[ce_key]['last_price']
-            p_px = all_ltp[pe_key]['last_price']
-            diff = abs(c_px - p_px)
-            if diff < min_diff:
-                min_diff = diff
-                best_strike = strike
+        if ce_key in all_quotes and pe_key in all_quotes:
+            c_bid, _, c_ltp = extract_bid_ask_ltp(all_quotes[ce_key])
+            p_bid, _, p_ltp = extract_bid_ask_ltp(all_quotes[pe_key])
+            c_px = c_bid if c_bid > 0.0 else c_ltp
+            p_px = p_bid if p_bid > 0.0 else p_ltp
+            if c_px > 0.0 and p_px > 0.0:
+                diff = abs(c_px - p_px)
+                if diff < min_diff:
+                    min_diff = diff
+                    best_strike = strike
 
     return best_strike
 
@@ -921,24 +969,38 @@ class ReverseSupertrendEngine:
         if self.hedgeless_mode == 0:
             hedge_sym, hedge_token = get_symbol_and_token(self.options_map, hedge_strike, side)
 
-        # Fetch reference LTP(s) before submitting orders (single batched call when hedged)
-        ltp_keys = [f"{EXCHANGE}:{main_sym}"]
-        if self.hedgeless_mode == 0 and hedge_sym:
-            ltp_keys.append(f"{EXCHANGE}:{hedge_sym}")
-
         main_entry_px = 0.0
         hedge_entry_px = 0.0
-        for _ in range(5):
-            try:
-                q = self.kite.ltp(ltp_keys)
-                if q:
-                    main_entry_px = float((q.get(f"{EXCHANGE}:{main_sym}") or {}).get('last_price') or 0.0)
-                    if self.hedgeless_mode == 0 and hedge_sym:
-                        hedge_entry_px = float((q.get(f"{EXCHANGE}:{hedge_sym}") or {}).get('last_price') or 0.0)
-                    if main_entry_px > 0.0 and (self.hedgeless_mode == 1 or hedge_entry_px > 0.0):
-                        break
-            except Exception:
-                time.sleep(0.3)
+        if self.live_mode == 0:
+            # Paper Mode: simulate SELL main at Best Bid, BUY hedge at Best Ask (matches backtest)
+            syms = [main_sym] + ([hedge_sym] if (self.hedgeless_mode == 0 and hedge_sym) else [])
+            quotes = fetch_quotes_batched(self.kite, EXCHANGE, syms)
+            q_main = quotes.get(main_sym)
+            if q_main:
+                main_entry_px = q_main[0] if q_main[0] > 0.0 else q_main[2]
+            if self.hedgeless_mode == 0 and hedge_sym:
+                q_hedge = quotes.get(hedge_sym)
+                if q_hedge:
+                    hedge_entry_px = q_hedge[1] if q_hedge[1] > 0.0 else q_hedge[2]
+
+        if main_entry_px <= 0.0 or (self.hedgeless_mode == 0 and hedge_sym and hedge_entry_px <= 0.0):
+            # Fallback (and standard path for Live Mode reference LTP)
+            ltp_keys = [f"{EXCHANGE}:{main_sym}"]
+            if self.hedgeless_mode == 0 and hedge_sym:
+                ltp_keys.append(f"{EXCHANGE}:{hedge_sym}")
+
+            for _ in range(5):
+                try:
+                    q = self.kite.ltp(ltp_keys)
+                    if q:
+                        if main_entry_px <= 0.0:
+                            main_entry_px = float((q.get(f"{EXCHANGE}:{main_sym}") or {}).get('last_price') or 0.0)
+                        if self.hedgeless_mode == 0 and hedge_sym and hedge_entry_px <= 0.0:
+                            hedge_entry_px = float((q.get(f"{EXCHANGE}:{hedge_sym}") or {}).get('last_price') or 0.0)
+                        if main_entry_px > 0.0 and (self.hedgeless_mode == 1 or hedge_entry_px > 0.0):
+                            break
+                except Exception:
+                    time.sleep(0.3)
 
         # Live order sequencing: BUY hedge wing first (margin benefit), then SELL main leg
         hedge_bought = False
@@ -994,11 +1056,13 @@ class ReverseSupertrendEngine:
         }
 
         dir_lbl = 'BULLISH (SELL PE)' if direction == 1 else 'BEARISH (SELL CE)'
-        hedge_str = f" | Hedge: {hedge_sym} ({side} {hedge_strike}) @ {hedge_entry_px:.2f}" if self.hedgeless_mode == 0 else ""
+        px_tag = " [Bid]" if self.live_mode == 0 else ""
+        hedge_px_tag = " [Ask]" if self.live_mode == 0 else ""
+        hedge_str = f" | Hedge: {hedge_sym} ({side} {hedge_strike}) @ {hedge_entry_px:.2f}{hedge_px_tag}" if self.hedgeless_mode == 0 else ""
         ord_str = f" | Ord: {ord_id}" if self.live_mode == 1 else ""
         self.logger.banner(
             self.tag, f"T{trade_num}_ENTRY",
-            f"{dir_lbl} | Sold: {main_sym} ({side} {main_strike}) @ {main_entry_px:.2f} | Qty: {self.qty}{ord_str}"
+            f"{dir_lbl} | Sold: {main_sym} ({side} {main_strike}) @ {main_entry_px:.2f}{px_tag} | Qty: {self.qty}{ord_str}"
             f"{hedge_str} | Spot: {underlying_price:,.2f} (ATR EMA: {atr_ema:.2f}) | "
             f"Stop: {spot_stop:,.2f} | TP: {spot_tp:,.2f}",
             style='profit',
@@ -1016,23 +1080,61 @@ class ReverseSupertrendEngine:
         trade = self.active_trade
         qty = trade['qty']
 
-        exit_opt_px = get_live_price(trade['opt_token'], trade['opt_entry_px'])
-        exit_hedge_px = get_live_price(trade['hedge_token'], trade['hedge_entry_px']) if self.hedgeless_mode == 0 else 0.0
+        if self.live_mode == 0:
+            # Paper Mode: simulate BUY main exit at Best Ask, SELL hedge exit at Best Bid (matches backtest)
+            syms = [trade['opt_sym']] + ([trade['hedge_sym']] if (self.hedgeless_mode == 0 and trade['hedge_sym']) else [])
+            quotes = fetch_quotes_batched(self.kite, EXCHANGE, syms)
+            q_main = quotes.get(trade['opt_sym'])
+            q_hedge = quotes.get(trade['hedge_sym']) if (self.hedgeless_mode == 0 and trade['hedge_sym']) else None
 
-        ok, ord_id, fill_px = place_order(
-            self.kite, trade['opt_sym'], qty, 'BUY', self.live_mode,
-            ref_ltp=exit_opt_px, logger=self.logger, eng_tag=self.tag, is_exit=True,
-        )
-        if self.live_mode == 1 and ok and fill_px > 0.0:
-            exit_opt_px = fill_px
+            if not q_main or (self.hedgeless_mode == 0 and trade['hedge_sym'] and not q_hedge):
+                stale_map = {trade['opt_token']: f"{EXCHANGE}:{trade['opt_sym']}"}
+                if self.hedgeless_mode == 0 and trade['hedge_token'] and trade['hedge_sym']:
+                    stale_map[trade['hedge_token']] = f"{EXCHANGE}:{trade['hedge_sym']}"
+                self.token_mgr.tick_client.refresh_if_stale(
+                    self.kite, stale_map, max_age=5.0, cooldown=0.0,
+                    warn_cb=lambda m: self.logger.sys('WARN', m, style='loss'),
+                )
 
-        if self.hedgeless_mode == 0 and trade['hedge_sym'] is not None:
-            h_ok, _, h_fill = place_order(
-                self.kite, trade['hedge_sym'], qty, 'SELL', self.live_mode,
-                ref_ltp=exit_hedge_px, logger=self.logger, eng_tag=self.tag, is_exit=True,
+            if q_main:
+                exit_opt_px = q_main[1] if q_main[1] > 0.0 else (q_main[2] if q_main[2] > 0.0 else get_live_price(trade['opt_token'], trade['opt_entry_px']))
+            else:
+                exit_opt_px = get_live_price(trade['opt_token'], trade['opt_entry_px'])
+
+            if self.hedgeless_mode == 0 and trade['hedge_sym'] is not None:
+                if q_hedge:
+                    exit_hedge_px = q_hedge[0] if q_hedge[0] > 0.0 else (q_hedge[2] if q_hedge[2] > 0.0 else get_live_price(trade['hedge_token'], trade['hedge_entry_px']))
+                else:
+                    exit_hedge_px = get_live_price(trade['hedge_token'], trade['hedge_entry_px'])
+            else:
+                exit_hedge_px = 0.0
+            ord_id = "PAPER_SIMULATED_ORDER"
+        else:
+            stale_map = {trade['opt_token']: f"{EXCHANGE}:{trade['opt_sym']}"}
+            if self.hedgeless_mode == 0 and trade['hedge_token'] and trade['hedge_sym']:
+                stale_map[trade['hedge_token']] = f"{EXCHANGE}:{trade['hedge_sym']}"
+            self.token_mgr.tick_client.refresh_if_stale(
+                self.kite, stale_map, max_age=5.0, cooldown=0.0,
+                warn_cb=lambda m: self.logger.sys('WARN', m, style='loss'),
             )
-            if self.live_mode == 1 and h_ok and h_fill > 0.0:
-                exit_hedge_px = h_fill
+
+            exit_opt_px = get_live_price(trade['opt_token'], trade['opt_entry_px'])
+            exit_hedge_px = get_live_price(trade['hedge_token'], trade['hedge_entry_px']) if self.hedgeless_mode == 0 else 0.0
+
+            ok, ord_id, fill_px = place_order(
+                self.kite, trade['opt_sym'], qty, 'BUY', self.live_mode,
+                ref_ltp=exit_opt_px, logger=self.logger, eng_tag=self.tag, is_exit=True,
+            )
+            if ok and fill_px > 0.0:
+                exit_opt_px = fill_px
+
+            if self.hedgeless_mode == 0 and trade['hedge_sym'] is not None:
+                h_ok, _, h_fill = place_order(
+                    self.kite, trade['hedge_sym'], qty, 'SELL', self.live_mode,
+                    ref_ltp=exit_hedge_px, logger=self.logger, eng_tag=self.tag, is_exit=True,
+                )
+                if h_ok and h_fill > 0.0:
+                    exit_hedge_px = h_fill
 
         opt_gross = qty * (trade['opt_entry_px'] - exit_opt_px)
         opt_comm = commission(qty, exit_opt_px, trade['opt_entry_px'])
@@ -1044,8 +1146,9 @@ class ReverseSupertrendEngine:
         self.cumulative_realized_pnl += net_pnl
         self.trades_pnl_list.append(round(net_pnl, 2))
 
-        ord_str = f" (Ord: {ord_id})" if self.live_mode == 1 else ""
-        hedge_str = f" | Hedge: {trade['hedge_sym']}@{exit_hedge_px:.2f}" if self.hedgeless_mode == 0 else ""
+        ord_str = f" (Ord: {ord_id})" if self.live_mode == 1 else " [Ask]"
+        hedge_px_tag = " [Bid]" if self.live_mode == 0 else ""
+        hedge_str = f" | Hedge: {trade['hedge_sym']}@{exit_hedge_px:.2f}{hedge_px_tag}" if self.hedgeless_mode == 0 else ""
         style = 'profit' if net_pnl >= 0.0 else 'loss'
         self.logger.banner(
             self.tag, f"T{trade['trades_taken']}_EXIT",
@@ -1129,6 +1232,14 @@ class ReverseSupertrendEngine:
             return False
 
         trade = self.active_trade
+        stale_map = {trade['opt_token']: f"{EXCHANGE}:{trade['opt_sym']}"}
+        if self.hedgeless_mode == 0 and trade['hedge_token'] and trade['hedge_sym']:
+            stale_map[trade['hedge_token']] = f"{EXCHANGE}:{trade['hedge_sym']}"
+        self.token_mgr.tick_client.refresh_if_stale(
+            self.kite, stale_map, max_age=20.0, cooldown=10.0,
+            warn_cb=lambda m: self.logger.sys('WARN', m, style='loss'),
+        )
+
         cur_opt_px = get_live_price(trade['opt_token'], trade['opt_entry_px'])
         cur_hedge_px = get_live_price(trade['hedge_token'], trade['hedge_entry_px']) if self.hedgeless_mode == 0 else 0.0
 
@@ -1607,6 +1718,11 @@ def run_trading_worker():
                     trim_memory()
 
             # ── 2. Cadence-Specific Monitoring Ticks (LIVE-first order preserved) ──
+            tick_client.refresh_if_stale(
+                kite, {INSTRUMENT_TOKEN: f"{INDEX_EXCHANGE}:{SCRIP}"},
+                max_age=20.0, cooldown=10.0,
+                warn_cb=lambda m: logger.sys('WARN', m, style='loss'),
+            )
             spot_px = get_live_price(INSTRUMENT_TOKEN, 0.0)
             is_minute_boundary = (now_naive.second == 0) and (now_naive.minute != last_min_processed)
             if is_minute_boundary:

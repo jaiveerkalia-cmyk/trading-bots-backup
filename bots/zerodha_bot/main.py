@@ -18,13 +18,13 @@ sys.stdout = RedirectedStdout()
 print("--- STARTING BOT ---")
 kite, api_key, access_token = get_kite_session()
 if not kite: sys.exit(1)
-ticker = TickerClient(api_key, access_token); inst_manager = InstrumentManager(kite)
+ticker = TickerClient(api_key, access_token, kite=kite); inst_manager = InstrumentManager(kite)
 logic = LogicEngine(ticker, inst_manager); ticker.start()
 
 def run_daily_scan():
     global ticker; logic.log_action('Scanning...')
     if inst_manager.fetch_and_process_instruments():
-        ticker.stop(); ticker = TickerClient(api_key, access_token); logic.ticker = ticker; ticker.start()
+        ticker.stop(); ticker = TickerClient(api_key, access_token, kite=kite); logic.ticker = ticker; ticker.start()
         logic.log_action('Instruments Ready.')
     else: logic.log_action('Scan Failed.')
 
