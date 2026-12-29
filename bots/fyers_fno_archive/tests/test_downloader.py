@@ -2162,3 +2162,212 @@ async def test_timeout_failed_expiry_self_heals_once_preserving_done_shards(
         assert bad_7d_calls == 3
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_eta_wait_freeze_and_upstream_half_open_unblocks_45d_split(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 1. RollingContractEtaEstimator freezes rate & yields "wait" instead of decaying toward 19722h
+    est = RollingContractEtaEstimator(start_mono=0.0)
+    for t in range(2, 102, 2):  # 50 completions over 100s = 0.50 c/s
+        est.record_completion(float(t))
+    eta_pre, lbl_pre = est.update_and_estimate(100.0, remaining_contracts=60, paused=False)
+    assert eta_pre is not None and 110.0 <= eta_pre <= 135.0 and lbl_pre.endswith("m")
+
+    # Simulate 600s wait across [UPSTREAM_WAIT] ticks -> always ("wait") without decaying rate!
+    for wait_t in range(160, 761, 60):
+        assert est.update_and_estimate(float(wait_t), remaining_contracts=60, paused=True) == (None, "wait")
+
+    est.record_completion(762.0)
+    eta_post, _ = est.update_and_estimate(762.0, remaining_contracts=59, paused=False)
+    assert eta_post is not None and eta_post < 300.0
+
+    # 2. End-to-end expiry recovery: breaker starts OPEN, 1D probe recovers, slow 45d splits 45d->22d+23d & finalizes!
+    cfg, db, clock, _, _, client = _make_runtime(
+        tmp_path / "half_open_e2e",
+        start_ist=datetime(2026, 12, 28, 22, 30, 0, tzinfo=_IST),
+        max_concurrency=1,
+    )
+    try:
+        u = UnderlyingRecord(Exchange.NSE, AssetClass.STOCK, "HAVELLS", "NSE:HAVELLS-EQ", 4, "FO_MASTER")
+        exp_date = date(2026, 10, 27)
+        _, exp = _seed_expiry_with_contracts(
+            db,
+            underlying=u,
+            expiry_date=exp_date.isoformat(),
+            contracts=[("NSE:HAVELLS26OCT1150CE", InstrumentType.OPT, OptionRight.CE, 1150.0, True)],
+        )
+        client._breaker_state = "OPEN"
+        client._breaker_tier = 2
+        client._breaker_cooldown_until = clock.monotonic() + 300.0
+        client._consecutive_upstream_failures = 5
+
+        ts = _ist_epoch(2026, 10, 27, 15, 0)
+        calls_seen: list[tuple[str, int]] = []
+        with caplog.at_level(logging.INFO), respx.mock(assert_all_called=False) as mock:
+            def _handler(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+                span = (r_to - r_from).days + 1
+                res_kind = qs.get("resolution", "1")
+                calls_seen.append((res_kind, span))
+                if res_kind == "1D":
+                    return httpx.Response(200, json={"s": "no_data", "candles": []})
+                if span > 23:
+                    raise httpx.ReadTimeout("45d payload too heavy")
+                if r_to == exp_date:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "oi"],
+                            "candles": [[ts, 42.0, 43.0, 41.0, 42.5, 10, 100]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler)
+            async with client:
+                status = await process_expiry(
+                    client, db, cfg, u, exp, asyncio.Event(), ignore_market_hours=True, sleep_fn=clock.sleep
+                )
+
+        assert status == ExpiryStatus.FINALIZED
+        assert db.get_expiry_by_id(exp.expiry_id).status == ExpiryStatus.FINALIZED  # type: ignore[union-attr]
+        assert calls_seen[0] == ("1D", 1)
+        assert any(sp <= 23 for res_k, sp in calls_seen if res_k == "1")
+        assert any("[UPSTREAM_RECOVERED]" in r.message for r in caplog.records)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_include_greeks_stocks_false_omits_stock_greeks_keeps_index_and_merges_mixed_shards(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig(
+        fyers_client_id="XY12345",
+        fyers_app_id="APP1234567-100",
+        fyers_secret_key="SUPERSECRET999",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="1234",
+        fyers_totp_key=_TEST_TOTP_KEY,
+        data_root=tmp_path / "stock_no_greeks" / "data",
+        max_concurrency=2,
+        nse_bse_chunk_days=90,
+        rate_limit_per_sec=8,
+        rate_limit_per_min=460,
+        market_pause_enabled=False,
+        use_http2=False,
+        include_greeks_stocks=False,
+    )
+    cfg.ensure_directories()
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    clock = _FakeClock(datetime(2026, 12, 28, 23, 30, 0, tzinfo=_IST))
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.wall_time, sleep_fn=clock.sleep)
+    auth.set_manual_token("TOK_SG")
+    limiter = ThreeTierRateLimiter(
+        cfg, db, monotonic_fn=clock.monotonic, now_fn=clock.wall_time, sleep_fn=clock.sleep
+    )
+    client = FyersDataClient(cfg, auth, limiter, sleep_fn=clock.sleep, jitter_fn=lambda a, b: 0.0, max_retries=1)
+
+    try:
+        # Index (Tier 1): still requests include_greeks=1 even when include_greeks_stocks=False
+        u_idx = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, exp_idx = _seed_expiry_with_contracts(
+            db,
+            underlying=u_idx,
+            expiry_date="2026-10-27",
+            contracts=[("NSE:NIFTY26OCT25000CE", InstrumentType.OPT, OptionRight.CE, 25000.0, True)],
+        )
+        # Stock (Tier 4): mix 1 pre-existing DONE Greeks shard + 1 new OPT NO-Greeks shard + 1 FUT shard
+        u_stk = UnderlyingRecord(Exchange.NSE, AssetClass.STOCK, "RELIANCE", "NSE:RELIANCE-EQ", 4, "FO_MASTER")
+        _, exp_stk = _seed_expiry_with_contracts(
+            db,
+            underlying=u_stk,
+            expiry_date="2026-10-27",
+            contracts=[
+                ("NSE:RELIANCE26OCT2800CE", InstrumentType.OPT, OptionRight.CE, 2800.0, True),
+                ("NSE:RELIANCE26OCT2900CE", InstrumentType.OPT, OptionRight.CE, 2900.0, True),
+                ("NSE:RELIANCE26OCTFUT", InstrumentType.FUT, OptionRight.XX, 0.0, False),
+            ],
+            has_futures=True,
+            has_options=True,
+        )
+        stk_contracts = db.get_contracts_for_expiry(int(exp_stk.expiry_id), [ContractStatus.PENDING])
+        pre_done_contract = next(c for c in stk_contracts if c.contract_symbol == "NSE:RELIANCE26OCT2800CE")
+        # Write 1 DONE shard WITH non-null Greeks first (simulating HAVELLS 124/195 transition!)
+        from src.parquet_writer import expiry_staging_dir, write_contract_staging_shard
+
+        ts_pre = _ist_epoch(2026, 10, 27, 14, 0)
+        write_contract_staging_shard(
+            expiry_staging_dir(cfg.staging_dir, int(exp_stk.expiry_id)),
+            pre_done_contract,
+            [(ts_pre, 100.0, 101.0, 99.0, 100.5, 50, 1000, 18.5, 0.52, 0.01, -3.2, 12.1)],
+        )
+        db.update_contract_status(
+            int(pre_done_contract.contract_id),
+            ContractStatus.DONE,
+            row_count=1,
+            min_ts=ts_pre,
+            max_ts=ts_pre,
+            chunks_fetched=1,
+        )
+
+        seen_requests: list[tuple[str, str, int, bool]] = []
+        ts_new = _ist_epoch(2026, 10, 27, 14, 1)
+        with respx.mock(assert_all_called=False) as mock:
+            def _handler(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                sym = qs["symbol"]
+                r_from = date.fromisoformat(qs["range_from"])
+                r_to = date.fromisoformat(qs["range_to"])
+                span = (r_to - r_from).days + 1
+                res_k = qs.get("resolution", "1")
+                has_g = "include_greeks" in qs
+                seen_requests.append((sym, res_k, span, has_g))
+                assert qs.get("include_oi") == "1" or res_k == "1D"
+                if res_k == "1" and r_to == date(2026, 10, 27):
+                    if has_g:
+                        return httpx.Response(
+                            200,
+                            json={
+                                "s": "ok",
+                                "columns": ["timestamp", "open", "high", "low", "close", "volume", "open_interest", "iv", "delta", "gamma", "theta", "vega"],
+                                "candles": [[ts_new, 200.0, 201.0, 199.0, 200.5, 40, 2000, 15.0, 0.4, 0.01, -2.0, 5.0]],
+                            },
+                        )
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "open_interest"],
+                            "candles": [[ts_new, 55.0, 56.0, 54.0, 55.5, 80, 3500]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler)
+            async with client:
+                stats = await run_download_loop(
+                    client, db, cfg, tiers=[1, 4], ignore_market_hours=True, sleep_fn=clock.sleep
+                )
+
+        assert stats["expiries_finalized"] == 2
+        assert db.get_meta("include_greeks_stocks") == "false"
+        # Index 1m request included Greeks; Stock 1m requests omitted Greeks cleanly with 90d chunk!
+        idx_1m = [x for x in seen_requests if x[0] == "NSE:NIFTY26OCT25000CE" and x[1] == "1"]
+        stk_1m = [x for x in seen_requests if x[0] == "NSE:RELIANCE26OCT2900CE" and x[1] == "1"]
+        assert any(g is True and sp == 90 for _, _, sp, g in idx_1m)
+        assert any(g is False and sp == 90 for _, _, sp, g in stk_1m)
+        assert all(g is False for _, _, _, g in stk_1m)
+        # Mixed Greeks + NO-Greeks Parquet finalized & passes bit-level verification!
+        stk_pq_rel = db.get_expiry_by_id(int(exp_stk.expiry_id)).parquet_path  # type: ignore[union-attr]
+        tbl = pq.read_table(cfg.parquet_dir / stk_pq_rel)  # type: ignore[operator]
+        assert tbl.num_rows == 3
+        assert tbl["open_interest"].to_pylist() == [3500, 1000, 3500]
+    finally:
+        db.close()

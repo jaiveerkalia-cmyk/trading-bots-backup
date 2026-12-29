@@ -56,7 +56,9 @@ def _lot_size(index):
 
 def _fmt(v):
     try:
-        return f"{float(v):g}"
+        v = float(v)
+        s = f"{v:.2f}"
+        return s if float(s) == v else f"{v:.10g}"      # always >= 2 decimals, never rounded
     except (ValueError, TypeError):
         return ''
 
@@ -289,7 +291,7 @@ def entry_card(engine, card):
         params[f'{card}_net_ok'] = bool(net_ok)
         params[f'{card}_armed_at'] = datetime.now()
         params[armed_key] = True
-        ui.notify(f"{st['title']} ARMED: {order_type} @ {trig:g} ({draft['fire_on']})", type='positive')
+        ui.notify(f"{st['title']} ARMED: {order_type} @ {_fmt(trig)} ({draft['fire_on']})", type='positive')
         reset_form()                 # the order now lives in Open Orders: leave the form empty
 
     def cancel():
@@ -352,7 +354,7 @@ def entry_card(engine, card):
         armed = ui.label().classes('w-full text-center text-xs font-bold text-white bg-green-600 rounded p-1')
         armed.bind_visibility_from(params, armed_key)
         armed.bind_text_from(params, armed_key, backward=lambda a: (
-            f"ARMED: {params.get(f'{card}_order_type')} @ {params.get(f'{card}_trigger_price')} "
+            f"ARMED: {params.get(f'{card}_order_type')} @ {_fmt(params.get(f'{card}_trigger_price'))} "
             f"({params.get(f'{card}_fire_on')})" if a else ''))
         with ui.row().classes('w-full gap-2'):
             primary = ui.button(on_click=submit).props(f'color={btn_color} no-caps').classes('grow font-bold')
@@ -557,7 +559,7 @@ def _position_row(engine, pid):
                     ok, msg, _ = engine.place_add_limit(pid, n, price)
                     ui.notify(msg, type='positive' if ok else 'negative')
                 if engine.add_limit_breached_now(pid, price):
-                    _confirm('Already reachable', f"The index is already at or past {price:g}, so this add will fill on the next "
+                    _confirm('Already reachable', f"The index is already at or past {_fmt(price)}, so this add will fill on the next "
                              f"tick. Place it anyway?", place, 'Place anyway')
                 else:
                     place()
@@ -593,8 +595,8 @@ def _position_row(engine, pid):
         lot = _lot_size(p['index'])
         real = p.get('realized', 0.0)
         refs['sym'].set_text(_label(p))
-        refs['idx_entry'].set_text(f"{p['index_entry_price']:.1f}")
-        refs['idx_now'].set_text(f"{p['index_current_price']:.1f}")
+        refs['idx_entry'].set_text(_fmt(p['index_entry_price']))
+        refs['idx_now'].set_text(_fmt(p['index_current_price']))
         refs['entry'].set_text(f"{p['main']['entry_price']:.2f}")
         refs['ltp'].set_text(f"{p['main']['current_price']:.2f}")
         refs['qty'].set_text(f"{p['qty']} ({p['qty'] // lot} lot{'s' if p['qty'] // lot != 1 else ''})")
@@ -808,7 +810,7 @@ def _modify_entry(engine, card, d):
     params[f'{card}_fire_on'] = fire_on
     params[f'{card}_qty'] = n
     params[f'{card}_armed_at'] = datetime.now()       # candle-based timing restarts from now
-    engine.logic.log_action(f"{title} entry modified: trigger {trig:g}, fire on {fire_on}, {n} lot{'s' if n != 1 else ''}")
+    engine.logic.log_action(f"{title} entry modified: trigger {_fmt(trig)}, fire on {fire_on}, {n} lot{'s' if n != 1 else ''}")
     d.dirty = False
     ui.notify(f"{title} entry modified", type='positive')
 

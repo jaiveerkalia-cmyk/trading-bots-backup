@@ -92,6 +92,7 @@ DEFAULT_IDLE_LOG_INTERVAL_SEC = 1800
 DEFAULT_HTTP_READ_TIMEOUT_SEC = 45.0
 MIN_SAFE_HTTP_READ_TIMEOUT_SEC = 10.0
 DEFAULT_RUN_INCREMENTAL_BOOT = False
+DEFAULT_INCLUDE_GREEKS_STOCKS = True
 
 _BYTES_PER_MIB = 1024.0 * 1024.0
 _DEFAULT_CGROUP_V2_CURRENT = Path("/sys/fs/cgroup/memory.current")
@@ -392,6 +393,7 @@ class AppConfig:
     idle_log_interval_sec: int = DEFAULT_IDLE_LOG_INTERVAL_SEC
     http_read_timeout_sec: float = DEFAULT_HTTP_READ_TIMEOUT_SEC
     run_incremental_boot: bool = DEFAULT_RUN_INCREMENTAL_BOOT
+    include_greeks_stocks: bool = DEFAULT_INCLUDE_GREEKS_STOCKS
 
     def __post_init__(self) -> None:
         if not isinstance(self.data_root, Path):
@@ -613,6 +615,10 @@ def load_config(env_path: Optional[Path] = None, ensure_dirs: bool = False) -> A
         run_incremental_boot=_parse_bool(
             env.get("RUN_INCREMENTAL_BOOT"),
             DEFAULT_RUN_INCREMENTAL_BOOT,
+        ),
+        include_greeks_stocks=_parse_bool(
+            env.get("INCLUDE_GREEKS_STOCKS"),
+            DEFAULT_INCLUDE_GREEKS_STOCKS,
         ),
     )
 

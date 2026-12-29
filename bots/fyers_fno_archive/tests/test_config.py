@@ -63,6 +63,7 @@ ENV_KEYS_TO_CLEAR = (
     "PROGRESS_LOG_INTERVAL_SEC",
     "IDLE_LOG_INTERVAL_SEC",
     "HTTP_READ_TIMEOUT_SEC",
+    "INCLUDE_GREEKS_STOCKS",
 )
 
 
@@ -170,6 +171,7 @@ def test_load_config_defaults_blackout_and_no_auto_mkdir(tmp_path: Path, monkeyp
     assert cfg.use_http2 is True
     assert cfg.idle_log_interval_sec == 1800
     assert cfg.http_read_timeout_sec == 45.0
+    assert cfg.include_greeks_stocks is True
 
     # ensure_dirs defaults to False so loading config never writes to SSHFS/disk automatically
     assert not cfg.data_root.exists()
@@ -202,7 +204,7 @@ def test_load_config_ensure_dirs_creates_subdirectories_in_tmp_path(
     assert cfg.missing_log_path == cfg.state_dir / "missing_log.csv"
 
 
-def test_load_env_example_without_creating_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_load_env_example_without_creating_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_env(monkeypatch)
     example_path = Path(__file__).resolve().parent.parent / ".env.example"
     cfg = load_config(example_path, ensure_dirs=False)
@@ -214,6 +216,16 @@ def test_load_env_example_without_creating_dirs(monkeypatch: pytest.MonkeyPatch)
     assert cfg.run_incremental_boot is True
     assert cfg.http_read_timeout_sec == 45.0
     assert cfg.idle_log_interval_sec == 1800
+    assert cfg.include_greeks_stocks is True
+
+    _clear_env(monkeypatch)
+    no_stock_greeks_env = _write_env_file(
+        tmp_path / "no_stock_greeks.env",
+        {"INCLUDE_GREEKS_STOCKS": "false", "NSE_BSE_CHUNK_DAYS": "90"},
+    )
+    cfg_no_sg = load_config(no_stock_greeks_env)
+    assert cfg_no_sg.include_greeks_stocks is False
+    assert cfg_no_sg.nse_bse_chunk_days == 90
     assert isinstance(config_mod.trim_glibc_heap(), bool)
 
 

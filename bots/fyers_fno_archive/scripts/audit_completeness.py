@@ -689,6 +689,7 @@ def _verify_one_parquet_entry(
     non_terminal_count: int,
     done_symbols: set[str],
     has_opt_done: bool,
+    expect_opt_greeks: bool = True,
     errors: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
 ) -> tuple[bool, bool]:
@@ -786,7 +787,7 @@ def _verify_one_parquet_entry(
                 if not expected_sha or computed_sha.lower() != expected_sha:
                     _err("SHA256_MISMATCH", f"Computed sha256 {computed_sha} != DB {expected_sha or '<none>'}")
 
-        if exchange in ("NSE", "BSE") and has_opt_done:
+        if expect_opt_greeks and exchange in ("NSE", "BSE") and has_opt_done:
             if _check_nse_bse_opt_null_greeks(pf):
                 warnings.append(
                     {
@@ -882,6 +883,14 @@ def audit_db_vs_parquet(
             str(r["status"]): int(r["cnt"])
             for r in conn.execute("SELECT status, COUNT(*) AS cnt FROM contracts GROUP BY status ORDER BY status").fetchall()
         }
+
+        stock_greeks_enabled = True
+        if "pipeline_meta" in tables:
+            meta_row = conn.execute(
+                "SELECT meta_value FROM pipeline_meta WHERE meta_key = 'include_greeks_stocks'"
+            ).fetchone()
+            if meta_row is not None and str(meta_row["meta_value"]).strip().lower() == "false":
+                stock_greeks_enabled = False
 
         rate_limits = _collect_rate_limit_history(conn, tables)
 
@@ -1103,6 +1112,9 @@ def audit_db_vs_parquet(
                 non_terminal_count=int(cstats.get("non_terminal_cnt") or 0),
                 done_symbols=done_symbols_by_expiry.get(eid, set()),
                 has_opt_done=int(cstats.get("opt_done_cnt") or 0) > 0,
+                expect_opt_greeks=not (
+                    str(row.get("asset_class") or "").upper() == "STOCK" and not stock_greeks_enabled
+                ),
                 errors=errors,
                 warnings=warnings,
             )
@@ -1138,6 +1150,9 @@ def audit_db_vs_parquet(
                     non_terminal_count=int(cstats.get("non_terminal_cnt") or 0),
                     done_symbols=done_symbols_by_expiry.get(eid, set()),
                     has_opt_done=int(cstats.get("opt_done_cnt") or 0) > 0,
+                    expect_opt_greeks=not (
+                        str(row.get("asset_class") or "").upper() == "STOCK" and not stock_greeks_enabled
+                    ),
                     errors=errors,
                     warnings=warnings,
                 )

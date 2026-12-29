@@ -30,7 +30,7 @@ DEFAULT_MAX_RETRIES = 5
 DEFAULT_CLIENT_ROTATION_COOLDOWN_SEC = 15.0
 UPSTREAM_FAILURE_THRESHOLD = 3
 UPSTREAM_TIMEOUT_WAVE_THRESHOLD = 6
-UPSTREAM_READ_TIMEOUT_ROTATE_THRESHOLD = 3
+UPSTREAM_READ_TIMEOUT_ROTATE_THRESHOLD = 8
 UPSTREAM_CLOSED_RECOVERY_STREAK = 3
 UPSTREAM_BACKOFF_TIERS_SEC: tuple[float, ...] = (60.0, 180.0, 300.0)
 UPSTREAM_SLICE_SEC = 1.5
@@ -827,9 +827,27 @@ class FyersDataClient:
             f"mem={format_memory_usage()}"
         )
 
+    @property
+    def is_waiting_gate(self) -> bool:
+        """Return True while [UPSTREAM_WAIT], [PLAN_WAIT], or 429 cooldown pauses traffic."""
+        return (
+            self._breaker_state != "CLOSED"
+            or self._plan_state != "CLOSED"
+            or self._limiter.cooldown_remaining_sec > 0.0
+        )
+
+    def _read_timeout_rotate_threshold(self) -> int:
+        return max(UPSTREAM_READ_TIMEOUT_ROTATE_THRESHOLD, int(self._config.max_concurrency))
+
+    def _timeout_wave_threshold(self) -> int:
+        conc = int(self._config.max_concurrency)
+        if conc <= 6:
+            return UPSTREAM_TIMEOUT_WAVE_THRESHOLD
+        return max(UPSTREAM_TIMEOUT_WAVE_THRESHOLD, conc + 4)
+
     async def _enter_upstream_gate(self) -> bool:
         """Block cleanly during upstream outage cooldowns; return True if selected as single half-open probe."""
-        log_interval = int(self._config.progress_log_interval_sec)
+        log_interval = int(self._config.idle_log_interval_sec)
         while True:
             self._check_upstream_interrupts()
             sleep_for = 0.0
@@ -871,10 +889,11 @@ class FyersDataClient:
 
     async def _record_read_timeout_wave(self) -> bool:
         """Track consecutive ReadTimeouts; return True when staggered pool rotation is warranted."""
+        threshold = self._read_timeout_rotate_threshold()
         async with self._get_breaker_lock():
             self._closed_success_streak = 0
             self._consecutive_read_timeouts += 1
-            if self._consecutive_read_timeouts >= UPSTREAM_READ_TIMEOUT_ROTATE_THRESHOLD:
+            if self._consecutive_read_timeouts >= threshold:
                 self._consecutive_read_timeouts = 0
                 return True
             return False
@@ -885,10 +904,10 @@ class FyersDataClient:
             if not is_probe and self._breaker_state != "CLOSED":
                 return
             self._consecutive_read_timeouts = 0
+            self._consecutive_splittable_timeouts = 0
             if self._breaker_state != "CLOSED":
                 was_recovering = True
                 self._consecutive_upstream_failures = 0
-                self._consecutive_splittable_timeouts = 0
                 self._closed_success_streak = 0
                 self._breaker_state = "CLOSED"
                 self._breaker_tier = 0
@@ -896,11 +915,10 @@ class FyersDataClient:
                 self._breaker_probe_in_flight = False
                 self._breaker_reason = ""
                 self._breaker_last_log_mono = None
-            elif self._consecutive_upstream_failures > 0 or self._consecutive_splittable_timeouts > 0:
+            elif self._consecutive_upstream_failures > 0:
                 self._closed_success_streak += 1
                 if self._closed_success_streak >= UPSTREAM_CLOSED_RECOVERY_STREAK:
                     self._consecutive_upstream_failures = 0
-                    self._consecutive_splittable_timeouts = 0
                     self._closed_success_streak = 0
         if was_recovering:
             logger.info("[UPSTREAM_RECOVERED] Circuit-breaker reset to CLOSED mem=%s", format_memory_usage())
@@ -963,8 +981,9 @@ class FyersDataClient:
                     need_rotate = True
                     stay_in_gate = True
             elif "timeout" in reason.lower() or reason.startswith("HTTP_5"):
+                wave_threshold = self._timeout_wave_threshold()
                 self._consecutive_splittable_timeouts += 1
-                if self._consecutive_splittable_timeouts >= UPSTREAM_TIMEOUT_WAVE_THRESHOLD:
+                if self._consecutive_splittable_timeouts >= wave_threshold:
                     wave_count = self._consecutive_splittable_timeouts
                     self._consecutive_splittable_timeouts = 0
                     self._consecutive_upstream_failures = max(
@@ -1074,6 +1093,86 @@ class FyersDataClient:
         delay = base + self._jitter(0.0, 0.25 * base)
         return False, False, retry_attempt + 1, new_timeout_failures, delay
 
+    async def _dispatch_once(
+        self,
+        url: str,
+        params: dict[str, Any],
+        headers: dict[str, str],
+        secrets: list[str],
+    ) -> tuple[
+        Optional[Exception],
+        Optional[int],
+        Optional[dict[str, Any]],
+        ErrorClass,
+        Optional[int],
+        str,
+    ]:
+        """Execute a single refcounted HTTP GET and classify transport/HTTP/JSON outcomes."""
+        active_client, client_gen = await self._checkout_client()
+        transport_exc: Optional[Exception] = None
+        response: Optional[httpx.Response] = None
+        try:
+            response = await active_client.get(url, params=params, headers=headers)
+        except (httpx.TransportError, httpx.DecodingError, httpx.StreamError) as exc:
+            transport_exc = exc
+        finally:
+            await self._checkin_client(client_gen)
+
+        if transport_exc is not None:
+            return transport_exc, None, None, ErrorClass.TRANSIENT, None, ""
+
+        assert response is not None
+        resp_status = int(response.status_code)
+        payload: Optional[dict[str, Any]] = None
+        default_msg = ""
+        try:
+            decoded = response.json()
+            if isinstance(decoded, dict):
+                payload = decoded
+            else:
+                default_msg = f"Unexpected JSON payload type: {type(decoded).__name__}"
+            del decoded
+        except ValueError:
+            default_msg = f"Invalid JSON response (HTTP {resp_status})"
+        del response
+
+        status, raw_code, message = classify_fyers_response(
+            resp_status,
+            payload,
+            secrets=secrets,
+            default_message=default_msg,
+        )
+        return None, resp_status, payload, status, raw_code, message
+
+    async def _refresh_token_once_or_pause(
+        self,
+        *,
+        already_refreshed: bool,
+        failed_token: Optional[str],
+        resp_status: int,
+        message: str,
+    ) -> None:
+        """Refresh expired token once per request loop or trip permanent auth PAUSE."""
+        if already_refreshed:
+            fatal = AuthFatalError(
+                "FYERS request still rejected after TOTP token refresh "
+                f"({message or f'HTTP {resp_status}'})."
+            )
+            self._trip_auth_pause(fatal)
+            raise fatal
+        logger.warning(
+            "FYERS token expired/rejected (%s); acquiring single-flight refresh.",
+            message or f"HTTP {resp_status}",
+        )
+        refresh_client, refresh_gen = await self._checkout_client()
+        try:
+            await self._auth.refresh_access_token(refresh_client, failed_token=failed_token)
+        except AuthFatalError as exc:
+            self._trip_auth_pause(exc)
+            raise
+        finally:
+            await self._checkin_client(refresh_gen)
+
     async def _get_with_retry(
         self,
         url: str,
@@ -1114,6 +1213,12 @@ class FyersDataClient:
             await self._enter_plan_gate()
             is_probe = await self._enter_upstream_gate()
             probe_active = is_probe
+            lightweight_probe = (
+                is_probe
+                and url == URL_EXPIRED_CANDLES
+                and not count_timeout_as_outage
+                and str(params.get("resolution", "")) != "1D"
+            )
             try:
                 await self._limiter.acquire()
                 if self._plan_state != "CLOSED" or (not is_probe and self._breaker_state != "CLOSED"):
@@ -1123,15 +1228,87 @@ class FyersDataClient:
                 used_token = self._extract_token(headers)
                 secrets = self._secrets(used_token)
 
-                active_client, client_gen = await self._checkout_client()
-                transport_exc: Optional[Exception] = None
-                response: Optional[httpx.Response] = None
-                try:
-                    response = await active_client.get(url, params=params, headers=headers)
-                except (httpx.TransportError, httpx.DecodingError, httpx.StreamError) as exc:
-                    transport_exc = exc
-                finally:
-                    await self._checkin_client(client_gen)
+                req_params = params
+                if lightweight_probe:
+                    # Probe gateway health with 1D no-Greeks instead of an unsplit heavy >14d chunk.
+                    probe_day = str(params.get("range_to") or params.get("range_from") or self._plan_probe_date)
+                    req_params = {
+                        "symbol": params["symbol"],
+                        "resolution": "1D",
+                        "date_format": 1,
+                        "range_from": probe_day,
+                        "range_to": probe_day,
+                        "include_oi": 1,
+                    }
+
+                transport_exc, resp_status, payload, status, raw_code, message = await self._dispatch_once(
+                    url,
+                    req_params,
+                    headers,
+                    secrets,
+                )
+
+                if lightweight_probe:
+                    if transport_exc is not None:
+                        is_timeout_err = isinstance(transport_exc, httpx.ReadTimeout)
+                        stale_pool = isinstance(transport_exc, _STALE_POOL_ERRORS)
+                        await self._handle_upstream_exhaustion(
+                            reason=type(transport_exc).__name__,
+                            count_for_breaker=True,
+                            is_probe=True,
+                            should_rotate=stale_pool or is_timeout_err,
+                        )
+                        probe_active = False
+                        continue
+
+                    assert resp_status is not None
+                    if status == ErrorClass.TRANSIENT:
+                        is_timeout_err = resp_status in _TIMEOUT_HTTP_CODES
+                        reason_tag = (
+                            f"HTTP_{resp_status}"
+                            if payload is not None or resp_status >= 500
+                            else f"HTTP_{resp_status}_NON_JSON"
+                        )
+                        await self._handle_upstream_exhaustion(
+                            reason=reason_tag,
+                            count_for_breaker=True,
+                            is_probe=True,
+                            should_rotate=is_timeout_err,
+                        )
+                        probe_active = False
+                        continue
+
+                    if status == ErrorClass.TOKEN_EXPIRED:
+                        await self._refresh_token_once_or_pause(
+                            already_refreshed=auth_refreshed_once,
+                            failed_token=used_token,
+                            resp_status=resp_status,
+                            message=message,
+                        )
+                        auth_refreshed_once = True
+                        await self._release_aborted_probe()
+                        probe_active = False
+                        continue
+
+                    if status == ErrorClass.RATE_LIMITED:
+                        await self._release_aborted_probe()
+                        probe_active = False
+                        if is_standard_plan_fallback(raw_code, message, status_code=resp_status):
+                            await self._handle_standard_plan_limit(message)
+                            continue
+                        if raw_code == -360:
+                            logger.warning(
+                                "FYERS Prime-plan rate/concurrency limit hit (code=-360): %s",
+                                message or "rate limit",
+                            )
+                        await self._limiter.trigger_cooldown()
+                        continue
+
+                    if isinstance(payload, dict):
+                        payload.clear()
+                    await self._record_upstream_success(is_probe=True)
+                    probe_active = False
+                    continue
 
                 if transport_exc is not None:
                     safe_exc = _redact_secrets(f"{type(transport_exc).__name__}: {transport_exc}", secrets)
@@ -1139,7 +1316,7 @@ class FyersDataClient:
                     stale_pool = isinstance(transport_exc, _STALE_POOL_ERRORS)
                     if stale_pool:
                         await self._rotate_client(type(transport_exc).__name__)
-                    elif is_timeout_err and await self._record_read_timeout_wave():
+                    elif not is_probe and is_timeout_err and await self._record_read_timeout_wave():
                         await self._rotate_client("ReadTimeout wave")
 
                     should_ret, next_probe, retry_attempt, timeout_failures, delay = (
@@ -1194,33 +1371,16 @@ class FyersDataClient:
                         await self._sleep(delay)
                     continue
 
-                assert response is not None
-                resp_status = int(response.status_code)
-                payload: Optional[dict[str, Any]] = None
-                default_msg = ""
-                try:
-                    decoded = response.json()
-                    if isinstance(decoded, dict):
-                        payload = decoded
-                    else:
-                        default_msg = f"Unexpected JSON payload type: {type(decoded).__name__}"
-                    del decoded
-                except ValueError:
-                    default_msg = f"Invalid JSON response (HTTP {resp_status})"
-                del response
-
-                status, raw_code, message = classify_fyers_response(
-                    resp_status,
-                    payload,
-                    secrets=secrets,
-                    default_message=default_msg,
-                )
-
+                assert resp_status is not None
                 if status == ErrorClass.TRANSIENT:
                     is_timeout_err = resp_status in _TIMEOUT_HTTP_CODES
-                    if is_timeout_err and await self._record_read_timeout_wave():
+                    if not is_probe and is_timeout_err and await self._record_read_timeout_wave():
                         await self._rotate_client(f"HTTP_{resp_status} wave")
-                    reason_tag = f"HTTP_{resp_status}" if payload is not None or resp_status >= 500 else f"HTTP_{resp_status}_NON_JSON"
+                    reason_tag = (
+                        f"HTTP_{resp_status}"
+                        if payload is not None or resp_status >= 500
+                        else f"HTTP_{resp_status}_NON_JSON"
+                    )
                     should_ret, next_probe, retry_attempt, timeout_failures, delay = (
                         await self._handle_transient_failure(
                             is_probe=is_probe,
@@ -1265,25 +1425,12 @@ class FyersDataClient:
                 probe_active = False
 
                 if status == ErrorClass.TOKEN_EXPIRED:
-                    if auth_refreshed_once:
-                        fatal = AuthFatalError(
-                            "FYERS request still rejected after TOTP token refresh "
-                            f"({message or f'HTTP {resp_status}'})."
-                        )
-                        self._trip_auth_pause(fatal)
-                        raise fatal
-                    logger.warning(
-                        "FYERS token expired/rejected (%s); acquiring single-flight refresh.",
-                        message or f"HTTP {resp_status}",
+                    await self._refresh_token_once_or_pause(
+                        already_refreshed=auth_refreshed_once,
+                        failed_token=used_token,
+                        resp_status=resp_status,
+                        message=message,
                     )
-                    refresh_client, refresh_gen = await self._checkout_client()
-                    try:
-                        await self._auth.refresh_access_token(refresh_client, failed_token=used_token)
-                    except AuthFatalError as exc:
-                        self._trip_auth_pause(exc)
-                        raise
-                    finally:
-                        await self._checkin_client(refresh_gen)
                     auth_refreshed_once = True
                     continue
 

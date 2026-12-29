@@ -44,6 +44,16 @@ def commission(qty, buy_price, sell_price, orders=2):
     return round(brokerage + stt + exchange_txn + sebi + gst + stamp_duty + ipft, 2)
 
 
+def _px(v):
+    """Price / index level for display: at least 2 decimals, never rounded (25898.555 keeps its 3 decimals)."""
+    try:
+        v = float(v)
+    except (ValueError, TypeError):
+        return ''
+    s = f"{v:.2f}"
+    return s if float(s) == v else f"{v:.10g}"
+
+
 def _f(x, default=0.0):
     try:
         if str(x).strip() == '':
@@ -560,7 +570,7 @@ class PositionsEngine:
             return False, 'Enter the index price above 0', None
         order = {'id': str(uuid.uuid4())[:8], 'pos_id': pos_id, 'lots': n, 'price': p}
         self.add_orders.append(order)
-        return True, f"Add limit placed: {n} lot{'s' if n != 1 else ''} at index {p:g}", order
+        return True, f"Add limit placed: {n} lot{'s' if n != 1 else ''} at index {_px(p)}", order
 
     def modify_add_limit(self, order_id, lots, price):
         order = next((o for o in self.add_orders if o['id'] == order_id), None)
@@ -592,7 +602,7 @@ class PositionsEngine:
             if not self._add_limit_hit(pos, order['price'], get_eval_price(pos['index'])):
                 continue
             self.cancel_add_limit(order['id'])
-            ok, msg = self.add_market(order['pos_id'], order['lots'], reason=f"Add limit @ index {order['price']:g}")
+            ok, msg = self.add_market(order['pos_id'], order['lots'], reason=f"Add limit @ index {_px(order['price'])}")
             if not ok:
                 self.logic.log_action(f"⚠️ Add limit could not fill: {msg}")
                 self.logic.play_sound('error')
@@ -660,11 +670,11 @@ class PositionsEngine:
             t, s = ex['pnl_tgt'], ex['pnl_stop']
             tv, sv = _f(t['val']), _f(s['val'])
             if t['active'] and tv > 0 and pos['pnl'] >= tv:
-                if self._exit(pos, pos['qty'], f"Auto Profit {tv:g}")[0]:
-                    self._cancel_pending_entries(f"Auto Profit {tv:g}")
+                if self._exit(pos, pos['qty'], f"Auto Profit {_px(tv)}")[0]:
+                    self._cancel_pending_entries(f"Auto Profit {_px(tv)}")
                 continue
             if s['active'] and sv > 0 and pos['pnl'] <= -sv:
-                self._exit(pos, pos['qty'], f"Auto Loss {sv:g}")
+                self._exit(pos, pos['qty'], f"Auto Loss {_px(sv)}")
                 continue
             # --- Index exits (position's own index)
             idx_ltp = get_eval_price(pos['index'])
@@ -673,13 +683,13 @@ class PositionsEngine:
             if st['active'] and sv > 0 and due(st['period']) and idx_ltp > 0:
                 hit = idx_ltp >= sv if bearish else idx_ltp <= sv
                 if hit:
-                    self._fire_or_defer_stop(pos, 'idx_stop', st, is_downside=not bearish, reason=f"Idx Stop {sv:g}", now=now)
+                    self._fire_or_defer_stop(pos, 'idx_stop', st, is_downside=not bearish, reason=f"Idx Stop {_px(sv)}", now=now)
                     if pos not in self.positions:
                         continue
             if tg['active'] and tv > 0 and due(tg['period']) and idx_ltp > 0:
                 hit = idx_ltp <= tv if bearish else idx_ltp >= tv
                 if hit:
-                    self._exit_for(pos, 'idx_tgt', f"Idx Target {tv:g}")
+                    self._exit_for(pos, 'idx_tgt', f"Idx Target {_px(tv)}")
                     if pos not in self.positions:
                         continue
             # --- Premium exits
@@ -692,13 +702,13 @@ class PositionsEngine:
             if ps['active'] and psv > 0 and due(ps['period']):
                 hit = main_ltp <= psv if is_buy else main_ltp >= psv
                 if hit:
-                    self._fire_or_defer_stop(pos, 'prem_stop', ps, is_downside=is_buy, reason=f"Prem Stop {psv:g}", now=now)
+                    self._fire_or_defer_stop(pos, 'prem_stop', ps, is_downside=is_buy, reason=f"Prem Stop {_px(psv)}", now=now)
                     if pos not in self.positions:
                         continue
             if pt['active'] and ptv > 0 and due(pt['period']):
                 hit = main_ltp >= ptv if is_buy else main_ltp <= ptv
                 if hit:
-                    self._exit_for(pos, 'prem_tgt', f"Prem Target {ptv:g}")
+                    self._exit_for(pos, 'prem_tgt', f"Prem Target {_px(ptv)}")
 
     # ------------------------------------------------------------------ entries (armed cards)
     def _check_entry(self, card, now, fires):

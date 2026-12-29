@@ -148,7 +148,7 @@ DAY_CONFIGURATION = {
         'vix_supertrend_mode'        : 0,
         },
     1: {'target_index': 'SENSEX', 'start': '11:15', 'exit_hour': 15, 'exit_minute': 25,
-        'lots': 2, 'live_mode': 1,
+        'lots': 1, 'live_mode': 1,
         'pos1_stop'                   : 20000,  # Tue per-leg SL for 1st position
         'pos2_close_target'           : 50000,  # Tue total PnL target to close 2nd position
         'global_stop_atr_multiplier'  : 20.0,   # Tue

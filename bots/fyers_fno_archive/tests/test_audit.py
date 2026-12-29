@@ -1195,3 +1195,75 @@ def test_report_out_and_historical_muhurat_and_nse_halt_extension(tmp_path: Path
     res_bad = audit.check_ist_sessions_and_truncation(cfg_bad.parquet_dir)
     assert res_bad["outside_session_count"] == 1
 
+
+def test_stock_null_greeks_skipped_when_pipeline_meta_opt_out_while_index_still_warns(
+    tmp_path: Path, capsys
+) -> None:
+    cfg = _make_config(tmp_path / "optout")
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    try:
+        db.set_meta("include_greeks_stocks", "false")
+        u_stk = UnderlyingRecord(Exchange.NSE, AssetClass.STOCK, "RELIANCE", "NSE:RELIANCE-EQ", 4, "FO_MASTER")
+        u_idx = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        t_stk = datetime(2026, 10, 27, 9, 15, tzinfo=IST_TIMEZONE)
+        t_idx = datetime(2026, 10, 27, 9, 15, tzinfo=IST_TIMEZONE)
+        _seed_contract_and_finalize(
+            db,
+            cfg,
+            u_stk,
+            "2026-10-27",
+            [
+                {
+                    "symbol": "NSE:RELIANCE26OCT2800CE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.CE,
+                    "strike": 2800.0,
+                    "supports_greeks": True,
+                    "rows": _make_bars(t_stk, 5, base_price=50.0, with_greeks=False),
+                },
+                {
+                    "symbol": "NSE:RELIANCE26OCT2800PE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.PE,
+                    "strike": 2800.0,
+                    "supports_greeks": True,
+                    "rows": _make_bars(t_stk, 5, base_price=40.0, with_greeks=False),
+                },
+            ],
+            has_options=True,
+        )
+        _seed_contract_and_finalize(
+            db,
+            cfg,
+            u_idx,
+            "2026-10-27",
+            [
+                {
+                    "symbol": "NSE:NIFTY26OCT25000CE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.CE,
+                    "strike": 25000.0,
+                    "supports_greeks": True,
+                    "rows": _make_bars(t_idx, 5, base_price=120.0, with_greeks=False),
+                },
+                {
+                    "symbol": "NSE:NIFTY26OCT25000PE",
+                    "instrument_type": InstrumentType.OPT,
+                    "right": OptionRight.PE,
+                    "strike": 25000.0,
+                    "supports_greeks": True,
+                    "rows": _make_bars(t_idx, 5, base_price=110.0, with_greeks=False),
+                },
+            ],
+            has_options=True,
+        )
+    finally:
+        db.close()
+
+    rc = audit.main(["--data-root", str(cfg.data_root), "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    null_warns = [w for w in payload["warnings"] if w["code"] == "NULL_GREEKS_NSE_BSE_OPT"]
+    assert [w["root_name"] for w in null_warns] == ["NIFTY"]
+

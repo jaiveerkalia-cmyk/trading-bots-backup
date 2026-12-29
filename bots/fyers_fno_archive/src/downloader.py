@@ -30,6 +30,7 @@ from src.config import (
 )
 from src.http_client import FyersDataClient, UpstreamShutdownError, UpstreamWindowYieldError
 from src.models import (
+    AssetClass,
     ContractRecord,
     ContractStatus,
     ErrorClass,
@@ -239,6 +240,7 @@ class RollingContractEtaEstimator:
         self._total_finished = 0
         self._ewma_rate: Optional[float] = None
         self._last_eval_mono: Optional[float] = None
+        self._last_paused_mono: Optional[float] = None
 
     def record_completion(self, now_mono: float) -> None:
         ts = float(now_mono)
@@ -257,6 +259,7 @@ class RollingContractEtaEstimator:
         remaining_contracts: int,
         *,
         phase: str = "download",
+        paused: bool = False,
     ) -> tuple[Optional[float], str]:
         if phase == "finalizing":
             return 0.0, "finalizing"
@@ -265,6 +268,16 @@ class RollingContractEtaEstimator:
             return 0.0, "0s"
 
         ts = float(now_mono)
+        if paused:
+            if self._last_paused_mono is not None and ts > self._last_paused_mono:
+                pause_delta = ts - self._last_paused_mono
+                self._start_mono += pause_delta
+                self._completions = deque(c + pause_delta for c in self._completions)
+            self._last_paused_mono = ts
+            self._last_eval_mono = ts
+            return None, "wait"
+        self._last_paused_mono = None
+
         elapsed = max(0.0, ts - self._start_mono)
         self._prune(ts)
 
@@ -767,6 +780,7 @@ async def _download_contract_core(
         contract.supports_greeks
         and contract.instrument_type == InstrumentType.OPT
         and underlying.exchange != Exchange.MCX
+        and (config.include_greeks_stocks or underlying.asset_class != AssetClass.STOCK)
     )
 
     chunks = generate_backward_chunks(
@@ -1081,6 +1095,7 @@ async def process_expiry(
                 limiter._monotonic(),
                 rem_c,
                 phase=str(progress_state["phase"]),
+                paused=bool(getattr(client, "is_waiting_gate", False)),
             )
             rstats = limiter.get_rate_stats()
             logger.info(
@@ -1548,6 +1563,7 @@ async def run_download_loop(
     )
 
     configure_arrow_runtime()
+    db.set_meta("include_greeks_stocks", "true" if config.include_greeks_stocks else "false")
     sweep_orphan_tmp_files(config.parquet_dir, config.staging_dir)
     stale_contracts, stale_expiries = db.reset_stale_in_progress()
     if stale_contracts or stale_expiries:

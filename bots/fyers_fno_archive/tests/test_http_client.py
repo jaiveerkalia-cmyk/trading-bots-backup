@@ -1572,3 +1572,188 @@ async def test_timeout_wave_circuit_breaker_rotation_and_recovery_hysteresis(
             assert lim2.pause_file_reason() is None
             assert lim2.daily_rate_limit_hits == 0
 
+
+@pytest.mark.asyncio
+async def test_half_open_lightweight_1d_probe_unblocks_heavy_chunk_and_scales_wave(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import tests.test_rate_limiter as rl_test_mod
+
+    # Part 1: OPEN -> HALF_OPEN fires lightweight 1D no-Greeks probe (NOT heavy 45d chunk)
+    clk = rl_test_mod.FakeClock(datetime(2026, 12, 28, 22, 27, 35, tzinfo=IST_TZ))
+    data_root = tmp_path / "hp1" / "data"
+    (data_root / "state").mkdir(parents=True, exist_ok=True)
+    cfg = AppConfig(
+        fyers_client_id="XY12345",
+        fyers_app_id="APP1234567-100",
+        fyers_secret_key="SUPERSECRET999",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="1234",
+        fyers_totp_key="JBSWY3DPEHPK3PXP",
+        data_root=data_root,
+        max_concurrency=12,
+        rate_limit_per_sec=7,
+        rate_limit_per_min=420,
+        progress_log_interval_sec=60,
+        idle_log_interval_sec=1800,
+        use_http2=False,
+    )
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clk.wall_time, sleep_fn=clk.sleep)
+    auth.set_manual_token("TOK_HP")
+    lim = ThreeTierRateLimiter(cfg, db, monotonic_fn=clk.monotonic, now_fn=clk.wall_time, sleep_fn=clk.sleep)
+
+    seen_calls: list[dict[str, str]] = []
+    caplog.clear()
+    with db, caplog.at_level(logging.INFO), respx.mock(assert_all_called=False) as mock:
+        def _heavy_45d_always_slow(req: httpx.Request) -> httpx.Response:
+            qs = {k: v[0] for k, v in parse_qs(urlparse(str(req.url)).query).items()}
+            seen_calls.append(qs)
+            if qs.get("resolution") == "1D":
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+            raise httpx.ReadTimeout("45d Greeks payload too heavy")
+
+        mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_heavy_45d_always_slow)
+        async with FyersDataClient(
+            cfg,
+            auth,
+            lim,
+            max_retries=5,
+            rotation_cooldown_sec=0.0,
+            sleep_fn=clk.sleep,
+            jitter_fn=lambda a, b: 0.0,
+            ignore_market_hours=True,
+        ) as cli:
+            cli._breaker_state = "OPEN"
+            cli._breaker_tier = 2
+            cli._breaker_cooldown_until = clk.monotonic() + 300.0
+            cli._breaker_last_log_mono = clk.monotonic()
+            cli._consecutive_upstream_failures = 5
+            assert cli.is_waiting_gate is True
+
+            res = await cli.get_expired_candles(
+                "NSE:HAVELLS26OCT1150CE",
+                "2026-09-13",
+                "2026-10-27",
+                include_greeks=True,
+                resolution="1",
+                max_read_timeout_retries=1,
+            )
+
+    assert res.status == ErrorClass.TRANSIENT and res.is_timeout is True
+    assert cli.is_waiting_gate is False
+    assert cli._breaker_state == "CLOSED" and cli._consecutive_upstream_failures == 0
+    # Call 0 MUST be lightweight 1D no-Greeks probe; calls 1..2 MUST be 45d retry (yielding to split)
+    assert len(seen_calls) == 3
+    assert seen_calls[0]["resolution"] == "1D"
+    assert seen_calls[0]["range_from"] == "2026-10-27"
+    assert seen_calls[0]["range_to"] == "2026-10-27"
+    assert "include_greeks" not in seen_calls[0]
+    assert seen_calls[1]["resolution"] == "1" and "include_greeks" in seen_calls[1]
+    assert seen_calls[2]["resolution"] == "1" and "include_greeks" in seen_calls[2]
+    # 300s wait respects idle_log_interval_sec=1800 -> zero periodic [UPSTREAM_WAIT] countdown spam
+    assert [r.message for r in caplog.records if "[UPSTREAM_WAIT]" in r.message] == []
+    assert any("[UPSTREAM_RECOVERED]" in r.message for r in caplog.records)
+
+    # Part 2: At max_concurrency=12, isolated timeouts never accumulate across successes & wave threshold scales to 16
+    clk2 = rl_test_mod.FakeClock(datetime(2026, 12, 28, 22, 40, 0, tzinfo=IST_TZ))
+    cfg2 = _make_config(tmp_path / "hp2", max_concurrency=12, rate_limit_per_sec=7, rate_limit_per_min=420)
+    db2 = StateDB(cfg2.db_path)
+    db2.init_schema()
+    auth2 = AuthManager(cfg2, cfg2.token_cache_path, now_fn=clk2.wall_time, sleep_fn=clk2.sleep)
+    auth2.set_manual_token("TOK_HP2")
+    lim2 = ThreeTierRateLimiter(cfg2, db2, monotonic_fn=clk2.monotonic, now_fn=clk2.wall_time, sleep_fn=clk2.sleep)
+
+    phase = {"mode": "timeout"}
+    with db2, respx.mock(assert_all_called=False) as mock2:
+        def _intermittent(_req: httpx.Request) -> httpx.Response:
+            if phase["mode"] == "timeout":
+                raise httpx.ReadTimeout("intermittent 45d")
+            return httpx.Response(
+                200,
+                json={
+                    "s": "ok",
+                    "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+                    "candles": [[1700000000, 100.0, 101.0, 99.0, 100.5, 50]],
+                },
+            )
+
+        mock2.get(URL_EXPIRED_CANDLES).mock(side_effect=_intermittent)
+        async with FyersDataClient(
+            cfg2,
+            auth2,
+            lim2,
+            max_retries=5,
+            rotation_cooldown_sec=0.0,
+            sleep_fn=clk2.sleep,
+            jitter_fn=lambda a, b: 0.0,
+            ignore_market_hours=True,
+        ) as cli2:
+            # 10 batches of (2 timeout yields -> 1 clean response): must NOT trip wave breaker (16) or rotate early
+            for _ in range(10):
+                phase["mode"] = "timeout"
+                for _ in range(2):
+                    ry = await cli2.get_expired_candles(
+                        "NSE:HAVELLS26OCT1150CE",
+                        "2026-09-13",
+                        "2026-10-27",
+                        include_greeks=True,
+                        max_read_timeout_retries=1,
+                    )
+                    assert ry.status == ErrorClass.TRANSIENT and ry.is_timeout is True
+                phase["mode"] = "ok"
+                rok = await cli2.get_expired_candles(
+                    "NSE:HAVELLS26OCT1150CE",
+                    "2026-09-28",
+                    "2026-10-27",
+                    include_greeks=True,
+                    max_read_timeout_retries=1,
+                )
+                assert rok.status == ErrorClass.SUCCESS
+                assert cli2._breaker_state == "CLOSED"
+                assert cli2._consecutive_splittable_timeouts == 0
+
+            # Now 16 consecutive splittable timeout yields (12 concurrency + 4) DO trip [UPSTREAM_WAIT] cleanly
+            phase["mode"] = "timeout"
+            for _ in range(15):
+                ry = await cli2.get_expired_candles(
+                    "NSE:HAVELLS26OCT1150CE",
+                    "2026-09-13",
+                    "2026-10-27",
+                    include_greeks=True,
+                    max_read_timeout_retries=1,
+                )
+                assert ry.status == ErrorClass.TRANSIENT and ry.is_timeout is True
+            assert cli2._breaker_state == "CLOSED"
+
+            # 16th consecutive chunk (2 attempts fail -> wave triggers 60s OPEN -> 1D probe succeeds -> chunk succeeds)
+            cnt16 = 0
+
+            def _handler16(req: httpx.Request) -> httpx.Response:
+                nonlocal cnt16
+                cnt16 += 1
+                if cnt16 <= 2:
+                    raise httpx.ReadTimeout("16th chunk wave trigger")
+                return httpx.Response(
+                    200,
+                    json={
+                        "s": "ok",
+                        "columns": ["timestamp", "open", "high", "low", "close", "volume"],
+                        "candles": [[1700000000, 100.0, 101.0, 99.0, 100.5, 50]],
+                    },
+                )
+
+            mock2.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler16)
+            r16 = await cli2.get_expired_candles(
+                "NSE:HAVELLS26OCT1150CE",
+                "2026-09-13",
+                "2026-10-27",
+                include_greeks=True,
+                max_read_timeout_retries=1,
+            )
+            assert r16.status == ErrorClass.SUCCESS and cnt16 == 4
+            assert cli2._breaker_state == "CLOSED"
+
+
