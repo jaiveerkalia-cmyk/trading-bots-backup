@@ -503,7 +503,7 @@ class OffloadPuller:
                     input=_REMOTE_SNAPSHOT_SCRIPT,
                     text=True,
                     capture_output=True,
-                    timeout=90,
+                    timeout=300,
                 )
                 combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
                 if _has_auth_failure(combined_err):
@@ -973,7 +973,7 @@ class OffloadPuller:
                 stdin=subprocess.DEVNULL,
                 text=True,
                 capture_output=True,
-                timeout=300,
+                timeout=900,
             )
             for line in (res.stdout or "").splitlines() + (res.stderr or "").splitlines():
                 if line.strip():
