@@ -976,12 +976,15 @@ def test_bench_zstd_levels_and_dockerfile_exec_form_audit(tmp_path: Path) -> Non
     compose_text = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
     assert 'command: ["python", "-m", "src.cli", "run"]' in compose_text
     assert "restart: unless-stopped" in compose_text
-    assert "mem_limit: 300m" in compose_text
-    assert "memswap_limit: 300m" in compose_text
+    assert "mem_limit: 450m" in compose_text
+    assert "memswap_limit: 450m" in compose_text
+    assert "pids_limit: 64" in compose_text
+    assert "oom_score_adj: 800" in compose_text
     assert "stop_grace_period: 45s" in compose_text
     assert "HOST_UID:-1001" in compose_text
     assert "HOST_GID:-1001" in compose_text
     assert "MALLOC_ARENA_MAX=2" in compose_text
+    assert "MALLOC_CONF=dirty_decay_ms:500,muzzy_decay_ms:500" in compose_text
     assert (repo_root / ".dockerignore").is_file()
 
 
@@ -1811,3 +1814,255 @@ async def test_idle_log_interval_throttling_and_missed_0630_refresh_on_resume_an
     ]
     await client_tok.aclose()
     db_tok.close()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_ignores_premature_reset_until_sustained_uptime_and_3_expiries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """25 contracts + 1 expiry in <15m must NOT reset unclean_boot_streak; >=15m + >=3 expiries DOES reset."""
+    cfg = AppConfig(
+        fyers_client_id="XX99999",
+        fyers_app_id="APP123456-100",
+        fyers_secret_key="SUPER_SECRET_KEY_VALUE",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="4321",
+        fyers_totp_key="JBSWY3DPEHPK3PXP",
+        data_root=tmp_path / "data",
+        max_concurrency=8,
+        use_http2=False,
+    )
+    cfg.ensure_directories()
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    clock = _FakeClock(datetime(2026, 12, 29, 20, 0, tzinfo=_IST))
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.now, sleep_fn=clock.sleep)
+    auth.set_manual_token("VALID_TOK")
+    limiter = ThreeTierRateLimiter(
+        cfg,
+        db,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        sleep_fn=clock.sleep,
+        disk_usage_fn=lambda _p: (100 * 1024**3, 20 * 1024**3, 80 * 1024**3),
+    )
+    client = FyersDataClient(cfg, auth, limiter)
+
+    class _SimOomDuringCompaction(BaseException):
+        pass
+
+    async def _fake_disc(*_a: Any, **_kw: Any) -> dict[str, int]:
+        return {"expiries_upserted": 0}
+
+    # Part A: 30 contracts committed + 1 finalized expiry in 120s (<900s, <3 expiries), then OOM on boot 0..3.
+    # Even without restoring streak manually beyond prev_in_flight="1" + persisted streak, streak climbs 0->1->2->3->4!
+    seen_streaks_on_entry: list[str | None] = []
+
+    # First boot initializes unclean_boot_in_flight="1", streak="0"; mimic SIGKILL skipping only finally cleanup.
+    orig_set_meta = db.set_meta
+    simulate_sigkill = {"block_finally": False}
+
+    async def _short_progress_then_oom(*_a: Any, **kw: Any) -> dict[str, int]:
+        on_contract = kw["on_contract_committed"]
+        on_expiry = kw["on_expiry_completed"]
+        for _ in range(30):
+            on_contract()
+        await clock.sleep(120.0)
+        on_expiry(ExpiryStatus.FINALIZED)
+        seen_streaks_on_entry.append(db.get_meta("unclean_boot_streak"))
+        simulate_sigkill["block_finally"] = True
+        raise _SimOomDuringCompaction()
+
+    monkeypatch.setattr(cli, "run_discovery_pipeline", _fake_disc)
+    monkeypatch.setattr(cli, "run_download_loop", _short_progress_then_oom)
+
+    def _sigkill_safe_set_meta(key: str, value: str) -> None:
+        if simulate_sigkill["block_finally"] and key in (
+            "unclean_boot_in_flight",
+            "unclean_boot_streak",
+            "unclean_boot_timestamps_json",
+        ):
+            return
+        orig_set_meta(key, value)
+
+    monkeypatch.setattr(db, "set_meta", _sigkill_safe_set_meta)
+
+    for _boot in range(4):
+        simulate_sigkill["block_finally"] = False
+        with pytest.raises(_SimOomDuringCompaction):
+            await cli.run_continuous_loop(
+                client,
+                db,
+                cfg,
+                tiers=[1],
+                ignore_market_hours=True,
+                sleep_fn=clock.sleep,
+                enable_crash_watchdog=True,
+            )
+
+    assert seen_streaks_on_entry == ["0", "1", "2", "3"]
+
+    # Part B: Simulate OOM recovery while proving BOTH >=3 expiries AND >=900s uptime are required to clear streak!
+    simulate_sigkill["block_finally"] = False
+    stop_ev = asyncio.Event()
+    recorded_streaks_after_expiry: list[tuple[int, str | None]] = []
+
+    async def _sustained_healthy_dl(*_a: Any, **kw: Any) -> dict[str, int]:
+        on_expiry = kw["on_expiry_completed"]
+        # Step 1: 2 expiries after 1000s (>=900s, <3 expiries) -> still keeps streak!
+        await clock.sleep(1000.0)
+        on_expiry(ExpiryStatus.FINALIZED)
+        recorded_streaks_after_expiry.append((1, db.get_meta("unclean_boot_streak")))
+        on_expiry(ExpiryStatus.EMPTY)
+        recorded_streaks_after_expiry.append((2, db.get_meta("unclean_boot_streak")))
+        # Step 2: 3rd expiry now clears BOTH (>=3 expiries AND >=900s uptime)!
+        on_expiry(ExpiryStatus.FINALIZED)
+        recorded_streaks_after_expiry.append((3, db.get_meta("unclean_boot_streak")))
+        stop_ev.set()
+        return {"expiries_finalized": 2, "expiries_empty": 1, "expiries_failed": 0}
+
+    # Test Pause-on-4 first: with streak=3 and in_flight="1", next boot hits CRASH-LOOP GUARD (streak=4)
+    pause_waits = 0
+
+    async def _unpause(sec: float) -> None:
+        nonlocal pause_waits
+        await clock.sleep(sec)
+        pause_waits += 1
+        if pause_waits == 2:
+            assert "CRASH-LOOP GUARD" in (limiter.pause_file_reason() or "")
+            limiter.clear_pause_file()
+
+    monkeypatch.setattr(cli, "run_download_loop", _sustained_healthy_dl)
+    await cli.run_continuous_loop(
+        client,
+        db,
+        cfg,
+        tiers=[1],
+        ignore_market_hours=True,
+        stop_event=stop_ev,
+        sleep_fn=_unpause,
+        enable_crash_watchdog=True,
+    )
+    assert pause_waits >= 2
+
+    # Also verify sustained reset directly from streak=2 without clearing via PAUSE
+    db.set_meta("unclean_boot_in_flight", "1")
+    db.set_meta("unclean_boot_streak", "1")  # increments to 2 on boot
+    recorded_streaks_after_expiry.clear()
+    stop_ev2 = asyncio.Event()
+
+    async def _sustained_check_2(*_a: Any, **kw: Any) -> dict[str, int]:
+        on_expiry = kw["on_expiry_completed"]
+        await clock.sleep(1000.0)
+        on_expiry(ExpiryStatus.FINALIZED)
+        recorded_streaks_after_expiry.append((1, db.get_meta("unclean_boot_streak")))
+        on_expiry(ExpiryStatus.FINALIZED)
+        recorded_streaks_after_expiry.append((2, db.get_meta("unclean_boot_streak")))
+        on_expiry(ExpiryStatus.FINALIZED)
+        recorded_streaks_after_expiry.append((3, db.get_meta("unclean_boot_streak")))
+        stop_ev2.set()
+        return {"expiries_finalized": 3, "expiries_empty": 0, "expiries_failed": 0}
+
+    monkeypatch.setattr(cli, "run_download_loop", _sustained_check_2)
+    await cli.run_continuous_loop(
+        client,
+        db,
+        cfg,
+        tiers=[1],
+        ignore_market_hours=True,
+        stop_event=stop_ev2,
+        sleep_fn=clock.sleep,
+        enable_crash_watchdog=True,
+    )
+    assert recorded_streaks_after_expiry == [(1, "2"), (2, "2"), (3, "0")]
+    assert db.get_meta("unclean_boot_timestamps_json") == "[]"
+
+    # Also confirm 3 expiries with <900s uptime does NOT reset streak
+    db.set_meta("unclean_boot_in_flight", "1")
+    db.set_meta("unclean_boot_streak", "1")  # increments to 2 on boot
+    recorded_streaks_after_expiry.clear()
+    stop_ev3 = asyncio.Event()
+
+    async def _fast_3_expiries_still_keeps_streak(*_a: Any, **kw: Any) -> dict[str, int]:
+        on_expiry = kw["on_expiry_completed"]
+        await clock.sleep(600.0)  # < 900s
+        on_expiry(ExpiryStatus.FINALIZED)
+        on_expiry(ExpiryStatus.FINALIZED)
+        on_expiry(ExpiryStatus.FINALIZED)
+        recorded_streaks_after_expiry.append((3, db.get_meta("unclean_boot_streak")))
+        stop_ev3.set()
+        return {"expiries_finalized": 3, "expiries_empty": 0, "expiries_failed": 0}
+
+    monkeypatch.setattr(cli, "run_download_loop", _fast_3_expiries_still_keeps_streak)
+    await cli.run_continuous_loop(
+        client,
+        db,
+        cfg,
+        tiers=[1],
+        ignore_market_hours=True,
+        stop_event=stop_ev3,
+        sleep_fn=clock.sleep,
+        enable_crash_watchdog=True,
+    )
+    assert recorded_streaks_after_expiry == [(3, "2")]
+
+    await client.aclose()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_60m_window_and_startup_recovery_oom_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_record_watchdog_boot arms before startup recovery and enforces 4-in-60m crash limit."""
+    cfg = AppConfig(
+        fyers_client_id="XX99999",
+        fyers_app_id="APP123456-100",
+        fyers_secret_key="SUPER_SECRET_KEY_VALUE",
+        fyers_redirect_uri="http://127.0.0.1:8080/callback",
+        fyers_pin="4321",
+        fyers_totp_key="JBSWY3DPEHPK3PXP",
+        data_root=tmp_path / "data",
+        use_http2=False,
+    )
+    cfg.ensure_directories()
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+
+    # Prunes crashes >3600s old and counts recent crashes within 60m window
+    t_now = 1_767_000_000.0
+    db.set_meta("unclean_boot_in_flight", "1")
+    db.set_meta("unclean_boot_streak", "1")
+    db.set_meta(
+        "unclean_boot_timestamps_json",
+        json.dumps([t_now - 4000.0, t_now - 1200.0, t_now - 600.0, t_now - 120.0]),
+    )
+    streak, hits_60m = cli._record_watchdog_boot(db, now_epoch=t_now)
+    assert streak == 2
+    assert hits_60m == 4  # 1 stale (-4000s) pruned + 3 recent + 1 current = 4!
+    db.close()
+
+    # Verify command="run" writes unclean_boot_in_flight="1" BEFORE sweep_orphan_tmp_files() runs
+    in_flight_at_sweep: list[Optional[str]] = []
+
+    class _CrashInSweep(BaseException):
+        pass
+
+    def _spy_sweep(*_a: Any, **_kw: Any) -> int:
+        with StateDB(cfg.db_path) as check_db:
+            in_flight_at_sweep.append(check_db.get_meta("unclean_boot_in_flight"))
+        raise _CrashInSweep()
+
+    env_path = tmp_path / ".env"
+    _write_env_file(env_path, cfg.data_root)
+    monkeypatch.setattr(cli, "sweep_orphan_tmp_files", _spy_sweep)
+
+    args = cli.build_parser().parse_args(["--env-file", str(env_path), "run"])
+    with pytest.raises(_CrashInSweep):
+        await cli._run_pipeline_async(args, cfg, cli.SecretRedactingFilter())
+
+    assert in_flight_at_sweep == ["1"]
+    with StateDB(cfg.db_path) as check_db:
+        assert check_db.get_meta("unclean_boot_in_flight") == "1"

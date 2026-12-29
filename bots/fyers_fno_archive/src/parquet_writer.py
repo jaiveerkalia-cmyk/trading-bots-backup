@@ -262,10 +262,32 @@ def atomic_replace_with_retry(src: Path, dst: Path, retries: int = 5) -> None:
     raise last_exc
 
 
+def _drop_file_cache(path: Path) -> None:
+    """Hint POSIX kernels to evict clean page-cache pages for ``path``."""
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        return
+    try:
+        flags = getattr(os, "O_RDONLY", 0)
+        fd = os.open(str(path), flags)
+    except OSError:
+        return
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _fsync_file(path: Path) -> None:
     with open(path, "r+b") as fh:
         fh.flush()
         os.fsync(fh.fileno())
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            try:
+                os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
 
 
 def _fsync_parent_dir_posix(directory: Path) -> None:
@@ -888,7 +910,8 @@ def verify_staging_shards_complete(
         except Exception:
             bad_contract_ids.append(int(contract.contract_id))
         finally:
-            if (idx + 1) % 8 == 0:
+            _drop_file_cache(shard_path)
+            if (idx + 1) % 4 == 0:
                 _release_arrow_memory(trim_heap=True)
 
     _release_arrow_memory(trim_heap=True)
@@ -1057,6 +1080,7 @@ def verify_parquet_streaming(
     )
     file_size_bytes = int(parquet_path.stat().st_size)
     sha256_hex = _compute_file_sha256(parquet_path)
+    _drop_file_cache(parquet_path)
 
     return {
         "path": str(parquet_path),
@@ -1197,7 +1221,8 @@ def finalize_expiry_parquet_streaming(
 
                     del batch_tbl
 
-                if (shard_idx + 1) % 8 == 0:
+                _drop_file_cache(shard_path)
+                if (shard_idx + 1) % 4 == 0:
                     gc.collect()
                     _release_arrow_memory(trim_heap=True)
 
@@ -1210,14 +1235,14 @@ def finalize_expiry_parquet_streaming(
                 gc.collect()
                 _release_arrow_memory(trim_heap=True)
 
+        _fsync_file(tmp_path)
         verify_info = verify_parquet_streaming(
             tmp_path,
             expected_rows=written_rows,
             expected_contracts=seen_symbols,
         )
-        _fsync_file(tmp_path)
         atomic_replace_with_retry(tmp_path, dst_path, retries=5)
-        pa.default_memory_pool().release_unused()
+        _release_arrow_memory(trim_heap=True)
 
         return (
             int(verify_info["total_rows"]),

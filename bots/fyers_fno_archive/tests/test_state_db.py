@@ -406,3 +406,40 @@ def test_backup_gzip_integrity_gate_rotation_and_wal_truncate(
         with pytest.raises(DatabaseIntegrityError):
             db.backup_gzip(backup_dir, keep_last=3)
         assert gz_path.read_bytes() == original_bytes
+
+
+def test_backup_gzip_evicts_page_cache_via_posix_fadvise_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    db_path = tmp_path / "pipeline.db"
+    backup_dir = tmp_path / "backups"
+    advised: list[tuple[int, int, int, int]] = []
+
+    def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+        advised.append((fd, offset, length, advice))
+
+    monkeypatch.setattr(os, "posix_fadvise", _spy_fadvise, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+
+    with StateDB(db_path) as db:
+        db.init_schema()
+        _seed_underlying_and_expiry(db)
+        monkeypatch.setattr("src.state_db._ist_date_compact", lambda: "20261229")
+        gz_path = db.backup_gzip(backup_dir, keep_last=3)
+        assert gz_path.is_file()
+        assert advised == [
+            (advised[0][0], 0, 0, 4),
+            (advised[1][0], 0, 0, 4),
+        ]
+
+        # OSError from posix_fadvise must never fail online backup.
+        monkeypatch.setattr(
+            os,
+            "posix_fadvise",
+            lambda *_a: (_ for _ in ()).throw(OSError("EINVAL")),
+            raising=False,
+        )
+        gz_path2 = db.backup_gzip(backup_dir, keep_last=3)
+        assert gz_path2.is_file()

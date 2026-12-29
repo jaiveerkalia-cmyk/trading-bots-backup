@@ -864,3 +864,79 @@ def test_contract_staging_accumulator_spills_merges_overlaps_and_streams_legacy_
     assert rows_out == 300
     assert pq_out.is_file()
 
+
+def test_posix_fadvise_cache_eviction_on_fsync_verify_and_finalize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_fsync_file, shard verification, and Parquet compaction drop page cache via posix_fadvise safely."""
+    from src.parquet_writer import _drop_file_cache, _fsync_file
+
+    # Native call on Windows/Linux must always succeed cleanly.
+    native_probe = tmp_path / "native_probe.bin"
+    native_probe.write_bytes(b"hello")
+    _fsync_file(native_probe)
+    _drop_file_cache(native_probe)
+
+    advised: list[tuple[int, int, int, int]] = []
+
+    def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+        advised.append((fd, offset, length, advice))
+
+    monkeypatch.setattr(os, "posix_fadvise", _spy_fadvise, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+
+    cfg = _make_config(tmp_path)
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    try:
+        underlying, expiry = _seed_underlying_and_expiry(db, expiry_date="2026-12-24")
+        assert expiry.expiry_id is not None
+        contracts_in = [
+            _make_contract(expiry.expiry_id, "NSE:NIFTY26DECFUT", InstrumentType.FUT, OptionRight.XX, 0.0),
+            _make_contract(expiry.expiry_id, "NSE:NIFTY26DEC24000CE", InstrumentType.OPT, OptionRight.CE, 24000.0),
+        ]
+        db.mark_expiry_contracts_fetched(expiry.expiry_id, contracts_in)
+        seeded = db.get_contracts_for_expiry(expiry.expiry_id, [ContractStatus.PENDING])
+        sdir = expiry_staging_dir(cfg.staging_dir, expiry.expiry_id)
+        base_ts = int(datetime(2026, 12, 24, 9, 15, tzinfo=_IST).timestamp())
+        for rec in seeded:
+            assert rec.contract_id is not None
+            bars = [
+                (
+                    base_ts + i * 60,
+                    100.0,
+                    101.0,
+                    99.0,
+                    100.5,
+                    250,
+                    1000,
+                    0.18 if rec.instrument_type == InstrumentType.OPT else None,
+                    0.5 if rec.instrument_type == InstrumentType.OPT else None,
+                    0.01 if rec.instrument_type == InstrumentType.OPT else None,
+                    -3.0 if rec.instrument_type == InstrumentType.OPT else None,
+                    5.0 if rec.instrument_type == InstrumentType.OPT else None,
+                )
+                for i in range(5)
+            ]
+            _, cnt, mn, mx = write_contract_staging_shard(sdir, rec, bars)
+            db.update_contract_status(
+                rec.contract_id, ContractStatus.DONE, row_count=cnt, min_ts=mn, max_ts=mx, chunks_fetched=1
+            )
+
+        advised.clear()
+        assert finalize_expiry(db, cfg, underlying, expiry) is True
+        # Expected hits: 2 shards in verify_staging + 2 shards in merge + tmp_path _fsync_file + verify_parquet_streaming = 6+
+        assert len(advised) >= 6
+        assert all(off == 0 and length == 0 and adv == 4 for _, off, length, adv in advised)
+
+        # Kernel EINVAL/OSError from posix_fadvise must never fail compaction helpers.
+        def _failing_fadvise(*_a: Any) -> None:
+            raise OSError("EINVAL simulated")
+
+        monkeypatch.setattr(os, "posix_fadvise", _failing_fadvise, raising=False)
+        _fsync_file(native_probe)
+        _drop_file_cache(native_probe)
+    finally:
+        db.close()
+

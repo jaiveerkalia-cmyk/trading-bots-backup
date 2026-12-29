@@ -44,6 +44,15 @@ _TERMINAL_FINALIZABLE_CONTRACT_STATUSES = frozenset(
     }
 )
 
+
+def _advise_dontneed_fd(fd: int) -> None:
+    """Hint POSIX kernels to drop clean page-cache pages for ``fd``."""
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS underlyings (
@@ -331,6 +340,8 @@ class StateDB:
                         shutil.copyfileobj(src_fh, gz_fh, length=65536)
                     raw_gz_fh.flush()
                     os.fsync(raw_gz_fh.fileno())
+                    _advise_dontneed_fd(raw_gz_fh.fileno())
+                    _advise_dontneed_fd(src_fh.fileno())
 
                 tmp_sqlite_path.unlink(missing_ok=True)
                 _atomic_replace_with_retry(tmp_gz_path, target_gz_path)

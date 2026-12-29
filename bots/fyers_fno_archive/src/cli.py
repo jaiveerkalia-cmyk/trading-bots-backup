@@ -59,6 +59,10 @@ logger = logging.getLogger(__name__)
 
 _THIRD_PARTY_WARNING_LOGGERS: tuple[str, ...] = ("httpx", "httpcore", "hpack")
 _DEFAULT_CONTINUOUS_POLL_SEC = 300.0
+_WATCHDOG_MIN_SUSTAINED_UPTIME_SEC = 900.0
+_WATCHDOG_MIN_FINALIZED_EXPIRIES = 3
+_WATCHDOG_WINDOW_SEC = 3600.0
+_WATCHDOG_MAX_STREAK = 4
 _AUTH_HEADER_SECRET_RE = re.compile(r"([A-Za-z0-9]+-(?:100|200):)[^\s\"',}]+")
 _KV_SECRET_RE = re.compile(
     r'("?(?:access_token|secret_key|totp_key|fyers_pin|pin|request_key)"?\s*[:=]\s*"?)[^"\s,}\']+',
@@ -468,6 +472,42 @@ def _handle_guard_sleep_failure(
     return reason, pause_recheck_sec, None
 
 
+def _record_watchdog_boot(db: StateDB, *, now_epoch: float) -> tuple[int, int]:
+    """Persist crash-loop boot state BEFORE recovery and return ``(boot_streak, recent_1h_count)``."""
+    prev_in_flight = db.get_meta("unclean_boot_in_flight") == "1"
+    try:
+        prev_streak = int(db.get_meta("unclean_boot_streak") or "0")
+    except ValueError:
+        prev_streak = 0
+
+    recent_timestamps: list[float] = []
+    raw_ts = db.get_meta("unclean_boot_timestamps_json")
+    if raw_ts:
+        try:
+            parsed = json.loads(raw_ts)
+            if isinstance(parsed, list):
+                cutoff = float(now_epoch) - _WATCHDOG_WINDOW_SEC
+                upper = float(now_epoch) + 60.0
+                recent_timestamps = [
+                    float(ts)
+                    for ts in parsed
+                    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and cutoff <= float(ts) <= upper
+                ]
+        except (ValueError, TypeError):
+            recent_timestamps = []
+
+    if prev_in_flight:
+        boot_streak = prev_streak + 1
+        recent_timestamps.append(float(now_epoch))
+    else:
+        boot_streak = prev_streak
+
+    db.set_meta("unclean_boot_in_flight", "1")
+    db.set_meta("unclean_boot_streak", str(boot_streak))
+    db.set_meta("unclean_boot_timestamps_json", json.dumps(recent_timestamps))
+    return boot_streak, len(recent_timestamps)
+
+
 async def run_continuous_loop(
     client: FyersDataClient,
     db: StateDB,
@@ -485,6 +525,7 @@ async def run_continuous_loop(
     redactor: Optional[SecretRedactingFilter] = None,
     run_startup_recovery: bool = True,
     enable_crash_watchdog: bool = False,
+    _precomputed_watchdog_state: Optional[tuple[int, int]] = None,
 ) -> dict[str, int]:
     """Run strict tier-by-tier discover -> download orchestrator loop with anti-lockout guards."""
     if max_expiries is not None and max_expiries < 0:
@@ -535,42 +576,72 @@ async def run_continuous_loop(
     idle_log_interval = int(config.idle_log_interval_sec)
 
     boot_streak = 0
+    recent_unclean_restarts = 0
     max_worker_override: Optional[int] = None
     contracts_committed_since_boot = 0
+    expiries_completed_since_boot = 0
+    boot_mono = limiter._monotonic()
+    callback_expiries_this_tier = 0
     if enable_crash_watchdog:
-        prev_in_flight = db.get_meta("unclean_boot_in_flight") == "1"
-        try:
-            prev_streak = int(db.get_meta("unclean_boot_streak") or "0")
-        except ValueError:
-            prev_streak = 0
-        boot_streak = (prev_streak + 1) if prev_in_flight else prev_streak
-        db.set_meta("unclean_boot_in_flight", "1")
-        db.set_meta("unclean_boot_streak", str(boot_streak))
+        if _precomputed_watchdog_state is not None:
+            boot_streak, recent_unclean_restarts = _precomputed_watchdog_state
+        else:
+            boot_streak, recent_unclean_restarts = _record_watchdog_boot(
+                db,
+                now_epoch=limiter.now_ist().timestamp(),
+            )
         if boot_streak >= 2:
             divisor = 2 ** max(1, boot_streak - 1)
             max_worker_override = max(1, int(config.max_concurrency) // divisor)
-            if boot_streak < 4:
+            if boot_streak < _WATCHDOG_MAX_STREAK and recent_unclean_restarts < _WATCHDOG_MAX_STREAK:
                 logger.warning(
-                    "[WATCHDOG] Detected %d consecutive unclean restarts; throttling concurrency cap to %d.",
+                    "[WATCHDOG] Detected %d consecutive unclean restarts (%d in last 60m); throttling concurrency cap to %d.",
                     boot_streak,
+                    recent_unclean_restarts,
                     max_worker_override,
                 )
 
     def _reset_watchdog_streak() -> None:
-        nonlocal boot_streak, max_worker_override
+        nonlocal boot_streak, recent_unclean_restarts, max_worker_override, expiries_completed_since_boot, boot_mono
         if not enable_crash_watchdog:
             return
-        if boot_streak > 0 or max_worker_override is not None:
-            logger.info("[WATCHDOG] Sustained progress observed; clearing unclean_boot_streak=%d.", boot_streak)
+        if boot_streak > 0 or recent_unclean_restarts > 0 or max_worker_override is not None:
+            logger.info(
+                "[WATCHDOG] Sustained progress observed (expiries=%d uptime=%.0fs); clearing unclean_boot_streak=%d.",
+                expiries_completed_since_boot,
+                max(0.0, limiter._monotonic() - boot_mono),
+                boot_streak,
+            )
         boot_streak = 0
+        recent_unclean_restarts = 0
         max_worker_override = None
+        expiries_completed_since_boot = 0
+        boot_mono = limiter._monotonic()
         db.set_meta("unclean_boot_streak", "0")
+        db.set_meta("unclean_boot_timestamps_json", "[]")
+
+    def _maybe_reset_watchdog_streak() -> None:
+        if not enable_crash_watchdog:
+            return
+        if boot_streak <= 0 and recent_unclean_restarts <= 0 and max_worker_override is None:
+            return
+        uptime_sec = max(0.0, limiter._monotonic() - boot_mono)
+        if (
+            expiries_completed_since_boot >= _WATCHDOG_MIN_FINALIZED_EXPIRIES
+            and uptime_sec >= _WATCHDOG_MIN_SUSTAINED_UPTIME_SEC
+        ):
+            _reset_watchdog_streak()
 
     def _on_contract_committed() -> None:
         nonlocal contracts_committed_since_boot
         contracts_committed_since_boot += 1
-        if enable_crash_watchdog and contracts_committed_since_boot >= 25 and boot_streak > 0:
-            _reset_watchdog_streak()
+
+    def _on_expiry_completed(outcome: ExpiryStatus) -> None:
+        nonlocal expiries_completed_since_boot, callback_expiries_this_tier
+        callback_expiries_this_tier += 1
+        if outcome in (ExpiryStatus.FINALIZED, ExpiryStatus.EMPTY):
+            expiries_completed_since_boot += 1
+            _maybe_reset_watchdog_streak()
 
     async def _sleep_blackout_window() -> None:
         nonlocal last_backup_ist_date
@@ -688,10 +759,12 @@ async def run_continuous_loop(
             )
 
     try:
-        if enable_crash_watchdog and boot_streak >= 4:
+        if enable_crash_watchdog and (
+            boot_streak >= _WATCHDOG_MAX_STREAK or recent_unclean_restarts >= _WATCHDOG_MAX_STREAK
+        ):
             crash_reason = (
-                f"CRASH-LOOP GUARD: {boot_streak} consecutive unclean exits without progress; "
-                "halting to protect API quota & host (remove data/state/PAUSE to resume)"
+                f"CRASH-LOOP GUARD: {boot_streak} consecutive unclean exits ({recent_unclean_restarts} in 60m) "
+                "without sustained progress; halting to protect API quota & host (remove data/state/PAUSE to resume)"
             )
             logger.critical("CRASH-LOOP GUARD: %s", crash_reason)
             if limiter.pause_file_reason() is None:
@@ -704,7 +777,8 @@ async def run_continuous_loop(
                 config=config,
                 auth=client._auth,
             )
-            _reset_watchdog_streak()
+            if not effective_stop.is_set() and limiter.pause_file_reason() is None:
+                _reset_watchdog_streak()
 
         while not effective_stop.is_set():
             if max_expiries is not None and expiries_completed >= max_expiries:
@@ -763,6 +837,7 @@ async def run_continuous_loop(
                     if remaining_max == 0:
                         break
 
+                    callback_expiries_this_tier = 0
                     dl_stats = await run_download_loop(
                         client,
                         db,
@@ -775,15 +850,21 @@ async def run_continuous_loop(
                         sleep_fn=sleep_fn,
                         max_worker_override=max_worker_override,
                         on_contract_committed=_on_contract_committed,
+                        on_expiry_completed=_on_expiry_completed,
                     )
                     done_this_tier = (
                         int(dl_stats.get("expiries_finalized", 0))
                         + int(dl_stats.get("expiries_empty", 0))
                         + int(dl_stats.get("expiries_failed", 0))
                     )
+                    clean_this_tier = (
+                        int(dl_stats.get("expiries_finalized", 0))
+                        + int(dl_stats.get("expiries_empty", 0))
+                    )
                     expiries_completed += done_this_tier
-                    if enable_crash_watchdog and done_this_tier > 0 and boot_streak > 0:
-                        _reset_watchdog_streak()
+                    if enable_crash_watchdog and callback_expiries_this_tier == 0 and clean_this_tier > 0:
+                        expiries_completed_since_boot += clean_this_tier
+                        _maybe_reset_watchdog_streak()
                     for key in (
                         "expiries_finalized",
                         "expiries_empty",
@@ -932,6 +1013,7 @@ async def run_continuous_loop(
             try:
                 db.set_meta("unclean_boot_in_flight", "0")
                 db.set_meta("unclean_boot_streak", "0")
+                db.set_meta("unclean_boot_timestamps_json", "[]")
             except Exception as exc:
                 logger.debug("Skipping unclean_boot watchdog cleanup on closed DB: %s", exc)
 
@@ -1374,13 +1456,28 @@ async def _run_pipeline_async(
             return 0
 
         if command == "run":
-            configure_arrow_runtime()
-            sweep_orphan_tmp_files(config.parquet_dir, config.staging_dir)
-            db.reset_stale_in_progress()
-            cleanup_stale_staging_dirs(db, config.staging_dir)
             effective_inc = bool(getattr(args, "incremental", False) or config.run_incremental_boot)
             effective_once = bool(getattr(args, "once", False))
             effective_max_exp = getattr(args, "max_expiries", None)
+            enable_watchdog = (not effective_once and effective_max_exp is None)
+            pre_watchdog_state: Optional[tuple[int, int]] = None
+            if enable_watchdog:
+                pre_watchdog_state = _record_watchdog_boot(db, now_epoch=limiter.now_ist().timestamp())
+            configure_arrow_runtime()
+            if not (
+                pre_watchdog_state is not None
+                and (
+                    pre_watchdog_state[0] >= _WATCHDOG_MAX_STREAK
+                    or pre_watchdog_state[1] >= _WATCHDOG_MAX_STREAK
+                )
+            ):
+                sweep_orphan_tmp_files(config.parquet_dir, config.staging_dir)
+                db.reset_stale_in_progress()
+                cleanup_stale_staging_dirs(db, config.staging_dir)
+            if stop_event.is_set():
+                if enable_watchdog:
+                    db.set_meta("unclean_boot_in_flight", "0")
+                return 0
             active_task = asyncio.create_task(
                 run_continuous_loop(
                     client,
@@ -1395,7 +1492,8 @@ async def _run_pipeline_async(
                     stop_event=stop_event,
                     redactor=redactor,
                     run_startup_recovery=False,
-                    enable_crash_watchdog=(not effective_once and effective_max_exp is None),
+                    enable_crash_watchdog=enable_watchdog,
+                    _precomputed_watchdog_state=pre_watchdog_state,
                 )
             )
             stats = await active_task

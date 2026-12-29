@@ -2371,3 +2371,88 @@ async def test_include_greeks_stocks_false_omits_stock_greeks_keeps_index_and_me
         assert tbl["open_interest"].to_pylist() == [3500, 1000, 3500]
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_proactive_total_cgroup_trim_and_prefinalize_release_without_stalls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """High clean page cache (working+cache >= 85% limit) trims heap proactively without stalling workers."""
+    cfg = _make_config(
+        tmp_path,
+        max_concurrency=2,
+        nse_bse_chunk_days=90,
+        rate_limit_per_day=100_000,
+        market_pause_enabled=False,
+    )
+    cfg.ensure_directories()
+    db = StateDB(cfg.db_path)
+    db.init_schema()
+    clock = _FakeClock(datetime(2026, 12, 29, 20, 0, 0, tzinfo=_IST))
+    auth = AuthManager(cfg, cfg.token_cache_path, now_fn=clock.wall_time, sleep_fn=clock.sleep)
+    auth.set_manual_token("TOK_MEM")
+    limiter = ThreeTierRateLimiter(
+        cfg, db, monotonic_fn=clock.monotonic, now_fn=clock.wall_time, sleep_fn=clock.sleep
+    )
+    client = FyersDataClient(cfg, auth, limiter, sleep_fn=clock.sleep, jitter_fn=lambda a, b: 0.0, max_retries=1)
+
+    trim_events: list[str] = []
+    finalize_trim_snapshot: list[int] = []
+    orig_finalize = downloader_mod.finalize_expiry
+
+    def _spy_trim() -> bool:
+        trim_events.append("trim")
+        return True
+
+    def _spy_finalize(*args: Any, **kwargs: Any) -> bool:
+        finalize_trim_snapshot.append(len(trim_events))
+        return orig_finalize(*args, **kwargs)
+
+    # working=120 (< 0.60*450=270), cache=275 => working+cache=395 (>= 0.85*450=382.5)
+    monkeypatch.setattr(downloader_mod, "get_container_memory_breakdown_mb", lambda: (120.0, 450.0, 275.0))
+    monkeypatch.setattr(downloader_mod, "trim_glibc_heap", _spy_trim)
+    monkeypatch.setattr(downloader_mod, "finalize_expiry", _spy_finalize)
+
+    try:
+        u_idx = UnderlyingRecord(Exchange.NSE, AssetClass.INDEX, "NIFTY", "NSE:NIFTY50-INDEX", 1, "SEED")
+        _, _exp = _seed_expiry_with_contracts(
+            db,
+            underlying=u_idx,
+            expiry_date="2026-10-27",
+            contracts=[
+                ("NSE:NIFTY26OCT25000CE", InstrumentType.OPT, OptionRight.CE, 25000.0, True),
+                ("NSE:NIFTY26OCT25100CE", InstrumentType.OPT, OptionRight.CE, 25100.0, True),
+            ],
+        )
+        ts_bar = _ist_epoch(2026, 10, 27, 14, 0)
+        with respx.mock(assert_all_called=False) as mock:
+            def _handler(request: httpx.Request) -> httpx.Response:
+                qs = {k: v[0] for k, v in parse_qs(urlparse(str(request.url)).query).items()}
+                r_to = date.fromisoformat(qs["range_to"])
+                if qs.get("resolution", "1") == "1" and r_to == date(2026, 10, 27):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "s": "ok",
+                            "columns": ["timestamp", "open", "high", "low", "close", "volume", "open_interest"],
+                            "candles": [[ts_bar, 100.0, 101.0, 99.0, 100.5, 50, 1000]],
+                        },
+                    )
+                return httpx.Response(200, json={"s": "no_data", "candles": []})
+
+            mock.get(URL_EXPIRED_CANDLES).mock(side_effect=_handler)
+            with caplog.at_level(logging.WARNING):
+                async with client:
+                    stats = await run_download_loop(
+                        client, db, cfg, tiers=[1], ignore_market_hours=True, sleep_fn=clock.sleep
+                    )
+
+        assert stats["expiries_finalized"] == 1
+        assert not any("[MEM_PRESSURE]" in r.message for r in caplog.records)
+        assert len(finalize_trim_snapshot) == 1
+        # At least one proactive/pre-finalize trim ran before finalize_expiry() started
+        assert finalize_trim_snapshot[0] >= 1
+    finally:
+        db.close()

@@ -1137,21 +1137,30 @@ async def process_expiry(
                 eff_concurrency = min(eff_concurrency, max(1, int(max_worker_override)))
             eff_concurrency = max(1, int(eff_concurrency))
 
-            work_iter = iter(pending_contracts)
+            work_iter: Optional[Any] = iter(pending_contracts)
             active_workers = 0
             last_mem_log_mono: Optional[float] = None
+            last_proactive_trim_mono: Optional[float] = None
             blackout_stopped = False
             adaptive_state = _AdaptiveChunkState(initial_cap_days=initial_split_cap_days)
 
             async def _wait_for_memory_headroom() -> None:
-                nonlocal last_mem_log_mono
+                nonlocal last_mem_log_mono, last_proactive_trim_mono
                 waited = 0.0
                 while not stop_event.is_set() and active_workers >= 1:
-                    working_mib, limit_mib, _ = get_container_memory_breakdown_mb()
+                    working_mib, limit_mib, cache_mib = get_container_memory_breakdown_mb()
                     if limit_mib is None or limit_mib <= 0.0:
                         return
                     soft_cap = _MEM_SOFT_FRACTION * limit_mib
+                    total_cgroup_mib = working_mib + max(0.0, float(cache_mib or 0.0))
                     if working_mib < soft_cap:
+                        if total_cgroup_mib >= (0.85 * limit_mib):
+                            now_mono = limiter._monotonic()
+                            if last_proactive_trim_mono is None or (now_mono - last_proactive_trim_mono) >= 10.0:
+                                last_proactive_trim_mono = now_mono
+                                gc.collect()
+                                pa.default_memory_pool().release_unused()
+                                trim_glibc_heap()
                         return
                     gc.collect()
                     pa.default_memory_pool().release_unused()
@@ -1325,6 +1334,9 @@ async def process_expiry(
                 await asyncio.gather(*worker_tasks, return_exceptions=True)
                 db.update_expiry_status(expiry_id, ExpiryStatus.PENDING)
                 raise
+            finally:
+                worker_tasks.clear()
+                work_iter = None
 
             if blackout_stopped:
                 logger.info(
@@ -1355,6 +1367,12 @@ async def process_expiry(
             return ExpiryStatus.FAILED
 
         progress_state["phase"] = "finalizing"
+        pending_contracts.clear()
+        remaining.clear()
+        failed.clear()
+        gc.collect()
+        pa.default_memory_pool().release_unused()
+        trim_glibc_heap()
         loop = asyncio.get_running_loop()
         executor = get_finalization_executor()
         finalized = await loop.run_in_executor(
@@ -1545,6 +1563,7 @@ async def run_download_loop(
     sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
     max_worker_override: Optional[int] = None,
     on_contract_committed: Optional[Callable[[], None]] = None,
+    on_expiry_completed: Optional[Callable[[ExpiryStatus], None]] = None,
 ) -> dict[str, int]:
     """Execute prioritized pending expiry downloads with disk/PAUSE/blackout/quota protection."""
     if max_expiries is not None and max_expiries < 0:
@@ -1760,6 +1779,8 @@ async def run_download_loop(
                     elif outcome == ExpiryStatus.FAILED:
                         stats["expiries_failed"] += 1
 
+                    if on_expiry_completed is not None:
+                        on_expiry_completed(outcome)
                     expiries_completed += 1
 
                 except (UpstreamWindowYieldError, UpstreamShutdownError) as win_exc:
