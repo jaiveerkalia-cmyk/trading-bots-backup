@@ -270,6 +270,13 @@ def get_now_str():
 def get_now():
     return datetime.now(IST)
 
+def append_df_row(df, row_values):
+    """Appends a single row to a DataFrame without triggering Pandas4Warning/FutureWarning."""
+    new_row = pd.DataFrame([row_values], columns=df.columns)
+    if df.empty:
+        return new_row
+    return pd.concat([df, new_row], ignore_index=True)
+
 def normalize_candle_time(ts):
     """
     Converts API/build candle timestamps to a comparable minute-level key.
@@ -371,8 +378,8 @@ def place_order(kite, symbol, qty, side, live_mode, exchange='BFO', known_ltp=No
     order_side = kite.TRANSACTION_TYPE_BUY if side == 'BUY' else kite.TRANSACTION_TYPE_SELL
 
     # --- Helper 1: Fetch LTP via known_ltp or kite.ltp ---
-    def get_ltp():
-        if known_ltp is not None and known_ltp > 0:
+    def get_ltp(use_cache=True):
+        if use_cache and known_ltp is not None and known_ltp > 0:
             return known_ltp
         ltp_sleep = 0.5
         for attempt in range(10):
@@ -398,7 +405,7 @@ def place_order(kite, symbol, qty, side, live_mode, exchange='BFO', known_ltp=No
         return round(round(price / 0.05) * 0.05, 2)
 
     # 1. Fetch initial LTP
-    current_ltp = get_ltp()
+    current_ltp = get_ltp(use_cache=True)
     if current_ltp is None:
         print(f"    [order] order_placement_failed: could not fetch LTP for {symbol}", flush=True)
         return False, 0.0
@@ -441,8 +448,8 @@ def place_order(kite, symbol, qty, side, live_mode, exchange='BFO', known_ltp=No
     mod_count         = 0
     mod_sleep         = 1.0
 
-    # Fast probe (150ms): 95% of aggressive limit orders execute within 50-100ms
-    time.sleep(0.15)
+    # Fast probe (350ms): aggressive limit orders typically fill in <300ms while staying under Kite's 3 req/s rate limit
+    time.sleep(0.35)
     try:
         latest_state = kite.order_history(order_id)[-1]
         status       = latest_state['status']
@@ -454,7 +461,12 @@ def place_order(kite, symbol, qty, side, live_mode, exchange='BFO', known_ltp=No
             print(f"    [order] Order {status} for {symbol} | reason: {latest_state.get('status_message', 'Unknown')}", flush=True)
             return False, 0.0
     except Exception as e:
-        print(f"    [order] fast probe check error: {e}", flush=True)
+        err_msg = str(e)
+        if 'too many requests' in err_msg.lower() or '429' in err_msg:
+            print(f"    [order] fast probe rate-limited ({err_msg}) — continuing with standard poll...", flush=True)
+            time.sleep(0.5)
+        else:
+            print(f"    [order] fast probe check error: {err_msg}", flush=True)
 
     while mod_count < max_modifications:
         time.sleep(mod_sleep)
@@ -474,7 +486,7 @@ def place_order(kite, symbol, qty, side, live_mode, exchange='BFO', known_ltp=No
 
             elif pending_qty > 0:
                 print(f"    [order] Partial/no fill | pending: {pending_qty} | chasing price...", flush=True)
-                new_ltp = get_ltp()
+                new_ltp = get_ltp(use_cache=False)
                 if new_ltp:
                     new_limit = get_limit_price(new_ltp)
                     kite.modify_order(
@@ -489,7 +501,10 @@ def place_order(kite, symbol, qty, side, live_mode, exchange='BFO', known_ltp=No
                     print(f"    [order] LTP unavailable for modification — retrying status...", flush=True)
 
         except Exception as e:
-            print(f"    [order] modification error: {e}", flush=True)
+            err_msg = str(e)
+            print(f"    [order] modification error: {err_msg}", flush=True)
+            if 'too many requests' in err_msg.lower() or '429' in err_msg:
+                time.sleep(0.5)
 
         mod_count += 1
         if mod_count >= 3:
@@ -1472,7 +1487,7 @@ def run_trading_process():
         # -- Helpers: open/close positions -------------------------------------
         def try_open_call(label, current_spot):
             nonlocal call_position_open, entry_call_price, entry_call_strike
-            nonlocal stop_call_index_price, first_position_side, call_just_opened
+            nonlocal stop_call_index_price, first_position_side, call_just_opened, tradebook_df
 
             order_side = 'BUY' if OPTION_MODE == 'buy' else 'SELL'
             action_str = 'BUY CALL' if OPTION_MODE == 'buy' else 'SELL CALL'
@@ -1512,16 +1527,16 @@ def run_trading_process():
 
             trigger_ref = short_entry_price if OPTION_MODE == 'sell' else long_entry_price
             print(f"[{get_now_str()}] {action_str} {label} OPENED | Strike: {entry_call_strike} | Entry: {exec_price} | Index: {current_spot} | Trigger: {trigger_ref} | Stop: {stop_call_index_price}", flush=True)
-            tradebook_df.loc[len(tradebook_df)] = [
+            tradebook_df = append_df_row(tradebook_df, [
                 get_now_str(), str(current_expiry), entry_call_strike, 'CE',
-                exec_price, None, None, None,
+                float(exec_price), np.nan, np.nan, np.nan,
                 QUANTITY, pos_num + 1, f'open_{label}'
-            ]
+            ])
             return True
 
         def try_open_put(label, current_spot):
             nonlocal put_position_open, entry_put_price, entry_put_strike
-            nonlocal stop_put_index_price, first_position_side, put_just_opened
+            nonlocal stop_put_index_price, first_position_side, put_just_opened, tradebook_df
 
             order_side = 'BUY' if OPTION_MODE == 'buy' else 'SELL'
             action_str = 'BUY PUT' if OPTION_MODE == 'buy' else 'SELL PUT'
@@ -1561,16 +1576,16 @@ def run_trading_process():
 
             trigger_ref = long_entry_price if OPTION_MODE == 'sell' else short_entry_price
             print(f"[{get_now_str()}] {action_str} {label} OPENED | Strike: {entry_put_strike} | Entry: {exec_price} | Index: {current_spot} | Trigger: {trigger_ref} | Stop: {stop_put_index_price}", flush=True)
-            tradebook_df.loc[len(tradebook_df)] = [
+            tradebook_df = append_df_row(tradebook_df, [
                 get_now_str(), str(current_expiry), entry_put_strike, 'PE',
-                exec_price, None, None, None,
+                float(exec_price), np.nan, np.nan, np.nan,
                 QUANTITY, pos_num + 1, f'open_{label}'
-            ]
+            ])
             return True
 
         def close_call(reason, current_ltp, current_ltp_idx=0):
             nonlocal call_position_open, entry_call_price
-            nonlocal realized_profit, pos_num, day_over, final_realized_pnl
+            nonlocal realized_profit, pos_num, day_over, final_realized_pnl, tradebook_df
 
             sym        = get_option_sym(entry_call_strike, 'CE')
             exit_side  = 'SELL' if OPTION_MODE == 'buy' else 'BUY'
@@ -1589,12 +1604,12 @@ def run_trading_process():
             trigger_ref = short_entry_price if OPTION_MODE == 'sell' else long_entry_price
             print(f"[{get_now_str()}] {action_str} CLOSED | Reason: {reason} | PnL: {leg_pnl:.2f} | Total: {total_pnl:.2f} | Index: {current_ltp_idx} | Trigger: {trigger_ref} | Stop: {stop_call_index_price}", flush=True)
 
-            tradebook_df.loc[len(tradebook_df)] = [
+            tradebook_df = append_df_row(tradebook_df, [
                 get_now_str(), str(current_expiry), entry_call_strike, 'CE',
-                entry_call_price, exec_price,
-                round(leg_pnl, 2), round(total_pnl, 2),
+                float(entry_call_price), float(exec_price),
+                round(float(leg_pnl), 2), round(float(total_pnl), 2),
                 QUANTITY, pos_num + 1, reason
-            ]
+            ])
             daily_trades.append(round(leg_pnl, 2))
             final_realized_pnl  += leg_pnl
             call_position_open   = False
@@ -1605,7 +1620,7 @@ def run_trading_process():
 
         def close_put(reason, current_ltp, current_ltp_idx=0):
             nonlocal put_position_open, entry_put_price
-            nonlocal realized_profit, pos_num, day_over, final_realized_pnl
+            nonlocal realized_profit, pos_num, day_over, final_realized_pnl, tradebook_df
 
             sym        = get_option_sym(entry_put_strike, 'PE')
             exit_side  = 'SELL' if OPTION_MODE == 'buy' else 'BUY'
@@ -1624,12 +1639,12 @@ def run_trading_process():
             trigger_ref = long_entry_price if OPTION_MODE == 'sell' else short_entry_price
             print(f"[{get_now_str()}] {action_str} CLOSED | Reason: {reason} | PnL: {leg_pnl:.2f} | Total: {total_pnl:.2f} | Index: {current_ltp_idx} | Trigger: {trigger_ref} | Stop: {stop_put_index_price}", flush=True)
 
-            tradebook_df.loc[len(tradebook_df)] = [
+            tradebook_df = append_df_row(tradebook_df, [
                 get_now_str(), str(current_expiry), entry_put_strike, 'PE',
-                entry_put_price, exec_price,
-                round(leg_pnl, 2), round(total_pnl, 2),
+                float(entry_put_price), float(exec_price),
+                round(float(leg_pnl), 2), round(float(total_pnl), 2),
                 QUANTITY, pos_num + 1, reason
-            ]
+            ])
             daily_trades.append(round(leg_pnl, 2))
             final_realized_pnl += leg_pnl
             put_position_open   = False
@@ -2045,12 +2060,12 @@ def run_trading_process():
             daily_df = pd.read_csv(DAILY_PNL_CSV_PATH)
         except:
             daily_df = pd.DataFrame(columns=['Date', 'Final_PnL', 'Global_Stop', 'Trades'])
-        daily_df.loc[len(daily_df)] = [
-            datetime.now(IST).date(),
-            round(final_realized_pnl, 2),
-            round(global_stop, 2),
+        daily_df = append_df_row(daily_df, [
+            datetime.now(IST).strftime('%Y-%m-%d'),
+            round(float(final_realized_pnl), 2),
+            round(float(global_stop), 2),
             str(daily_trades)
-        ]
+        ])
         daily_df.to_csv(DAILY_PNL_CSV_PATH, index=False)
         print("Daily PnL saved.", flush=True)
 
