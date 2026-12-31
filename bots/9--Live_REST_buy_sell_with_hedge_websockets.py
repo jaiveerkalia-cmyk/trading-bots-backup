@@ -97,54 +97,57 @@ INDEX_DETAILS = {
 # NOTE:
 # - When `vix_stop_mode_on` is enabled, it overrides the normal per-day
 #   `max_loss_per_lot`.
-# - When `atr_mode_on` is enabled, it affects the entry-gap and max-loss calculations.
+# - When `atr_mode_on` is enabled, it computes `max_loss_per_lot` from 60m ATR.
+# - When `atr_entry_gap` != 0 (and `index_based_entry` is False), it computes
+#   the percentage entry gap from 60m ATR (`latest_atr / atr_entry_gap`),
+#   independent of stop mode (`atr_mode_on` / `vix_stop_mode_on`).
 # - Set `hedgeless_mode` to True to sell entry strikes without buying hedges.
 # ------------------------------------------------------------------------------
 DAY_CONFIGURATION = {
     # Monday (NIFTY)
     0: {'target_index': 'NIFTY', 'start': '09:16', 'exit': '15:25', 'entry_gap': 5, 'strike_gap': 2, 'lots': 4, 'live_mode': 0, 'percent_mode': 1, 'find_atm': True,
         'total_premium_skip': False, 'buy_strikes_flag': False, 'total_profit_change': False, 'atr_mode_on': False, 'atr_ema_window': 20,
-        'atr_stop_per_lot': 30, 'atr_entry_gap': 10, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
+        'atr_stop_per_lot': 30, 'atr_entry_gap': 0, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
         'max_loss_per_lot': 2500, 'stop_percent': 50, 'vix_stop_mode_on': False, 'hedgeless_mode': False,
         'index_based_entry': False, 'atr_entry_multiplier': 2},
     
     # Tuesday (NIFTY)
     1: {'target_index': 'NIFTY', 'start': '09:20', 'exit': '15:19', 'entry_gap': 5, 'strike_gap': 2, 'lots': 3, 'live_mode': 0, 'percent_mode': 1, 'find_atm': True,
         'total_premium_skip': False, 'buy_strikes_flag': True, 'total_profit_change': True, 'atr_mode_on': False, 'atr_ema_window': 20,
-        'atr_stop_per_lot': 30, 'atr_entry_gap': 10, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
+        'atr_stop_per_lot': 30, 'atr_entry_gap': 0, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
         'max_loss_per_lot': MAX_LOSS_PER_LOT, 'stop_percent': 30, 'vix_stop_mode_on': True, 'hedgeless_mode': True,
         'index_based_entry': True, 'atr_entry_multiplier': 1},
 
     # Wednesday (NIFTY)
     2: {'target_index': 'NIFTY', 'start': '10:45', 'exit': '14:45', 'entry_gap': 8, 'strike_gap': 0, 'lots': 8, 'live_mode': 0, 'percent_mode': 0, 'find_atm': True,
         'total_premium_skip': False, 'buy_strikes_flag': False, 'total_profit_change': False, 'atr_mode_on': False, 'atr_ema_window': 20,
-        'atr_stop_per_lot': 30, 'atr_entry_gap': 10, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
+        'atr_stop_per_lot': 30, 'atr_entry_gap': 0, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
         'max_loss_per_lot': MAX_LOSS_PER_LOT, 'stop_percent': 50, 'vix_stop_mode_on': False, 'hedgeless_mode': False,
         'index_based_entry': True, 'atr_entry_multiplier': 2},
 
     # Thursday (SENSEX)
     3: {'target_index': 'SENSEX', 'start': '09:16', 'exit': '15:19', 'entry_gap': 10, 'strike_gap': 2, 'lots': 3, 'live_mode': 0, 'percent_mode': 1, 'find_atm': True,
-        'total_premium_skip': False, 'buy_strikes_flag': False, 'total_profit_change': False, 'atr_mode_on': True, 'atr_ema_window': 20,
-        'atr_stop_per_lot': 10, 'atr_entry_gap': 20, 'skip_till_hour': 10, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
-        'max_loss_per_lot': MAX_LOSS_PER_LOT, 'stop_percent': 30, 'vix_stop_mode_on': False, 'hedgeless_mode': True,
+        'total_premium_skip': False, 'buy_strikes_flag': False, 'total_profit_change': False, 'atr_mode_on': False, 'atr_ema_window': 20,
+        'atr_stop_per_lot': 0, 'atr_entry_gap': 0, 'skip_till_hour': 10, 'skip_checking_till_hour_loss_bypass': 1.5, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
+        'max_loss_per_lot': MAX_LOSS_PER_LOT, 'stop_percent': 30, 'vix_stop_mode_on': True, 'hedgeless_mode': True,
         'index_based_entry': True, 'atr_entry_multiplier': 1},
 
     # Friday (NIFTY)
    4: {'target_index': 'NIFTY', 'start': '09:16', 'exit': '15:25', 'entry_gap': 5, 'strike_gap': 0, 'lots': 4, 'live_mode': 0, 'percent_mode': 1, 'find_atm': True,
             'total_premium_skip': False, 'buy_strikes_flag': False, 'total_profit_change': False, 'atr_mode_on': False, 'atr_ema_window': 20,
-            'atr_stop_per_lot': 30, 'atr_entry_gap': 10, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
+            'atr_stop_per_lot': 30, 'atr_entry_gap': 0, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
             'max_loss_per_lot': 2500, 'stop_percent': 50, 'vix_stop_mode_on': False, 'hedgeless_mode': False,
             'index_based_entry': False, 'atr_entry_multiplier': 2},
 
     # Saturday/Sunday (Defaults)
     5: {'target_index': 'NIFTY', 'start': '09:20', 'exit': '15:19', 'entry_gap': 10, 'strike_gap': 0, 'lots': 7, 'live_mode': 0, 'percent_mode': 1, 'find_atm': True,
         'total_premium_skip': False, 'buy_strikes_flag': False, 'total_profit_change': False, 'atr_mode_on': False, 'atr_ema_window': 20,
-        'atr_stop_per_lot': 30, 'atr_entry_gap': 10, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
+        'atr_stop_per_lot': 30, 'atr_entry_gap': 0, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
         'max_loss_per_lot': MAX_LOSS_PER_LOT, 'stop_percent': 50, 'vix_stop_mode_on': False,
         'index_based_entry': False, 'atr_entry_multiplier': 1},
     6: {'target_index': 'NIFTY', 'start': '09:20', 'exit': '15:19', 'entry_gap': 10, 'strike_gap': 0, 'lots': 7, 'live_mode': 0, 'percent_mode': 1, 'find_atm': True,
         'total_premium_skip': False, 'buy_strikes_flag': False, 'total_profit_change': False, 'atr_mode_on': False, 'atr_ema_window': 20,
-        'atr_stop_per_lot': 30, 'atr_entry_gap': 10, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
+        'atr_stop_per_lot': 30, 'atr_entry_gap': 0, 'skip_till_hour': 8, 'target_profit_per_lot': TARGET_PROFIT_PER_LOT,
         'max_loss_per_lot': MAX_LOSS_PER_LOT, 'stop_percent': 50, 'vix_stop_mode_on': False,
         'index_based_entry': False, 'atr_entry_multiplier': 1}
 }
@@ -219,6 +222,7 @@ def print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG"):
     loss_lot = merged.get('max_loss_per_lot', MAX_LOSS_PER_LOT)
     stop_pct = merged.get('stop_percent', 50)
     atr_mult = merged.get('atr_entry_multiplier', 1)
+    atr_entry_gap_val = merged.get('atr_entry_gap', 0)
 
     mode_label = 'LIVE TRADING (REAL MONEY)' if live_mode else 'PAPER TRADING (SIMULATION)'
 
@@ -227,7 +231,8 @@ def print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG"):
         ("find_atm", find_atm, ""),
         ("buy_strikes_flag", buy_flag, ""),
         ("total_profit_change", pft_chg, f"post_leg_target: {POST_LEG_CLOSE_PROFIT_TARGET}"),
-        ("atr_mode_on", atr_mode, f"atr_ema_window: {merged.get('atr_ema_window', 20)} | atr_stop_per_lot: {merged.get('atr_stop_per_lot', 30)} | atr_entry_gap: {merged.get('atr_entry_gap', 10)}"),
+        ("atr_mode_on", atr_mode, f"atr_ema_window: {merged.get('atr_ema_window', 20)} | atr_stop_per_lot: {merged.get('atr_stop_per_lot', 30)}"),
+        ("atr_entry_gap", (not idx_entry) and (atr_entry_gap_val != 0), f"divisor: {atr_entry_gap_val} | atr_ema_window: {merged.get('atr_ema_window', 20)}"),
         ("vix_stop_mode_on", vix_stop, ""),
         ("hedgeless_mode", hedgeless, ""),
         ("index_based_entry", idx_entry, f"atr_entry_multiplier: {atr_mult} | atr_period: {INDEX_ENTRY_ATR_PERIOD}"),
@@ -1135,6 +1140,9 @@ def run_trading_process():
         HEDGELESS_MODE = config.get('hedgeless_mode', False)
         INDEX_BASED_ENTRY = config.get('index_based_entry', False)
         ATR_ENTRY_MULTIPLIER = config.get('atr_entry_multiplier', 1)
+        ATR_ENTRY_GAP = config.get('atr_entry_gap', 0)
+        atr_entry_gap_enabled = (not INDEX_BASED_ENTRY) and (ATR_ENTRY_GAP != 0)
+        atr_entry_gap_applied = False
         QUANTITY = LOTS * STANDARD_LOT_SIZE
         
         effective_entry_gap = config['entry_gap']
@@ -1148,14 +1156,15 @@ def run_trading_process():
         print(f"[{get_now_str()}] Configuration Loaded for {SYMBOL_NAME} ({OPT_EXCHANGE}):", flush=True)
         print(f"Mode:              {'LIVE TRADING (REAL MONEY)' if LIVE_MODE else 'PAPER TRADING (SIMULATION)'}", flush=True)
         print(f"Quantity:          {QUANTITY} ({LOTS} Lots x {STANDARD_LOT_SIZE})", flush=True)
-        print(f"Gap Mode:          {'ATR ABSOLUTE' if ATR_MODE_ON else ('PERCENTAGE' if PERCENT_MODE else 'ABSOLUTE POINTS')}", flush=True)
-        print(f"Entry Gap:         {'ATR-DERIVED' if ATR_MODE_ON else config['entry_gap']}", flush=True)
+        print(f"Gap Mode:          {'ATR ENTRY GAP (%)' if atr_entry_gap_enabled else ('PERCENTAGE' if PERCENT_MODE else 'ABSOLUTE POINTS')}", flush=True)
+        print(f"Entry Gap:         {f'ATR-DERIVED (/{ATR_ENTRY_GAP})' if atr_entry_gap_enabled else config['entry_gap']}", flush=True)
         print(f"Strike Gap:        {config['strike_gap']}", flush=True)
         print(f"Risk Checks:       Start after {config.get('skip_till_hour', 8)}:59", flush=True)
         print(f"Skip-Hour Bypass:  {skip_checking_till_hour_loss_bypass}x Global Max Loss ({'DISABLED' if skip_checking_till_hour_loss_bypass == 0 else 'ENABLED'})", flush=True)
         print(f"Stop %:            {stop_percent}", flush=True)
         print(f"ATM Finder:        {'ENABLED' if config.get('find_atm', True) else 'DISABLED'}", flush=True)
-        print(f"ATR Mode:          {'ENABLED' if ATR_MODE_ON else 'DISABLED'} | EMA Window: {config.get('atr_ema_window', 20)} | Stop Mult: {config.get('atr_stop_per_lot', 30)} | Gap %: {config.get('atr_entry_gap', 10)}", flush=True)
+        print(f"ATR Mode (Stop):   {'ENABLED' if ATR_MODE_ON else 'DISABLED'} | EMA Window: {config.get('atr_ema_window', 20)} | Stop Mult: {config.get('atr_stop_per_lot', 30)}", flush=True)
+        print(f"ATR Entry Gap:     {'ENABLED' if atr_entry_gap_enabled else 'DISABLED'} | Divisor: {ATR_ENTRY_GAP} | EMA Window: {config.get('atr_ema_window', 20)}", flush=True)
         print(f"VIX Stop:          {'ENABLED' if VIX_STOP_MODE_ON else 'DISABLED'}", flush=True)
         print(f"Index Based Entry: {'ENABLED' if INDEX_BASED_ENTRY else 'DISABLED'} | ATR Entry Multiplier: {ATR_ENTRY_MULTIPLIER} | ATR Period: {INDEX_ENTRY_ATR_PERIOD}", flush=True)
         print(f"Flags:             Skip: {config['total_premium_skip']} | Buy: {config['buy_strikes_flag']} | PftChg: {config['total_profit_change']} | Hedgeless: {HEDGELESS_MODE}", flush=True)
@@ -1244,7 +1253,7 @@ def run_trading_process():
         spot_sym_full = f"{SPOT_EXCHANGE}:{SYMBOL_NAME}"
         index_entry_atr = None  # Will be set below if INDEX_BASED_ENTRY is on
 
-        if ATR_MODE_ON or VIX_STOP_MODE_ON or INDEX_BASED_ENTRY:
+        if ATR_MODE_ON or VIX_STOP_MODE_ON or INDEX_BASED_ENTRY or ATR_ENTRY_GAP != 0:
             calc_time = "09:00"
             print(f"[{get_now_str()}] Pre-start setup active. Waiting for calculation time: {calc_time}", flush=True)
             while datetime.now().strftime("%H:%M") < calc_time:
@@ -1252,7 +1261,18 @@ def run_trading_process():
 
             reference_dt = datetime.now(IST)
 
-            if ATR_MODE_ON:
+            # Run index-entry check first so if it falls back to False, atr_entry_gap can activate below
+            if INDEX_BASED_ENTRY:
+                print(f"[{get_now_str()}] Index Based Entry: Fetching 1m ATR({INDEX_ENTRY_ATR_PERIOD}) for {spot_sym_full}...", flush=True)
+                index_entry_atr = get_index_entry_atr(kite, spot_sym_full, reference_dt)
+                if index_entry_atr is not None:
+                    print(f"[{get_now_str()}] Index Based Entry ATR fetched successfully: {index_entry_atr:.4f} | Multiplier: {ATR_ENTRY_MULTIPLIER} | Effective ATR Band: {index_entry_atr * ATR_ENTRY_MULTIPLIER:.4f}", flush=True)
+                else:
+                    print(f"[{get_now_str()}] WARNING: Index Based Entry ATR fetch FAILED. index_based_entry will be DISABLED for today. Falling back to normal option-price entry logic.", flush=True)
+                    INDEX_BASED_ENTRY = False
+
+            need_atr_entry_gap = (not INDEX_BASED_ENTRY) and (ATR_ENTRY_GAP != 0)
+            if ATR_MODE_ON or need_atr_entry_gap:
                 latest_atr, _ = get_latest_atr_ema(
                     kite,
                     spot_sym_full,
@@ -1261,16 +1281,20 @@ def run_trading_process():
                 )
 
                 if latest_atr is not None:
-                    atr_entry_gap_pct = config.get('atr_entry_gap', 10)
-                    max_loss_per_lot = config.get('atr_stop_per_lot', 30) * latest_atr
-                    GLOBAL_MAX_LOSS = max_loss_per_lot * LOTS
-                    if atr_entry_gap_pct == 0:
-                        print(f"[{get_now_str()}] ATR entry gap value is 0. Falling back to configured entry gap.", flush=True)
-                    else:
-                        effective_entry_gap = latest_atr / atr_entry_gap_pct
-                    print(f"[{get_now_str()}] ATR Mode Active @ 09:00 | Latest ATR EMA: {latest_atr:.2f} | Effective Entry Gap %: {effective_entry_gap:.2f} | Max Loss/Lot: {max_loss_per_lot:.2f} | Global Max Loss: {GLOBAL_MAX_LOSS:.2f}", flush=True)
+                    if ATR_MODE_ON:
+                        max_loss_per_lot = config.get('atr_stop_per_lot', 30) * latest_atr
+                        GLOBAL_MAX_LOSS = max_loss_per_lot * LOTS
+                    if need_atr_entry_gap:
+                        effective_entry_gap = latest_atr / ATR_ENTRY_GAP
+                        atr_entry_gap_applied = True
+                    print(
+                        f"[{get_now_str()}] ATR Setup @ 09:00 | Latest ATR EMA: {latest_atr:.2f} | "
+                        f"ATR Stop: {'ON' if ATR_MODE_ON else 'OFF'} (Max Loss/Lot: {max_loss_per_lot:.2f}, Global: {GLOBAL_MAX_LOSS:.2f}) | "
+                        f"ATR Entry Gap: {'ON' if atr_entry_gap_applied else 'OFF'} (Effective Gap: {effective_entry_gap:.2f})",
+                        flush=True
+                    )
                 else:
-                    print(f"[{get_now_str()}] ATR Mode fallback: using configured entry gap {effective_entry_gap}.", flush=True)
+                    print(f"[{get_now_str()}] ATR Setup fallback: latest_atr unavailable; using configured entry gap {effective_entry_gap} and max loss/lot {max_loss_per_lot:.2f}.", flush=True)
 
             if VIX_STOP_MODE_ON:
                 vix_stop_per_lot, _ = get_vix_stop_per_lot(kite, reference_dt)
@@ -1280,15 +1304,6 @@ def run_trading_process():
                     print(f"[{get_now_str()}] VIX Stop Mode Active @ 09:00 | Max Loss/Lot overridden to {max_loss_per_lot:.2f} | Global Max Loss: {GLOBAL_MAX_LOSS:.2f}", flush=True)
                 else:
                     print(f"[{get_now_str()}] VIX Stop Mode fallback: using current max loss per lot {max_loss_per_lot}.", flush=True)
-
-            if INDEX_BASED_ENTRY:
-                print(f"[{get_now_str()}] Index Based Entry: Fetching 1m ATR({INDEX_ENTRY_ATR_PERIOD}) for {spot_sym_full}...", flush=True)
-                index_entry_atr = get_index_entry_atr(kite, spot_sym_full, reference_dt)
-                if index_entry_atr is not None:
-                    print(f"[{get_now_str()}] Index Based Entry ATR fetched successfully: {index_entry_atr:.4f} | Multiplier: {ATR_ENTRY_MULTIPLIER} | Effective ATR Band: {index_entry_atr * ATR_ENTRY_MULTIPLIER:.4f}", flush=True)
-                else:
-                    print(f"[{get_now_str()}] WARNING: Index Based Entry ATR fetch FAILED. index_based_entry will be DISABLED for today. Falling back to normal option-price entry logic.", flush=True)
-                    INDEX_BASED_ENTRY = False
 
             trim_memory()
 
@@ -1424,7 +1439,7 @@ def run_trading_process():
         
         gap_val_put = 0
         gap_val_call = 0
-        if ATR_MODE_ON:
+        if atr_entry_gap_applied:
             gap_val_put = (initial_ep_price * effective_entry_gap * 0.01)
             gap_val_call = (initial_ec_price * effective_entry_gap * 0.01)
         elif PERCENT_MODE == 1:
@@ -1477,8 +1492,8 @@ def run_trading_process():
         print(f"\n{'-'*60}", flush=True)
         print(f"[{get_now_str()}] STRATEGY SETUP COMPLETE", flush=True)
         print(f"{'-'*60}", flush=True)
-        if ATR_MODE_ON:
-            print(f"ATR INFO       | Entry Gap: {effective_entry_gap:.2f} | Max Loss/Lot: {max_loss_per_lot:.2f} | Global Max Loss: {GLOBAL_MAX_LOSS:.2f}", flush=True)
+        if ATR_MODE_ON or atr_entry_gap_applied:
+            print(f"ATR INFO       | Entry Gap: {effective_entry_gap:.2f} ({'ATR' if atr_entry_gap_applied else 'Config'}) | Max Loss/Lot: {max_loss_per_lot:.2f} | Global Max Loss: {GLOBAL_MAX_LOSS:.2f}", flush=True)
         print(f"PUT LEG        | Strike: {entry_put_strike} PE | Initial: {initial_ep_price} | Threshold: {threshold_put:.2f} | Stop: {stop_put:.2f}", flush=True)
         print(f"CALL LEG       | Strike: {entry_call_strike} CE | Initial: {initial_ec_price} | Threshold: {threshold_call:.2f} | Stop: {stop_call:.2f}", flush=True)
         if INDEX_BASED_ENTRY:
