@@ -116,7 +116,7 @@ INDEX_DETAILS = {
         'spot_exchange' : 'BSE',
         'opt_exchange'  : 'BFO',
         'strike_step'   : 100,
-        'std_lot_size'  : 20,
+        'std_lot_size'  : 25,  # Fallback (Jan 2027 BSE standard); overridden dynamically
         'index_filter'  : 'SENSEX',
         'hist_symbol'   : 'SENSEX',
         'spot_exchange_hist': 'BSE',
@@ -1112,7 +1112,8 @@ def run_trading_process():
 
         LIVE_MODE         = config['live_mode']
         LOTS              = config['lots']
-        LOT_SIZE          = config['std_lot_size']
+        FALLBACK_LOT_SIZE = config['std_lot_size']
+        LOT_SIZE          = FALLBACK_LOT_SIZE
         QUANTITY          = LOTS * LOT_SIZE
         STRIKE_STEP       = config['strike_step']
         OPT_EXCHANGE      = config['opt_exchange']
@@ -1132,11 +1133,6 @@ def run_trading_process():
         vix_ema_mode                = config.get('vix_ema_mode', VIX_EMA_MODE)
         vix_ema_period              = config.get('vix_ema_period', VIX_EMA_PERIOD)
         vix_supertrend_mode         = config.get('vix_supertrend_mode', VIX_SUPERTREND_MODE)
-
-        print(f"Mode:      {'LIVE' if LIVE_MODE else 'PAPER'} | Initial option_mode: {OPTION_MODE} | POS1 offset: +{POS1_STRIKE_OFFSET} | POS2 offset: +{POS2_STRIKE_OFFSET}", flush=True)
-        print(f"Index:     {SYMBOL_NAME} | Lots: {LOTS} | Qty: {QUANTITY}", flush=True)
-        print(f"Exit:      {EXIT_HOUR}:{EXIT_MINUTE:02d}", flush=True)
-        print(f"VIX:       vix_ema_mode={vix_ema_mode} (period={vix_ema_period}) | vix_supertrend_mode={vix_supertrend_mode}", flush=True)
 
         # -- Authenticate ------------------------------------------------------
         try:
@@ -1161,12 +1157,46 @@ def run_trading_process():
             if options_df.empty:
                 print("No options found. Exiting.", flush=True)
                 return
-            current_expiry = options_df['expiry'].min()
-            options_df     = options_df[options_df['expiry'] == current_expiry]
-            print(f"Expiry: {current_expiry} | Options rows: {len(options_df)}", flush=True)
+            today_date_ist = datetime.now(IST).date()
+            options_df['_exp_date'] = pd.to_datetime(options_df['expiry']).dt.date
+            options_df = options_df[options_df['_exp_date'] >= today_date_ist]
+            if options_df.empty:
+                print(f"No upcoming options (>= {today_date_ist}) found. Exiting.", flush=True)
+                return
+            current_expiry = options_df['_exp_date'].min()
+            options_df     = options_df[options_df['_exp_date'] == current_expiry].drop(columns=['_exp_date'])
+
+            # Dynamically resolve lot_size for the active expiry with consistency & mismatch warnings
+            lot_counts = {}
+            if 'lot_size' in options_df.columns:
+                for raw_lot in options_df['lot_size'].tolist():
+                    try:
+                        lv = int(round(float(raw_lot))) if pd.notna(raw_lot) else 0
+                    except (ValueError, TypeError):
+                        lv = 0
+                    if lv > 0:
+                        lot_counts[lv] = lot_counts.get(lv, 0) + 1
+            if not lot_counts:
+                LOT_SIZE = FALLBACK_LOT_SIZE
+                print(f"[{get_now_str()}] [WARNING] lot_size missing/invalid for {INDEX_FILTER} (expiry {current_expiry}); using fallback={FALLBACK_LOT_SIZE}.", flush=True)
+            else:
+                if len(lot_counts) > 1:
+                    LOT_SIZE = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                    print(f"[{get_now_str()}] [WARNING] Multiple lot_size values found for {INDEX_FILTER} (expiry {current_expiry}): {lot_counts}. Using mode={LOT_SIZE}.", flush=True)
+                else:
+                    LOT_SIZE = next(iter(lot_counts))
+                if LOT_SIZE != FALLBACK_LOT_SIZE:
+                    print(f"[{get_now_str()}] [WARNING] LOT SIZE MISMATCH for {INDEX_FILTER} (expiry {current_expiry}): live lot_size={LOT_SIZE} differs from fallback={FALLBACK_LOT_SIZE}. Using {LOT_SIZE}.", flush=True)
+            QUANTITY = LOTS * LOT_SIZE
+            print(f"Expiry: {current_expiry} | Options rows: {len(options_df)} | Lot Size: {LOT_SIZE} (Fallback: {FALLBACK_LOT_SIZE})", flush=True)
         except Exception as e:
             print(f"Instrument fetch failed: {e}", flush=True)
             return
+
+        print(f"Mode:      {'LIVE' if LIVE_MODE else 'PAPER'} | Initial option_mode: {OPTION_MODE} | POS1 offset: +{POS1_STRIKE_OFFSET} | POS2 offset: +{POS2_STRIKE_OFFSET}", flush=True)
+        print(f"Index:     {SYMBOL_NAME} | Lots: {LOTS} | Lot Size: {LOT_SIZE} | Qty: {QUANTITY}", flush=True)
+        print(f"Exit:      {EXIT_HOUR}:{EXIT_MINUTE:02d}", flush=True)
+        print(f"VIX:       vix_ema_mode={vix_ema_mode} (period={vix_ema_period}) | vix_supertrend_mode={vix_supertrend_mode}", flush=True)
 
         # -- Get index instrument token (for historical API) -------------------
         SPOT_EXCHANGE_HIST = config.get('spot_exchange_hist', 'NSE')

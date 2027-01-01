@@ -89,7 +89,7 @@ INSTRUMENT_SPECS = {
         'index_exchange': 'NSE',    # Cash exchange for the underlying spot index
         'charge_exchange': 'NSE',   # Exchange rate used in commission() (0.03553% txn fee)
         'instrument_token': 256265, # Kite token for NIFTY 50 spot 5m candles and Redis ticks
-        'lot_size': 65,             # Contract multiplier (option quantity per 1 lot)
+        'lot_size': 65,             # Fallback contract multiplier (overridden dynamically from instrument_tokens.csv)
         'strike_diff': 50,          # Strike interval in index points
         'sl_2l_b12': 24.5,          # Fallback Hard SL (option pts) for B1/B2 on 2 lots
         'sl_1l_b12': 49.0,          # Fallback Hard SL (option pts) for B1/B2 on 1 lot (VIX 20-35)
@@ -106,7 +106,7 @@ INSTRUMENT_SPECS = {
         'index_exchange': 'BSE',    # Cash exchange for the underlying spot index
         'charge_exchange': 'BSE',   # Exchange rate used in commission() (0.03250% txn fee)
         'instrument_token': 265,    # Kite token for SENSEX spot 5m candles and Redis ticks
-        'lot_size': 20,             # Contract multiplier (option quantity per 1 lot)
+        'lot_size': 25,             # Fallback contract multiplier (Jan 2027 BSE standard; overridden dynamically)
         'strike_diff': 100,         # Strike interval in index points
         'sl_2l_b12': 79.5,          # Fallback Hard SL (option pts) for B1/B2 on 2 lots
         'sl_1l_b12': 159.0,         # Fallback Hard SL (option pts) for B1/B2 on 1 lot (VIX 20-35)
@@ -203,9 +203,9 @@ CONFIG = {
     # ---- Capital Base (for Fixed Target % Calculation) & Lot Sizing ----
     'starting_capital': 1000000.0,        # Rs. 10,00,000 base
     'base_lots_nifty': 2,                 # VIX < 20: 2 Lots = 130 qty
-    'base_lots_sensex': 2,                # VIX < 20: 2 Lots = 40 qty
+    'base_lots_sensex': 2,                # VIX < 20: 2 Lots (qty = 2 * dynamic lot_size)
     'high_vix_lots_nifty': 1,             # VIX 20-35: 1 Lot = 65 qty (0 = sit out)
-    'high_vix_lots_sensex': 1,            # VIX 20-35: 1 Lot = 20 qty (0 = sit out)
+    'high_vix_lots_sensex': 1,            # VIX 20-35: 1 Lot (qty = 1 * dynamic lot_size; 0 = sit out)
     'crisis_buy_lots_nifty': 1,           # VIX > 35 Crisis Buy lots
     'crisis_buy_lots_sensex': 1,          # VIX > 35 Crisis Buy lots
     'crisis_buy_target_delta': 0.75,      # Deep-ITM target absolute delta
@@ -607,12 +607,32 @@ def scan_upcoming_expiries(filepath, today_date):
     return result
 
 
-def load_expiry_contracts(filepath, target_ind, target_segment, target_expiry_str):
+def load_expiry_contracts(filepath, target_ind, target_segment, target_expiry_str, fallback_lot_size=None, today_date=None, logger=None):
     """
     Pass 2: Loads ONLY the single required expiry for the active symbol into
     a compact dict: options_map[int_strike] = {'CE': (sym, tok), 'PE': (sym, tok)}.
+    Also resolves lot_size dynamically for target_expiry_str with staleness,
+    multi-value consistency, and fallback-mismatch warnings.
+    Returns (options_map, resolved_lot_size).
     """
+    def _warn(msg):
+        if logger is not None:
+            logger.sys('WARN', msg, style='loss')
+        else:
+            print(f"[WARNING] {msg}", flush=True)
+
+    if today_date is None:
+        today_date = datetime.now(IST).date()
+
+    try:
+        csv_mtime_date = datetime.fromtimestamp(os.path.getmtime(filepath), tz=IST).date()
+        if csv_mtime_date != today_date:
+            _warn(f"STALE INSTRUMENT CSV: {filepath} last modified {csv_mtime_date} (expected {today_date}).")
+    except Exception as exc:
+        _warn(f"Could not check mtime for {filepath}: {exc}")
+
     options_map = {}
+    lot_counts = {}
     with open(filepath, mode='r', encoding='utf-8') as f:
         header = next(csv.reader([f.readline()]))
         idx_name = header.index('name')
@@ -622,6 +642,7 @@ def load_expiry_contracts(filepath, target_ind, target_segment, target_expiry_st
         idx_itype = header.index('instrument_type')
         idx_tok = header.index('instrument_token')
         idx_tsym = header.index('tradingsymbol')
+        idx_lot = header.index('lot_size') if 'lot_size' in header else None
 
         for raw_line in f:
             if target_segment not in raw_line or target_expiry_str not in raw_line:
@@ -636,12 +657,32 @@ def load_expiry_contracts(filepath, target_ind, target_segment, target_expiry_st
                 bucket = {}
                 options_map[strike] = bucket
             bucket[itype] = (row[idx_tsym], int(row[idx_tok]))
+            if idx_lot is not None and idx_lot < len(row):
+                raw_lot = row[idx_lot]
+                try:
+                    lv = int(round(float(raw_lot))) if str(raw_lot).strip() != '' else 0
+                except (ValueError, TypeError):
+                    lv = 0
+                if lv > 0:
+                    lot_counts[lv] = lot_counts.get(lv, 0) + 1
 
     if not options_map:
         raise ValueError(f"No option contracts found for {target_ind} ({target_segment}) expiry {target_expiry_str}")
 
+    if not lot_counts:
+        resolved_lot = int(fallback_lot_size) if fallback_lot_size else 0
+        _warn(f"lot_size missing/invalid for {target_ind} (expiry {target_expiry_str}) in {os.path.basename(filepath)}; using fallback={resolved_lot}.")
+    else:
+        if len(lot_counts) > 1:
+            resolved_lot = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            _warn(f"Multiple lot_size values found for {target_ind} (expiry {target_expiry_str}): {lot_counts}. Using mode={resolved_lot}.")
+        else:
+            resolved_lot = next(iter(lot_counts))
+        if fallback_lot_size is not None and resolved_lot != int(fallback_lot_size):
+            _warn(f"LOT SIZE MISMATCH for {target_ind} (expiry {target_expiry_str}): live/CSV lot_size={resolved_lot} differs from fallback={fallback_lot_size}. Using {resolved_lot}.")
+
     trim_memory()
-    return options_map
+    return options_map, resolved_lot
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2573,9 +2614,28 @@ def run_trading_worker():
             orh, orl, or_locked = None, None, False
 
         spec = INSTRUMENT_SPECS[symbol]
-        options_map = load_expiry_contracts(
-            inst_csv_path, spec['sym'], f"{spec['exchange']}-OPT", active_exp_str
+        options_map, active_lot_size = load_expiry_contracts(
+            inst_csv_path, spec['sym'], f"{spec['exchange']}-OPT", active_exp_str,
+            fallback_lot_size=spec['lot_size'], today_date=today_date, logger=logger,
         )
+
+        if saved_state is None:
+            rcfg['lot_size'] = active_lot_size
+            rcfg['qty'] = rcfg['lots'] * active_lot_size
+        else:
+            saved_lot = rcfg.get('lot_size')
+            if saved_lot is not None and int(saved_lot) != active_lot_size:
+                logger.sys(
+                    'WARN',
+                    f"Saved intraday_state.json lot_size={saved_lot} differs from current CSV lot_size={active_lot_size}.",
+                    style='loss',
+                )
+            elif saved_lot is None and rcfg.get('qty') != rcfg.get('lots', 0) * active_lot_size:
+                logger.sys(
+                    'WARN',
+                    f"Saved intraday_state.json qty={rcfg.get('qty')} differs from lots*CSV_lot_size={rcfg.get('lots', 0) * active_lot_size}. Keeping saved qty for resume safety.",
+                    style='loss',
+                )
 
         # Start RedisTickClient & subscribe index token
         tick_client = RedisTickClient(live_market_data, tick_lock)
@@ -2621,13 +2681,13 @@ def run_trading_worker():
             )
             logger.sys(
                 'VIX_LOCK',
-                f"PrevVIX: {prev_vix:.2f} [{rcfg['regime']}] | Lots: {rcfg['lots']} ({rcfg['qty']}) | "
+                f"PrevVIX: {prev_vix:.2f} [{rcfg['regime']}] | Lots: {rcfg['lots']} ({rcfg['qty']} | Lot: {rcfg.get('lot_size', active_lot_size)}, Fallback: {spec['lot_size']}) | "
                 f"SL: +{rcfg['sl_b12']} (B3: +{rcfg['sl_b3']}) | Strike: {rcfg['strike_rule']} ({flr_lbl})",
             )
         else:
             logger.sys(
                 'VIX_LOCK',
-                f"PrevVIX: {prev_vix:.2f} [CRISIS_BUY] | Lots: {rcfg['lots']} ({rcfg['qty']}) | "
+                f"PrevVIX: {prev_vix:.2f} [CRISIS_BUY] | Lots: {rcfg['lots']} ({rcfg['qty']} | Lot: {rcfg.get('lot_size', active_lot_size)}, Fallback: {spec['lot_size']}) | "
                 f"SL: -{rcfg['sl_b12']} | Next-Week Deep-ITM ~{day_cfg['crisis_buy_target_delta']:.2f}D",
             )
         dust_px = day_cfg['dust_price_nifty'] if symbol == 'NIFTY 50' else day_cfg['dust_price_sensex']

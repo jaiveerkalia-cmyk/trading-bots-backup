@@ -89,7 +89,7 @@ if SYMBOL == 'SENSEX':
     EXCHANGE             = 'BFO'
     INDEX_EXCHANGE       = 'BSE'
     INSTRUMENT_TOKEN     = 265                   # BSE SENSEX Index Token
-    LOT_SIZE             = 20
+    LOT_SIZE             = 25                    # Fallback SENSEX lot size (Jan 2027 BSE standard); overridden dynamically
     STRIKE_DIFFERENCE    = 100
     STRIKE_HEDGE_GAP     = 10
 elif SYMBOL == 'NIFTY 50':
@@ -98,7 +98,7 @@ elif SYMBOL == 'NIFTY 50':
     EXCHANGE             = 'NFO'
     INDEX_EXCHANGE       = 'NSE'
     INSTRUMENT_TOKEN     = 256265                # NSE NIFTY 50 Index Token
-    LOT_SIZE             = 65
+    LOT_SIZE             = 65                    # Fallback NIFTY lot size; overridden dynamically
     STRIKE_DIFFERENCE    = 50
     STRIKE_HEDGE_GAP     = 10
 else:
@@ -439,14 +439,32 @@ def commission(quantity, buy_price, sell_price):
     return round(zerodha_brokerage + stt + exchange_txn_charge + sebi_charges + gst + stamp_duty + ipft, 2)
 
 
-def load_instruments_compact(filepath, target_ind, target_segment, today_date=None):
+def load_instruments_compact(filepath, target_ind, target_segment, today_date=None, fallback_lot_size=None, logger=None):
     """
     Two-pass pre-filtered CSV loader: finds nearest upcoming expiry (>= today_date)
     and loads only that expiry's contracts into options_map[strike][itype].
+    Also resolves lot_size dynamically for that active expiry with consistency,
+    staleness, and fallback-mismatch warnings.
+    Returns (options_map, nearest_expiry, resolved_lot_size).
     """
+    def _warn(msg):
+        if logger is not None:
+            logger.sys('WARN', msg, style='loss')
+        else:
+            print(f"[WARNING] {msg}", flush=True)
+
     if today_date is None:
         today_date = datetime.now(IST).date()
     today_str = today_date.strftime('%Y-%m-%d')
+    if fallback_lot_size is None:
+        fallback_lot_size = LOT_SIZE
+
+    try:
+        csv_mtime_date = datetime.fromtimestamp(os.path.getmtime(filepath), tz=IST).date()
+        if csv_mtime_date != today_date:
+            _warn(f"STALE INSTRUMENT CSV: {filepath} last modified {csv_mtime_date} (expected {today_date}).")
+    except Exception as exc:
+        _warn(f"Could not check mtime for {filepath}: {exc}")
 
     nearest_expiry = None
     with open(filepath, mode='r', encoding='utf-8') as f:
@@ -458,6 +476,7 @@ def load_instruments_compact(filepath, target_ind, target_segment, today_date=No
         idx_itype = header.index('instrument_type')
         idx_tok = header.index('instrument_token')
         idx_tsym = header.index('tradingsymbol')
+        idx_lot = header.index('lot_size') if 'lot_size' in header else None
 
         for raw_line in f:
             if target_segment not in raw_line:
@@ -475,6 +494,7 @@ def load_instruments_compact(filepath, target_ind, target_segment, today_date=No
         raise ValueError(f"No option contracts found for {target_ind} ({target_segment}) >= {today_str}")
 
     options_map = {}
+    lot_counts = {}
     with open(filepath, mode='r', encoding='utf-8') as f:
         f.readline()  # Skip header already parsed in Pass 1
         for raw_line in f:
@@ -491,9 +511,29 @@ def load_instruments_compact(filepath, target_ind, target_segment, today_date=No
                 'tradingsymbol': row[idx_tsym],
                 'token': int(row[idx_tok]),
             }
+            if idx_lot is not None and idx_lot < len(row):
+                raw_lot = row[idx_lot]
+                try:
+                    lv = int(round(float(raw_lot))) if str(raw_lot).strip() != '' else 0
+                except (ValueError, TypeError):
+                    lv = 0
+                if lv > 0:
+                    lot_counts[lv] = lot_counts.get(lv, 0) + 1
+
+    if not lot_counts:
+        resolved_lot = fallback_lot_size
+        _warn(f"lot_size missing/invalid for {target_ind} (expiry {nearest_expiry}) in {os.path.basename(filepath)}; using fallback={fallback_lot_size}.")
+    else:
+        if len(lot_counts) > 1:
+            resolved_lot = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            _warn(f"Multiple lot_size values found for {target_ind} (expiry {nearest_expiry}): {lot_counts}. Using mode={resolved_lot}.")
+        else:
+            resolved_lot = next(iter(lot_counts))
+        if resolved_lot != fallback_lot_size:
+            _warn(f"LOT SIZE MISMATCH for {target_ind} (expiry {nearest_expiry}): live/CSV lot_size={resolved_lot} differs from fallback={fallback_lot_size}. Using {resolved_lot}.")
 
     trim_memory()
-    return options_map, nearest_expiry
+    return options_map, nearest_expiry, resolved_lot
 
 
 def get_symbol_and_token(options_map, strike, instrument_type):
@@ -861,14 +901,14 @@ class ReverseSupertrendEngine:
     __slots__ = (
         'cadence', 'live_mode', 'exec_mode', 'tag', 'today_date', 'kite',
         'options_map', 'token_mgr', 'logger', 'tradebook_path', 'daily_pnl_path',
-        'lots_num', 'qty', 'global_day_stop', 'hedgeless_mode', 'itm_gap',
+        'lots_num', 'lot_size', 'qty', 'global_day_stop', 'hedgeless_mode', 'itm_gap',
         'atr_stop_multiplier', 'atr_tp_multiplier', 'max_positions',
         'cutoff_sec', 'exit_sec', 'exit_time_str',
         'state', 'active_trade', 'trades_taken', 'trades_pnl_list',
         'cumulative_realized_pnl', 'summary_written',
     )
 
-    def __init__(self, cadence, live_mode, today_date, day_cfg, kite, options_map, token_mgr, logger, results_dir):
+    def __init__(self, cadence, live_mode, today_date, day_cfg, kite, options_map, token_mgr, logger, results_dir, lot_size=None):
         self.cadence = cadence  # '1s' or '60s'
         self.live_mode = int(live_mode)
         self.exec_mode = 'LIVE' if self.live_mode == 1 else 'PAPER'
@@ -887,7 +927,8 @@ class ReverseSupertrendEngine:
         self.daily_pnl_path = os.path.join(results_dir, f"Final_daily_pnl_{cadence}.csv")
 
         self.lots_num = int(day_cfg['lots_num'])
-        self.qty = self.lots_num * LOT_SIZE
+        self.lot_size = int(lot_size) if (lot_size and int(lot_size) > 0) else LOT_SIZE
+        self.qty = self.lots_num * self.lot_size
         self.global_day_stop = -abs(float(day_cfg['global_stop_per_lot']) * self.lots_num)
         self.hedgeless_mode = int(day_cfg['hedgeless_mode'])
         self.itm_gap = int(day_cfg['itm_gap'])
@@ -1324,6 +1365,7 @@ def save_intraday_state(json_mod, state_path, session_meta, engines):
         'date': session_meta['date'],
         'symbol': session_meta['symbol'],
         'current_expiry': session_meta['current_expiry'],
+        'lot_size': session_meta.get('lot_size'),
         'consistency_checked': session_meta['consistency_checked'],
         'consistency_passed': session_meta['consistency_passed'],
         'prev_dir': session_meta['prev_dir'],
@@ -1450,9 +1492,19 @@ def run_trading_worker():
             logger.sys('DAY_SKIP', f"Resumed {today_str}: Morning Consistency Gate already FAILED today. Standing down.", style='header')
             return
 
-        options_map, current_expiry = load_instruments_compact(
-            os.path.join(GD_PATH, 'instrument_tokens.csv'), IND, f"{EXCHANGE}-OPT", today_date=today_date
+        options_map, current_expiry, active_lot_size = load_instruments_compact(
+            os.path.join(GD_PATH, 'instrument_tokens.csv'), IND, f"{EXCHANGE}-OPT",
+            today_date=today_date, fallback_lot_size=LOT_SIZE, logger=logger,
         )
+
+        if saved_state is not None and saved_state.get('lot_size') is not None:
+            saved_lot = int(saved_state['lot_size'])
+            if saved_lot != active_lot_size:
+                logger.sys(
+                    'WARN',
+                    f"Saved intraday_state.json lot_size={saved_lot} differs from current CSV lot_size={active_lot_size}.",
+                    style='loss',
+                )
 
         tick_client = RedisTickClient(live_market_data, tick_lock)
         tick_client.start()
@@ -1464,13 +1516,13 @@ def run_trading_worker():
             ReverseSupertrendEngine(
                 cadence=cad, live_mode=lm, today_date=today_date, day_cfg=day_cfg,
                 kite=kite, options_map=options_map, token_mgr=token_mgr,
-                logger=logger, results_dir=results_dir,
+                logger=logger, results_dir=results_dir, lot_size=active_lot_size,
             )
             for cad, lm in cadence_pairs
         ]
 
         lots_num = int(day_cfg['lots_num'])
-        qty = lots_num * LOT_SIZE
+        qty = lots_num * active_lot_size
         supertrend_period = int(day_cfg['supertrend_period'])
         global_day_stop = -abs(float(day_cfg['global_stop_per_lot']) * lots_num)
         hedgeless_mode = int(day_cfg['hedgeless_mode'])
@@ -1489,7 +1541,7 @@ def run_trading_worker():
         mode_desc = ", ".join(f"{c.upper()}={'LIVE' if lm == 1 else 'PPR'}" for c, lm in cadence_pairs)
         logger.sep('=')
         logger.sys('INIT', f"LOW-RAM {SYMBOL} REVERSE SUPERTREND ENGINE ({today_date.strftime('%a')}) | Mode: {mon_mode} ({mode_desc})")
-        logger.sys('CONFIG', f"Lots: {lots_num} ({qty} Qty) | Global Day Stop: Rs. {global_day_stop:,.2f} | ST Period: {supertrend_period} | ITM Gap: {itm_gap}")
+        logger.sys('CONFIG', f"Lots: {lots_num} ({qty} Qty | Lot Size: {active_lot_size}, Fallback: {LOT_SIZE}) | Global Day Stop: Rs. {global_day_stop:,.2f} | ST Period: {supertrend_period} | ITM Gap: {itm_gap}")
         logger.sys('CONFIG', f"ATR Stop/TP: {atr_stop_multiplier}x / {atr_tp_multiplier}x | Max Pos: {max_positions} | Hedges: {'OFF' if hedgeless_mode == 1 else 'ON'} | Expiry: {current_expiry}")
         logger.sys('CONFIG', f"Consistency: {consistency_time_str} (Ready {fetch_time_dt.strftime('%H:%M:%S')}) | EntryOnOpen: {'ON' if entry_on_open == 1 else 'OFF'} | Exit: {day_cfg['exit_time']}")
         logger.sep('=')
@@ -1498,6 +1550,7 @@ def run_trading_worker():
             'date': today_str,
             'symbol': SYMBOL,
             'current_expiry': current_expiry,
+            'lot_size': active_lot_size,
             'consistency_checked': False,
             'consistency_passed': False,
             'prev_dir': 0,

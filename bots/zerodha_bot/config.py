@@ -15,7 +15,7 @@ ALERT_PROFILE_FILE = os.path.join(PROJECT_ROOT, 'alert_sound_profile.json')
 # --- TRADING CONSTANTS ---
 INDICES = {
     'NIFTY': {'token': 256265, 'exchange': 'NSE', 'name': 'NIFTY 50', 'segment': 'NFO', 'step': 50, 'lot_size': 65, 'opt_file': NIFTY_OPT_FILE},
-    'SENSEX': {'token': 265, 'exchange': 'BSE', 'name': 'SENSEX', 'segment': 'BFO', 'step': 100, 'lot_size': 20, 'opt_file': SENSEX_OPT_FILE}
+    'SENSEX': {'token': 265, 'exchange': 'BSE', 'name': 'SENSEX', 'segment': 'BFO', 'step': 100, 'lot_size': 25, 'opt_file': SENSEX_OPT_FILE}
 }
 
 # --- SETTINGS ---

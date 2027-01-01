@@ -92,8 +92,27 @@ class InstrumentManager:
 
         # --- STEP 3: Calculate Dynamic Values (Step & Lot Size) ---
         try:
-            # 1. Get Lot Size (Take from the first contract)
-            fetched_lot_size = int(final_df.iloc[0]['lot_size'])
+            # 1. Get Lot Size (verify consistency across active expiry & warn on fallback mismatch)
+            fallback_lot_size = int(INDICES[index_key]['lot_size'])
+            lot_counts = {}
+            for raw_lot in final_df['lot_size'].tolist():
+                try:
+                    lv = int(round(float(raw_lot))) if pd.notna(raw_lot) else 0
+                except (ValueError, TypeError):
+                    lv = 0
+                if lv > 0:
+                    lot_counts[lv] = lot_counts.get(lv, 0) + 1
+            if not lot_counts:
+                fetched_lot_size = fallback_lot_size
+                print(f"⚠️ [WARNING] lot_size missing/invalid for {index_key} (expiry {current_expiry}); using fallback={fallback_lot_size}")
+            else:
+                if len(lot_counts) > 1:
+                    fetched_lot_size = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                    print(f"⚠️ [WARNING] Multiple lot_size values found for {index_key} (expiry {current_expiry}): {lot_counts}. Using mode={fetched_lot_size}")
+                else:
+                    fetched_lot_size = next(iter(lot_counts))
+                if fetched_lot_size != fallback_lot_size:
+                    print(f"⚠️ [WARNING] LOT SIZE MISMATCH for {index_key} (expiry {current_expiry}): live lot_size={fetched_lot_size} differs from fallback={fallback_lot_size}. Using {fetched_lot_size}.")
             INDICES[index_key]['lot_size'] = fetched_lot_size
 
             # 2. Calculate Step Size (Strike Difference)

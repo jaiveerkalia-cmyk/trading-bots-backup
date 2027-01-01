@@ -51,7 +51,7 @@ SYMBOL_NAME = 'NIFTY 50'      # Name of the index in NSE
 INDEX_FILTER = 'NIFTY'        # Name in Instrument file
 STRIKE_STEP = 50              # Nifty strike difference
 TOKEN_SWAP_TIME = "09:00"     # Time to restart process daily
-STANDARD_LOT_SIZE = 65        # Nifty Lot Size (Jan 2026 Standard)
+STANDARD_LOT_SIZE = 65        # Fallback Nifty Lot Size (overridden dynamically from instrument_tokens.csv / API)
 ATR_PERIOD = 10
 INDEX_ENTRY_ATR_PERIOD = 14
 VIX_SYMBOL = 'NSE:INDIA VIX'
@@ -86,7 +86,7 @@ INDEX_DETAILS = {
         'spot_exchange': 'BSE', 
         'opt_exchange': 'BFO', 
         'strike_step': 100, 
-        'std_lot_size': 20, 
+        'std_lot_size': 25,  # Fallback (Jan 2027 BSE standard); overridden dynamically
         'index_filter': 'SENSEX',
         'spot_token': 265
     }
@@ -248,7 +248,7 @@ def print_next_day_config_summary(header_title="NEXT TRADING DAY CONFIG"):
     print(f"[{get_now_str()}] {header_title} ({date_str} | {day_name})", flush=True)
     print(f"{'='*60}", flush=True)
     print(f"Live Mode     : {live_mode} -> {mode_label}", flush=True)
-    print(f"Index & Size  : {merged['target_index']} ({merged['opt_exchange']}) | Lots: {lots} (Qty: {qty} | Lot Size: {lot_size})", flush=True)
+    print(f"Index & Size  : {merged['target_index']} ({merged['opt_exchange']}) | Lots: {lots} (Qty: {qty} | Fallback Lot Size: {lot_size})", flush=True)
     print(f"Timing        : Start: {merged['start']} | Exit: {merged['exit']} | Token Swap: {TOKEN_SWAP_TIME} | Cadence: {MONITORING_INTERVAL_SECONDS}s", flush=True)
     print(f"Strikes & Gap : strike_gap: {merged['strike_gap']} | entry_gap: {merged['entry_gap']} | percent_mode: {percent_mode} | stop_percent: {stop_pct}%", flush=True)
     print(f"Risk & Limits : skip_till_hour: {skip_hour} | skip_loss_bypass: {skip_bypass}x", flush=True)
@@ -930,23 +930,50 @@ def get_index_entry_atr(kite, spot_symbol, current_dt, lookback_days=10):
 # 3. STRATEGY LOGIC (ATM Finder, Strike Selection)
 # ==============================================================================
 
-def load_instruments_compact(filepath, target_ind, target_segment):
+def _resolve_lot_size(lot_counts, fallback_lot_size, target_ind, current_expiry, source_label):
+    if not lot_counts:
+        print(f"[{get_now_str()}] [WARNING] lot_size missing/invalid for {target_ind} (expiry {current_expiry}) from {source_label}; using fallback={fallback_lot_size}.", flush=True)
+        return fallback_lot_size
+    if len(lot_counts) > 1:
+        resolved = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        print(f"[{get_now_str()}] [WARNING] Multiple lot_size values found for {target_ind} (expiry {current_expiry}) from {source_label}: {lot_counts}. Using mode={resolved}.", flush=True)
+    else:
+        resolved = next(iter(lot_counts))
+    if resolved != fallback_lot_size:
+        print(f"[{get_now_str()}] [WARNING] LOT SIZE MISMATCH for {target_ind} (expiry {current_expiry}) from {source_label}: live/instrument lot_size={resolved} differs from fallback={fallback_lot_size}. Using {resolved}.", flush=True)
+    return resolved
+
+
+def load_instruments_compact(filepath, target_ind, target_segment, fallback_lot_size):
     """Reads instrument_tokens.csv line-by-line via csv.DictReader with < 2 MB RAM."""
     options_map = {}
     expiries = set()
+    today_date = datetime.now(IST).date()
+    today_str = today_date.strftime('%Y-%m-%d')
+
+    try:
+        csv_mtime_date = datetime.fromtimestamp(os.path.getmtime(filepath), tz=IST).date()
+        if csv_mtime_date != today_date:
+            print(f"[{get_now_str()}] [WARNING] STALE INSTRUMENT CSV: {filepath} last modified {csv_mtime_date} (expected {today_date}).", flush=True)
+    except Exception as exc:
+        print(f"[{get_now_str()}] [WARNING] Could not check mtime for {filepath}: {exc}", flush=True)
 
     with open(filepath, mode='r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
         filtered_rows = []
         for row in reader:
             if row.get('name') == target_ind and row.get('segment') == target_segment:
+                exp = row.get('expiry', '')
+                if not exp or exp < today_str:
+                    continue
                 filtered_rows.append(row)
-                expiries.add(row['expiry'])
+                expiries.add(exp)
 
     if not expiries:
-        raise ValueError(f"No option contracts found for {target_ind} ({target_segment}) in {filepath}")
+        raise ValueError(f"No option contracts found for {target_ind} ({target_segment}) >= {today_str} in {filepath}")
 
     current_expiry = sorted(list(expiries))[0]
+    lot_counts = {}
 
     for row in filtered_rows:
         if row['expiry'] == current_expiry:
@@ -958,10 +985,19 @@ def load_instruments_compact(filepath, target_ind, target_segment):
                 'strike': strike_val,
                 'instrument_type': itype
             }
+            raw_lot = row.get('lot_size', '')
+            try:
+                lv = int(round(float(raw_lot))) if str(raw_lot).strip() != '' else 0
+            except (ValueError, TypeError):
+                lv = 0
+            if lv > 0:
+                lot_counts[lv] = lot_counts.get(lv, 0) + 1
+
+    resolved_lot_size = _resolve_lot_size(lot_counts, fallback_lot_size, target_ind, current_expiry, os.path.basename(filepath))
 
     del filtered_rows
     trim_memory()
-    return options_map, current_expiry
+    return options_map, current_expiry, resolved_lot_size
 
 
 def get_token_and_symbol(options_data, strike, instrument_type):
@@ -1081,7 +1117,8 @@ def run_trading_process():
         SPOT_EXCHANGE = config['spot_exchange']  
         OPT_EXCHANGE = config['opt_exchange']    
         STRIKE_STEP = config['strike_step']      
-        STANDARD_LOT_SIZE = config['std_lot_size'] 
+        FALLBACK_LOT_SIZE = config['std_lot_size']
+        STANDARD_LOT_SIZE = FALLBACK_LOT_SIZE
         
         LOTS = config['lots']
         LIVE_MODE = config['live_mode']
@@ -1103,26 +1140,6 @@ def run_trading_process():
         skip_checking_till_hour_loss_bypass = config.get('skip_checking_till_hour_loss_bypass', SKIP_CHECKING_TILL_HOUR_LOSS_BYPASS)
         GLOBAL_PROFIT_TARGET = target_profit_per_lot * LOTS
         GLOBAL_MAX_LOSS = max_loss_per_lot * LOTS
-        
-        print(f"[{get_now_str()}] Configuration Loaded for {SYMBOL_NAME} ({OPT_EXCHANGE}):", flush=True)
-        print(f"Mode:              {'LIVE TRADING (REAL MONEY)' if LIVE_MODE else 'PAPER TRADING (SIMULATION)'}", flush=True)
-        print(f"Quantity:          {QUANTITY} ({LOTS} Lots x {STANDARD_LOT_SIZE})", flush=True)
-        print(f"Gap Mode:          {'ATR ENTRY GAP (%)' if atr_entry_gap_enabled else ('PERCENTAGE' if PERCENT_MODE else 'ABSOLUTE POINTS')}", flush=True)
-        print(f"Entry Gap:         {f'ATR-DERIVED (/{ATR_ENTRY_GAP})' if atr_entry_gap_enabled else config['entry_gap']}", flush=True)
-        print(f"Strike Gap:        {config['strike_gap']}", flush=True)
-        print(f"Risk Checks:       Start after {config.get('skip_till_hour', 8)}:59", flush=True)
-        print(f"Skip-Hour Bypass:  {skip_checking_till_hour_loss_bypass}x Global Max Loss ({'DISABLED' if skip_checking_till_hour_loss_bypass == 0 else 'ENABLED'})", flush=True)
-        print(f"Stop %:            {stop_percent}", flush=True)
-        print(f"ATM Finder:        {'ENABLED' if config.get('find_atm', True) else 'DISABLED'}", flush=True)
-        print(f"ATR Mode (Stop):   {'ENABLED' if ATR_MODE_ON else 'DISABLED'} | EMA Window: {config.get('atr_ema_window', 20)} | Stop Mult: {config.get('atr_stop_per_lot', 30)}", flush=True)
-        print(f"ATR Entry Gap:     {'ENABLED' if atr_entry_gap_enabled else 'DISABLED'} | Divisor: {ATR_ENTRY_GAP} | EMA Window: {config.get('atr_ema_window', 20)}", flush=True)
-        print(f"VIX Stop:          {'ENABLED' if VIX_STOP_MODE_ON else 'DISABLED'}", flush=True)
-        print(f"Index Based Entry: {'ENABLED' if INDEX_BASED_ENTRY else 'DISABLED'} | ATR Entry Multiplier: {ATR_ENTRY_MULTIPLIER} | ATR Period: {INDEX_ENTRY_ATR_PERIOD}", flush=True)
-        print(f"Flags:             Skip: {config['total_premium_skip']} | Buy: {config['buy_strikes_flag']} | PftChg: {config['total_profit_change']} | Hedgeless: {HEDGELESS_MODE}", flush=True)
-        print(f"Target/Lot:        {target_profit_per_lot}", flush=True)
-        print(f"Max Loss/Lot:      {max_loss_per_lot}", flush=True)
-        print(f"Global Target:     {GLOBAL_PROFIT_TARGET}", flush=True)
-        print(f"Max Loss:          {GLOBAL_MAX_LOSS}", flush=True)
 
         # 2. Authenticate
         try:
@@ -1141,12 +1158,16 @@ def run_trading_process():
         try:
             options_by_strike = None
             current_expiry = None
+            resolved_lot_size = FALLBACK_LOT_SIZE
+            today_date_ist = datetime.now(IST).date()
 
             # Priority A: Stream from local instrument_tokens.csv if available (< 2 MB RAM)
             if os.path.exists(INSTRUMENT_FILE_PATH):
                 try:
                     print(f"[{get_now_str()}] Loading instruments from local cache: {INSTRUMENT_FILE_PATH}", flush=True)
-                    options_by_strike, current_expiry = load_instruments_compact(INSTRUMENT_FILE_PATH, INDEX_FILTER, f"{OPT_EXCHANGE}-OPT")
+                    options_by_strike, current_expiry, resolved_lot_size = load_instruments_compact(
+                        INSTRUMENT_FILE_PATH, INDEX_FILTER, f"{OPT_EXCHANGE}-OPT", FALLBACK_LOT_SIZE
+                    )
                 except Exception as e:
                     print(f"[{get_now_str()}] Local instrument cache load failed: {e}. Falling back to Kite API.", flush=True)
                     options_by_strike = None
@@ -1155,10 +1176,17 @@ def run_trading_process():
             if options_by_strike is None:
                 print(f"[{get_now_str()}] Fetching instruments from Kite API ({OPT_EXCHANGE})...", flush=True)
                 instruments_list = kite.instruments(OPT_EXCHANGE)
-                filtered_instruments = [
-                    row for row in instruments_list
-                    if row.get('name') == INDEX_FILTER and row.get('segment') == f"{OPT_EXCHANGE}-OPT"
-                ]
+                filtered_instruments = []
+                for row in instruments_list:
+                    if row.get('name') != INDEX_FILTER or row.get('segment') != f"{OPT_EXCHANGE}-OPT":
+                        continue
+                    exp_val = row.get('expiry')
+                    if not exp_val:
+                        continue
+                    exp_d = exp_val.date() if hasattr(exp_val, 'date') else (datetime.strptime(exp_val, '%Y-%m-%d').date() if isinstance(exp_val, str) else exp_val)
+                    if exp_d < today_date_ist:
+                        continue
+                    filtered_instruments.append(row)
                 del instruments_list
                 trim_memory()
 
@@ -1168,6 +1196,7 @@ def run_trading_process():
 
                 all_expiries = sorted(list(set(row['expiry'] for row in filtered_instruments)))
                 current_expiry = all_expiries[0]
+                lot_counts = {}
 
                 options_by_strike = {}
                 for row in filtered_instruments:
@@ -1180,10 +1209,21 @@ def run_trading_process():
                             'strike': strike_val,
                             'instrument_type': itype
                         }
+                        raw_lot = row.get('lot_size', '')
+                        try:
+                            lv = int(round(float(raw_lot))) if str(raw_lot).strip() != '' else 0
+                        except (ValueError, TypeError):
+                            lv = 0
+                        if lv > 0:
+                            lot_counts[lv] = lot_counts.get(lv, 0) + 1
+
+                resolved_lot_size = _resolve_lot_size(lot_counts, FALLBACK_LOT_SIZE, INDEX_FILTER, current_expiry, 'kite.instruments()')
 
                 del filtered_instruments
                 trim_memory()
 
+            STANDARD_LOT_SIZE = resolved_lot_size
+            QUANTITY = LOTS * STANDARD_LOT_SIZE
             nifty_options = options_by_strike
 
             if isinstance(current_expiry, str):
@@ -1199,6 +1239,26 @@ def run_trading_process():
         except Exception as e:
             print(f"[{get_now_str()}] Error fetching instruments: {e}", flush=True)
             return
+
+        print(f"[{get_now_str()}] Configuration Loaded for {SYMBOL_NAME} ({OPT_EXCHANGE}):", flush=True)
+        print(f"Mode:              {'LIVE TRADING (REAL MONEY)' if LIVE_MODE else 'PAPER TRADING (SIMULATION)'}", flush=True)
+        print(f"Quantity:          {QUANTITY} ({LOTS} Lots x {STANDARD_LOT_SIZE} | Fallback: {FALLBACK_LOT_SIZE})", flush=True)
+        print(f"Gap Mode:          {'ATR ENTRY GAP (%)' if atr_entry_gap_enabled else ('PERCENTAGE' if PERCENT_MODE else 'ABSOLUTE POINTS')}", flush=True)
+        print(f"Entry Gap:         {f'ATR-DERIVED (/{ATR_ENTRY_GAP})' if atr_entry_gap_enabled else config['entry_gap']}", flush=True)
+        print(f"Strike Gap:        {config['strike_gap']}", flush=True)
+        print(f"Risk Checks:       Start after {config.get('skip_till_hour', 8)}:59", flush=True)
+        print(f"Skip-Hour Bypass:  {skip_checking_till_hour_loss_bypass}x Global Max Loss ({'DISABLED' if skip_checking_till_hour_loss_bypass == 0 else 'ENABLED'})", flush=True)
+        print(f"Stop %:            {stop_percent}", flush=True)
+        print(f"ATM Finder:        {'ENABLED' if config.get('find_atm', True) else 'DISABLED'}", flush=True)
+        print(f"ATR Mode (Stop):   {'ENABLED' if ATR_MODE_ON else 'DISABLED'} | EMA Window: {config.get('atr_ema_window', 20)} | Stop Mult: {config.get('atr_stop_per_lot', 30)}", flush=True)
+        print(f"ATR Entry Gap:     {'ENABLED' if atr_entry_gap_enabled else 'DISABLED'} | Divisor: {ATR_ENTRY_GAP} | EMA Window: {config.get('atr_ema_window', 20)}", flush=True)
+        print(f"VIX Stop:          {'ENABLED' if VIX_STOP_MODE_ON else 'DISABLED'}", flush=True)
+        print(f"Index Based Entry: {'ENABLED' if INDEX_BASED_ENTRY else 'DISABLED'} | ATR Entry Multiplier: {ATR_ENTRY_MULTIPLIER} | ATR Period: {INDEX_ENTRY_ATR_PERIOD}", flush=True)
+        print(f"Flags:             Skip: {config['total_premium_skip']} | Buy: {config['buy_strikes_flag']} | PftChg: {config['total_profit_change']} | Hedgeless: {HEDGELESS_MODE}", flush=True)
+        print(f"Target/Lot:        {target_profit_per_lot}", flush=True)
+        print(f"Max Loss/Lot:      {max_loss_per_lot}", flush=True)
+        print(f"Global Target:     {GLOBAL_PROFIT_TARGET}", flush=True)
+        print(f"Max Loss:          {GLOBAL_MAX_LOSS}", flush=True)
 
         # 4. 9:00 AM Setup (ATR / VIX / Index Entry ATR)
         spot_sym_full = f"{SPOT_EXCHANGE}:{SYMBOL_NAME}"

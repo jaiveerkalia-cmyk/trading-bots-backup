@@ -97,7 +97,7 @@ INSTRUMENT_SPECS = {
         'index_exchange': 'NSE',    # Cash exchange for underlying spot index
         'charge_exchange': 'NSE',   # Exchange rate used in commission() (0.03553% txn fee)
         'instrument_token': 256265, # Kite token for NIFTY 50 spot historical & Redis ticks
-        'lot_size': 65,             # Contract multiplier (option quantity per 1 lot)
+        'lot_size': 65,             # Fallback contract multiplier (overridden dynamically from instrument_tokens.csv)
         'strike_step': 50,          # Strike interval in index points
         'max_lots_naked': 6,        # Default max lots cap for dynamic risk sizing
     },
@@ -461,13 +461,33 @@ def scan_active_expiry(filepath, target_sym, target_segment, today_date, holiday
     }
 
 
-def load_expiry_contracts(filepath, target_sym, target_segment, target_expiry_str):
+def load_expiry_contracts(filepath, target_sym, target_segment, target_expiry_str, fallback_lot_size=None, today_date=None, logger=None):
     """
     Pass 2: Loads ONLY the single required expiry into a compact dict:
     options_map[int_strike] = {'CE': (tradingsymbol, int_token), 'PE': (tradingsymbol, int_token)}.
+    Also resolves lot_size dynamically for target_expiry_str with staleness,
+    multi-value consistency, and fallback-mismatch warnings.
     Immediately deleted after 10:15 entry to free RAM for the live loop.
+    Returns (options_map, resolved_lot_size).
     """
+    def _warn(msg):
+        if logger is not None:
+            logger.sys('WARN', msg, style='loss')
+        else:
+            print(f"[WARNING] {msg}", flush=True)
+
+    if today_date is None:
+        today_date = datetime.now(IST).date()
+
+    try:
+        csv_mtime_date = datetime.fromtimestamp(os.path.getmtime(filepath), tz=IST).date()
+        if csv_mtime_date != today_date:
+            _warn(f"STALE INSTRUMENT CSV: {filepath} last modified {csv_mtime_date} (expected {today_date}).")
+    except Exception as exc:
+        _warn(f"Could not check mtime for {filepath}: {exc}")
+
     options_map = {}
+    lot_counts = {}
     with open(filepath, mode='r', encoding='utf-8') as f:
         header = next(csv.reader([f.readline()]))
         idx_name = header.index('name')
@@ -477,6 +497,7 @@ def load_expiry_contracts(filepath, target_sym, target_segment, target_expiry_st
         idx_itype = header.index('instrument_type')
         idx_tok = header.index('instrument_token')
         idx_tsym = header.index('tradingsymbol')
+        idx_lot = header.index('lot_size') if 'lot_size' in header else None
 
         for raw_line in f:
             if target_segment not in raw_line or target_expiry_str not in raw_line:
@@ -493,12 +514,32 @@ def load_expiry_contracts(filepath, target_sym, target_segment, target_expiry_st
                 bucket = {}
                 options_map[strike] = bucket
             bucket[itype] = (row[idx_tsym], int(row[idx_tok]))
+            if idx_lot is not None and idx_lot < len(row):
+                raw_lot = row[idx_lot]
+                try:
+                    lv = int(round(float(raw_lot))) if str(raw_lot).strip() != '' else 0
+                except (ValueError, TypeError):
+                    lv = 0
+                if lv > 0:
+                    lot_counts[lv] = lot_counts.get(lv, 0) + 1
 
     if not options_map:
         raise ValueError(f"No option contracts found for {target_sym} ({target_segment}) expiry {target_expiry_str}")
 
+    if not lot_counts:
+        resolved_lot = int(fallback_lot_size) if fallback_lot_size else 0
+        _warn(f"lot_size missing/invalid for {target_sym} (expiry {target_expiry_str}) in {os.path.basename(filepath)}; using fallback={resolved_lot}.")
+    else:
+        if len(lot_counts) > 1:
+            resolved_lot = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            _warn(f"Multiple lot_size values found for {target_sym} (expiry {target_expiry_str}): {lot_counts}. Using mode={resolved_lot}.")
+        else:
+            resolved_lot = next(iter(lot_counts))
+        if fallback_lot_size is not None and resolved_lot != int(fallback_lot_size):
+            _warn(f"LOT SIZE MISMATCH for {target_sym} (expiry {target_expiry_str}): live/CSV lot_size={resolved_lot} differs from fallback={fallback_lot_size}. Using {resolved_lot}.")
+
     trim_memory()
-    return options_map
+    return options_map, resolved_lot
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2058,14 +2099,18 @@ def run_trading_worker():
                 return
 
             # ---- Step C: Load Single-Expiry Chain, Select Synthetic ATM, Enter, Then Dispose Chain ----
-            options_map = load_expiry_contracts(
-                inst_csv_path, spec['sym'], f"{spec['exchange']}-OPT", active_exp_str
+            options_map, active_lot_size = load_expiry_contracts(
+                inst_csv_path, spec['sym'], f"{spec['exchange']}-OPT", active_exp_str,
+                fallback_lot_size=spec['lot_size'], today_date=today_date, logger=logger,
             )
+            runtime_spec = dict(spec)
+            runtime_spec['lot_size'] = active_lot_size
+            logger.sys('CONFIG', f"Resolved Lot Size for {symbol} ({active_exp_str}): {active_lot_size} (Fallback: {spec['lot_size']})")
             spot_px, _, _ = snapshot_ltps(spec['instrument_token'])
             if spot_px <= 0.0:
                 spot_px = last_1m_close
 
-            sel, sel_err = select_atm_straddle_live(kite, spot_px, options_map, spec, day_cfg)
+            sel, sel_err = select_atm_straddle_live(kite, spot_px, options_map, runtime_spec, day_cfg)
 
             # Immediately discard options_map to reclaim RAM before the 5-hour loop
             del options_map

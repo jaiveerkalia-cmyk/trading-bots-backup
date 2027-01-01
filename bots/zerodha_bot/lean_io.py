@@ -361,7 +361,27 @@ def _process_single_index_lean(instruments, names, index_key, info):
 
     # STEP 3: lot size + strike step
     try:
-        fetched_lot_size = int(final[0][0]['lot_size'])
+        fallback_lot_size = int(INDICES[index_key]['lot_size'])
+        lot_counts = {}
+        for d, _ in final:
+            raw_lot = d.get('lot_size')
+            try:
+                lv = int(round(float(raw_lot))) if raw_lot not in (None, '') else 0
+            except (ValueError, TypeError):
+                lv = 0
+            if lv > 0:
+                lot_counts[lv] = lot_counts.get(lv, 0) + 1
+        if not lot_counts:
+            fetched_lot_size = fallback_lot_size
+            print(f"⚠️ [WARNING] lot_size missing/invalid for {index_key} (expiry {current_expiry}); using fallback={fallback_lot_size}")
+        else:
+            if len(lot_counts) > 1:
+                fetched_lot_size = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                print(f"⚠️ [WARNING] Multiple lot_size values found for {index_key} (expiry {current_expiry}): {lot_counts}. Using mode={fetched_lot_size}")
+            else:
+                fetched_lot_size = next(iter(lot_counts))
+            if fetched_lot_size != fallback_lot_size:
+                print(f"⚠️ [WARNING] LOT SIZE MISMATCH for {index_key} (expiry {current_expiry}): live lot_size={fetched_lot_size} differs from fallback={fallback_lot_size}. Using {fetched_lot_size}.")
         INDICES[index_key]['lot_size'] = fetched_lot_size
 
         strikes = sorted(set(d['strike'] for d, _ in final))
@@ -528,7 +548,27 @@ def _stream_scan(raw):
         shared_state['current_expiry'][index_key] = str(current_expiry)
         final = finals[index_key]
         try:
-            fetched_lot_size = int(final[0][ix_lot])
+            fallback_lot_size = int(INDICES[index_key]['lot_size'])
+            lot_counts = {}
+            for r in final:
+                raw_lot = r[ix_lot]
+                try:
+                    lv = int(round(float(raw_lot))) if raw_lot not in (None, '') else 0
+                except (ValueError, TypeError):
+                    lv = 0
+                if lv > 0:
+                    lot_counts[lv] = lot_counts.get(lv, 0) + 1
+            if not lot_counts:
+                fetched_lot_size = fallback_lot_size
+                print(f"⚠️ [WARNING] lot_size missing/invalid for {index_key} (expiry {current_expiry}); using fallback={fallback_lot_size}")
+            else:
+                if len(lot_counts) > 1:
+                    fetched_lot_size = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                    print(f"⚠️ [WARNING] Multiple lot_size values found for {index_key} (expiry {current_expiry}): {lot_counts}. Using mode={fetched_lot_size}")
+                else:
+                    fetched_lot_size = next(iter(lot_counts))
+                if fetched_lot_size != fallback_lot_size:
+                    print(f"⚠️ [WARNING] LOT SIZE MISMATCH for {index_key} (expiry {current_expiry}): live lot_size={fetched_lot_size} differs from fallback={fallback_lot_size}. Using {fetched_lot_size}.")
             INDICES[index_key]['lot_size'] = fetched_lot_size
             strikes = sorted(set(r[ix_strike] for r in final))
             if len(strikes) > 1:

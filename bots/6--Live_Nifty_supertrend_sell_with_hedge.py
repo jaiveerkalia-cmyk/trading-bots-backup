@@ -42,7 +42,7 @@ min_buy_price               = 15
 entry_strike_gap            = 0
 strike_difference           = 50
 strike_hedge_gap            = 10
-lot_size                    = 65
+lot_size                    = 65  # Fallback NIFTY lot size (overridden dynamically from instrument_tokens.csv)
 token_swap_time             = "09:00"
 
 # Clock-aligned evaluation cadence: Set to 60 for round minute checks (:00),
@@ -137,22 +137,36 @@ def load_instruments_compact(filepath, target_ind, target_segment):
     """
     Parses instrument_tokens.csv line-by-line using standard csv.DictReader.
     Discards all irrelevant rows without retaining them in memory.
+    Returns (options_map, current_expiry, resolved_lot_size).
     """
     options_map = {}
     expiries = set()
     filtered_rows = []
+    today_date = datetime.now(IST).date()
+    today_str = today_date.strftime('%Y-%m-%d')
+
+    try:
+        csv_mtime_date = datetime.fromtimestamp(os.path.getmtime(filepath), tz=IST).date()
+        if csv_mtime_date != today_date:
+            print(f"[WARNING] STALE INSTRUMENT CSV: {filepath} last modified {csv_mtime_date} (expected {today_date}).", flush=True)
+    except Exception as exc:
+        print(f"[WARNING] Could not check mtime for {filepath}: {exc}", flush=True)
 
     with open(filepath, mode='r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
         for row in reader:
             if row['name'] == target_ind and row['segment'] == target_segment:
+                exp = row.get('expiry', '')
+                if not exp or exp < today_str:
+                    continue
                 filtered_rows.append(row)
-                expiries.add(row['expiry'])
+                expiries.add(exp)
 
     if not expiries:
-        raise ValueError(f"No option contracts found for {target_ind} ({target_segment})")
+        raise ValueError(f"No option contracts found for {target_ind} ({target_segment}) >= {today_str}")
 
     current_expiry = sorted(list(expiries))[0]
+    lot_counts = {}
 
     for row in filtered_rows:
         if row['expiry'] == current_expiry:
@@ -163,10 +177,29 @@ def load_instruments_compact(filepath, target_ind, target_segment):
             if strike not in options_map:
                 options_map[strike] = {}
             options_map[strike][itype] = {'tradingsymbol': symbol, 'token': token}
+            raw_lot = row.get('lot_size', '')
+            try:
+                lv = int(round(float(raw_lot))) if str(raw_lot).strip() != '' else 0
+            except (ValueError, TypeError):
+                lv = 0
+            if lv > 0:
+                lot_counts[lv] = lot_counts.get(lv, 0) + 1
+
+    if not lot_counts:
+        resolved_lot = lot_size
+        print(f"[WARNING] lot_size missing/invalid for {target_ind} (expiry {current_expiry}); using fallback={lot_size}.", flush=True)
+    else:
+        if len(lot_counts) > 1:
+            resolved_lot = max(lot_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            print(f"[WARNING] Multiple lot_size values found for {target_ind} (expiry {current_expiry}): {lot_counts}. Using mode={resolved_lot}.", flush=True)
+        else:
+            resolved_lot = next(iter(lot_counts))
+        if resolved_lot != lot_size:
+            print(f"[WARNING] LOT SIZE MISMATCH for {target_ind} (expiry {current_expiry}): live/CSV lot_size={resolved_lot} differs from fallback={lot_size}. Using {resolved_lot}.", flush=True)
 
     del filtered_rows
     trim_memory()
-    return options_map, current_expiry
+    return options_map, current_expiry, resolved_lot
 
 def get_symbol_and_token(options_map, strike, instrument_type):
     strike = int(strike)
@@ -458,7 +491,9 @@ def log_daily_pnl_entry(filepath, timestamp, entry_call, entry_put, entry_call_p
 # ─────────────────────────────────────────────────────────────────────────────
 # LIVE TRADING CORE STRATEGY EXECUTION
 # ─────────────────────────────────────────────────────────────────────────────
-def sell_fn(kite, options_map, expiry):
+def sell_fn(kite, options_map, expiry, active_lot_size=None):
+    # Resolve lot size (prefer dynamic value from instrument_tokens.csv, fall back to constant)
+    lot_size = int(active_lot_size) if (active_lot_size and int(active_lot_size) > 0) else globals()['lot_size']
     # State tracking
     sell_put_flag, sell_call_flag = 0, 0
     final_profit = 0.0
@@ -511,6 +546,7 @@ def sell_fn(kite, options_map, expiry):
     qty = lots * lot_size
     global_stop = -abs(global_stop_per_lot * lots)
 
+    print(f'Lot Size (expiry {expiry}): {lot_size}')
     print('Qty (pre-entry, from lots_num):', qty)
     print(f'Global Stop: {global_stop}')
 
@@ -911,13 +947,13 @@ def run_trading_process():
     kite.set_access_token(access_token)
 
     # Load compact instrument tokens
-    options_map, current_expiry = load_instruments_compact(
+    options_map, current_expiry, active_lot_size = load_instruments_compact(
         os.path.join(gd_path, 'instrument_tokens.csv'),
         ind,
         f"{EXCHANGE}-OPT"
     )
 
-    sell_fn(kite, options_map, current_expiry)
+    sell_fn(kite, options_map, current_expiry, active_lot_size)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SUPERVISOR SCHEDULER
